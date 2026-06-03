@@ -36,6 +36,7 @@ interface PieceView {
   outline: THREE.Mesh;     // Jump Proof: dark rim
   boosters: THREE.Group;   // Climb Tile: side thrusters
   antenna: THREE.Group;    // Grow Quadradius: antenna
+  eyes: THREE.Group;       // Diagonal movement: 4 lens bumps at 45° corners
   stars: THREE.Group;      // Spyware: little colored stars (one per spy)
   sparks: THREE.LineSegments; // EMP: electrical "broken" sparks
   disabled: boolean;       // EMP state (drives the spark animation)
@@ -73,6 +74,9 @@ export class View {
   })();
   private glowTex = makeGlowTexture();
   private starTex = makeStarTexture();
+  private blockSignTex = makeBlockSignTexture();
+
+  private blockSignPool: THREE.Sprite[] = [];
 
   // shared piece geometry (a tiered metallic "reactor" housing + glowing lens)
   private housingGeo = new THREE.LatheGeometry(
@@ -105,6 +109,8 @@ export class View {
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.0;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);
 
     this.camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 400);
@@ -116,6 +122,15 @@ export class View {
     this.scene.add(new THREE.AmbientLight(0x8099bb, 0.55));
     const key = new THREE.DirectionalLight(0xffffff, 1.25);
     key.position.set(5, 18, 7);
+    key.castShadow = true;
+    key.shadow.mapSize.setScalar(1024);
+    key.shadow.camera.near = 0.5;
+    key.shadow.camera.far = 60;
+    key.shadow.camera.left = -14;
+    key.shadow.camera.right = 14;
+    key.shadow.camera.top = 14;
+    key.shadow.camera.bottom = -14;
+    key.shadow.bias = -0.001;
     this.scene.add(key);
     const rim = new THREE.DirectionalLight(0x4a6cff, 0.5);
     rim.position.set(-10, 6, -10);
@@ -194,8 +209,14 @@ export class View {
         const mesh = new THREE.Mesh(this.tileGeo, mat);
         mesh.position.set(this.worldX(x), 0, this.worldZ(y));
         mesh.userData = { x, y };
-        // Top-square outline only; depthWrite:false but depthTest stays on, so a
-        // piece in front (opaque, writes depth) correctly hides the lines behind it.
+        mesh.receiveShadow = true;
+
+        // Invisible depth-mask (Z-Write fix): writes to the depth buffer before the
+        // transparent glass renders, so grid lines from tiles behind are occluded.
+        const depthMask = new THREE.Mesh(this.tileGeo, new THREE.MeshBasicMaterial({ colorWrite: false }));
+        depthMask.renderOrder = -1;
+        mesh.add(depthMask);
+
         mesh.add(
           new THREE.LineLoop(
             this.topEdgeGeo,
@@ -223,6 +244,7 @@ export class View {
   }
 
   private syncTiles(state: ClientGameState): void {
+    let signIdx = 0;
     for (const mesh of this.tileMeshes) {
       const { x, y } = mesh.userData as { x: number; y: number };
       const tile = state.tiles[y * state.width + x];
@@ -247,7 +269,24 @@ export class View {
         mat.opacity = 0.3;
         mesh.position.y = tile.elevation * ELEV_STEP;
       }
+
+      // Glowing "no entry" sign above Hole (destroyed) and Lava (acidic) tiles.
+      if (tile.kind === TileKind.Hole || tile.kind === TileKind.Lava) {
+        if (signIdx >= this.blockSignPool.length) {
+          const s = new THREE.Sprite(
+            new THREE.SpriteMaterial({ map: this.blockSignTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0xff2222 }),
+          );
+          s.scale.setScalar(0.6);
+          this.scene.add(s);
+          this.blockSignPool.push(s);
+        }
+        const s = this.blockSignPool[signIdx++];
+        const signY = (tile.kind === TileKind.Hole ? 0 : tile.elevation * ELEV_STEP) + SLAB / 2 + 0.5;
+        s.position.set(this.worldX(x), signY, this.worldZ(y));
+        s.visible = true;
+      }
     }
+    for (let i = signIdx; i < this.blockSignPool.length; i++) this.blockSignPool[i].visible = false;
   }
 
   private colorOf(state: ClientGameState, owner: string): string {
@@ -277,6 +316,8 @@ export class View {
     // Brushed-chrome housing — reflects the environment, no glow of its own.
     const bodyMat = new THREE.MeshStandardMaterial({ color: 0xccd6e4, metalness: 0.95, roughness: 0.26, envMapIntensity: 1.5 });
     const body = new THREE.Mesh(this.housingGeo, bodyMat);
+    body.receiveShadow = true;
+    body.castShadow = true;
     group.add(body);
 
     // Invisible flat disc that sits on top — the ACTUAL raycast target.
@@ -340,6 +381,21 @@ export class View {
     antenna.visible = false;
     group.add(antenna);
 
+    // Diagonal movement indicator: 4 small metallic lens bumps at 45° corners.
+    // Hidden until the piece gains the Diagonal Move power-up (cueDiagonal).
+    const eyes = new THREE.Group();
+    const eyeMat = new THREE.MeshStandardMaterial({ color: 0x9ab8d0, metalness: 0.85, roughness: 0.2 });
+    const eyeGeo = new THREE.SphereGeometry(0.07, 8, 6);
+    for (let i = 0; i < 4; i++) {
+      const a = Math.PI / 4 + i * (Math.PI / 2);
+      const eye = new THREE.Mesh(eyeGeo, eyeMat);
+      eye.position.set(Math.cos(a) * 0.42, 0.11, Math.sin(a) * 0.42);
+      eye.scale.y = 0.55;
+      eyes.add(eye);
+    }
+    eyes.visible = false;
+    group.add(eyes);
+
     // Spyware: container for little colored "you've been bugged" stars.
     const stars = new THREE.Group();
     stars.position.y = 0.3;
@@ -355,7 +411,7 @@ export class View {
     sparks.visible = false;
     group.add(sparks);
 
-    const pv: PieceView = { group, body, hitbox, core, ringIn, ringOut, halo, glowMat, outline, boosters, antenna, stars, sparks, disabled: false, target: new THREE.Vector3() };
+    const pv: PieceView = { group, body, hitbox, core, ringIn, ringOut, halo, glowMat, outline, boosters, antenna, eyes, stars, sparks, disabled: false, target: new THREE.Vector3() };
     group.position.set(this.worldX(p.x), this.pieceY(p), this.worldZ(p.y));
     pv.target.copy(group.position);
     this.scene.add(group);
@@ -393,29 +449,39 @@ export class View {
     // Public power-up cues (visible to everyone, sent for all pieces by the server).
     pv.outline.visible = !!p.cueJumpProof;
     pv.boosters.visible = !!p.cueClimb;
+    pv.eyes.visible = !!p.cueDiagonal;
     const grow = p.cueGrow ?? 0;
     pv.antenna.visible = grow > 0;
     if (grow > 0) pv.antenna.scale.setScalar(1 + (grow - 1) * 0.35);
     this.syncStars(pv, p.bugged ?? [], state);
   }
 
-  /** Spyware: render a small star per spy, in that spy's player color. */
-  private syncStars(pv: PieceView, bugged: string[], state: ClientGameState): void {
+  /** Spyware: render a matte dark-green star per spy. Flat mesh so it casts a shadow. */
+  private syncStars(pv: PieceView, bugged: string[], _state: ClientGameState): void {
     while (pv.stars.children.length > bugged.length) {
-      const last = pv.stars.children[pv.stars.children.length - 1] as THREE.Sprite;
+      const last = pv.stars.children[pv.stars.children.length - 1] as THREE.Mesh;
       pv.stars.remove(last);
-      (last.material as THREE.SpriteMaterial).dispose();
+      (last.material as THREE.MeshStandardMaterial).dispose();
     }
-    bugged.forEach((spyId, i) => {
-      let star = pv.stars.children[i] as THREE.Sprite | undefined;
+    bugged.forEach((_spyId, i) => {
+      let star = pv.stars.children[i] as THREE.Mesh | undefined;
       if (!star) {
-        star = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.starTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
-        star.scale.setScalar(0.22);
+        const mat = new THREE.MeshStandardMaterial({
+          map: this.starTex,
+          transparent: true,
+          alphaTest: 0.4,
+          color: 0x1d7a1d,
+          roughness: 1.0,
+          metalness: 0.0,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        });
+        star = new THREE.Mesh(new THREE.PlaneGeometry(0.24, 0.24), mat);
+        star.rotation.x = -Math.PI / 2;
+        star.castShadow = true;
         pv.stars.add(star);
       }
-      const spyColor = state.players.find((pl) => pl.id === spyId)?.color ?? "#ffffff";
-      (star.material as THREE.SpriteMaterial).color.set(spyColor);
-      star.position.set((i - (bugged.length - 1) / 2) * 0.22, 0, 0);
+      star.position.set((i - (bugged.length - 1) / 2) * 0.27, 0, 0);
     });
   }
 
@@ -525,7 +591,18 @@ export class View {
     }
     for (const s of this.orbMeshes.values()) s.scale.setScalar(0.62 + Math.sin(t * 4 + s.position.x) * 0.1);
     this.selectionRing.rotation.z += dt * 1.6;
+    this.sortTransparentTiles();
     this.composer.render();
+  }
+
+  /** Assign renderOrder back-to-front each frame so transparent tile glass and grid
+   *  lines alpha-blend correctly when tiles are at different elevations. */
+  private sortTransparentTiles(): void {
+    const camPos = this.camera.position;
+    const sorted = this.tileMeshes
+      .map((m) => ({ m, dist: m.position.distanceToSquared(camPos) }))
+      .sort((a, b) => b.dist - a.dist); // descending: farthest first
+    sorted.forEach(({ m }, order) => { m.renderOrder = order; });
   }
 
   /** Random flickering electric arcs around a powered-down (EMP'd) piece. */
@@ -599,6 +676,32 @@ function makeStarTexture(): THREE.Texture {
   ctx.closePath();
   ctx.fillStyle = "#ffffff";
   ctx.fill();
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+// Glowing red "no-entry" sign texture: circle with diagonal slash (white, tinted
+// red at runtime via SpriteMaterial.color + AdditiveBlending).
+function makeBlockSignTexture(): THREE.Texture {
+  const s = 128;
+  const c = document.createElement("canvas");
+  c.width = c.height = s;
+  const ctx = c.getContext("2d")!;
+  ctx.clearRect(0, 0, s, s);
+  const cx = s / 2, cy = s / 2, r = s * 0.42;
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 5.5;
+  ctx.shadowColor = "rgba(255,255,255,0.9)";
+  ctx.shadowBlur = 7;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.stroke();
+  const sr = r * 0.7;
+  ctx.beginPath();
+  ctx.moveTo(cx + sr, cy - sr);
+  ctx.lineTo(cx - sr, cy + sr);
+  ctx.stroke();
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;

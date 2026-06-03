@@ -34,6 +34,7 @@ export function buildClientState(game: GameState, recipientId: string): ClientGa
       cueJumpProof: p.flags.jumpProof,
       cueClimb: p.flags.climb,
       cueGrow: p.flags.growLevel,
+      cueDiagonal: p.flags.diagonal,
       bugged: p.flags.bugged,
     };
     if (p.owner === recipientId) {

@@ -45,6 +45,7 @@ export interface ClientPiece {
   cueJumpProof?: boolean;
   cueClimb?: boolean;
   cueGrow?: number;
+  cueDiagonal?: boolean;
   bugged?: string[]; // spy ids — render a star in each spy's color
   // Present only on the recipient's own pieces (or enemy pieces you've bugged):
   powers?: PowerInstance[];
