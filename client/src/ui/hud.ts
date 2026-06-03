@@ -40,7 +40,7 @@ export class Hud {
 
     this.leftPanel = h("div", { class: "panel hud-left", style: "display:none" }, [
       h("div", { class: "hud-head" }, [
-        h("span", { class: "logo tiny" }, ["QUADRADIUS"]),
+        h("span", { class: "logo tiny" }, ["GRABBRADIUS"]),
         h("div", { class: "controls" }, [this.muteBtn, fsBtn, resignBtn]),
       ]),
       h("div", { class: "turnbar" }, [this.turnEl, this.timerEl]),

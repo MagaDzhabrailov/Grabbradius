@@ -229,8 +229,9 @@ export class View {
     }
 
     const span = Math.max(state.width, state.height);
-    // Steep, tilted top-down view.
-    this.camera.position.set(0, span * 0.96, span * 0.5);
+    // Pull camera back far enough that the near board-edge never clips the frustum.
+    // z * 0.68 (vs old 0.5) gives ~4° of margin on 16×16 boards with FOV 50.
+    this.camera.position.set(0, span * 0.96, span * 0.68);
     this.camera.lookAt(0, 0, 0);
   }
 
@@ -270,8 +271,9 @@ export class View {
         mesh.position.y = tile.elevation * ELEV_STEP;
       }
 
-      // Glowing "no entry" sign above Hole (destroyed) and Lava (acidic) tiles.
-      if (tile.kind === TileKind.Hole || tile.kind === TileKind.Lava) {
+      // Glowing "no entry" sign above Hole tiles — created when a piece is burned by
+      // lava or destroyed by acid (the scorched/dissolved tile becomes permanently impassable).
+      if (tile.kind === TileKind.Hole) {
         if (signIdx >= this.blockSignPool.length) {
           const s = new THREE.Sprite(
             new THREE.SpriteMaterial({ map: this.blockSignTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0xff2222 }),

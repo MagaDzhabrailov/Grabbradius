@@ -48,7 +48,7 @@ export class LobbyUI {
     }, ["Join game"]);
 
     this.root.append(
-      h("h1", { class: "logo" }, ["QUADRADIUS"]),
+      h("h1", { class: "logo" }, ["GRABBRADIUS"]),
       h("p", { class: "tagline" }, ["Turn-based glass-and-neon strategy"]),
       h("div", { class: "form" }, [
         h("label", {}, ["Name", name]),
@@ -94,7 +94,7 @@ export class LobbyUI {
     }, ["Start game"]);
 
     this.root.append(
-      h("h1", { class: "logo small" }, ["QUADRADIUS"]),
+      h("h1", { class: "logo small" }, ["GRABBRADIUS"]),
       h("div", { class: "roomcode" }, ["Room code: ", h("b", {}, [lobby.code])]),
       h("p", { class: "tagline" }, [`Share the code (or this URL) — ${connected}/${lobby.playerCount} joined`]),
       list,

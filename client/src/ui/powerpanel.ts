@@ -89,7 +89,7 @@ export class PowerPanel {
       const row = h("div", { class: "power" }, [
         h("div", { class: "phead" }, [
           h("span", { class: "ptitle" }, [def.name + (count > 1 ? ` ×${count}` : "")]),
-          h("span", { class: "q", title: def.description }, ["?"]),
+          h("span", { class: "q", "data-tip": def.description }, ["?"]),
         ]),
       ]);
       const controls = h("div", { class: "pctrls" });

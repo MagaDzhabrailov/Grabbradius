@@ -26,14 +26,12 @@ export const PowerId = {
   CollapseZone: "collapse_zone",
   // Combat & Destruction
   SniperSight: "sniper_sight",
-  Destroy: "destroy", // split -> _row/_column/_radial
   Kamikaze: "kamikaze", // split
   AcidicBlast: "acidic_blast", // split
   ClusterBomb: "cluster_bomb",
   Lava: "lava", // split -> _row/_column
   // Defense, Utility & Network
   JumpProof: "jump_proof",
-  Invisible: "invisible",
   EmpShock: "emp_shock", // split
   Refurb: "refurb", // split
   Spyware: "spyware", // split

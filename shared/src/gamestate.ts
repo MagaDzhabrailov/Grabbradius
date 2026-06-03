@@ -122,11 +122,14 @@ function doMove(
   events.push({ type: "moved", pieceId: piece.id, fromX, fromY, toX: intent.x, toY: intent.y });
   pushLog(state, "move", `${playerName(state, playerId)} moved`, playerId);
 
-  // Entering a lava tile is instant death (the move still "happened").
+  // Entering a lava tile is instant death; the tile is scorched to a permanent hole.
   const destTile = state.tiles[intent.y * state.width + intent.x];
   if (destTile.kind === TileKind.Lava && state.pieces[piece.id]) {
     delete state.pieces[piece.id];
     events.push({ type: "captured", pieceId: piece.id, x: intent.x, y: intent.y, cause: "lava" });
+    destTile.kind = TileKind.Hole;
+    destTile.expiresPly = undefined;
+    events.push({ type: "tilesChanged", tiles: [{ x: intent.x, y: intent.y }] });
   } else {
     const orb = orbAt(state, intent.x, intent.y);
     if (orb) pickupOrb(state, piece, orb, events);

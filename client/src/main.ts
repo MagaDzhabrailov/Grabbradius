@@ -78,6 +78,7 @@ class App {
 
     const hashCode = location.hash.replace(/^#/, "").toUpperCase().slice(0, 4);
     this.lobby.showEntry(hashCode);
+    this.audio.startLobbyMusic();
     this.conn.connect();
   }
 
@@ -104,11 +105,11 @@ class App {
         this.token = m.token;
         this.code = m.code;
         location.hash = m.code;
-        if (m.lobby.phase === "lobby") this.lobby.showRoom(m.lobby, this.youId);
+        if (m.lobby.phase === "lobby") { this.lobby.showRoom(m.lobby, this.youId); this.audio.startLobbyMusic(); }
         else this.lobby.hide();
         break;
       case "lobby":
-        if (m.lobby.phase === "lobby") this.lobby.showRoom(m.lobby, this.youId);
+        if (m.lobby.phase === "lobby") { this.lobby.showRoom(m.lobby, this.youId); this.audio.startLobbyMusic(); }
         else this.lobby.hide();
         break;
       case "state":
@@ -126,6 +127,8 @@ class App {
     if (!this.inGame) {
       this.inGame = true;
       this.lobby.hide();
+      this.audio.stopLobbyMusic();
+      this.audio.startIngameMusic();
       this.hud.show();
       this.panel.show();
     }
@@ -155,12 +158,12 @@ class App {
   private playEvents(events: GameEvent[], prevTurn?: string): void {
     for (const e of events) {
       switch (e.type) {
-        case "moved": this.audio.play("move"); break;
-        case "captured": this.audio.play("capture"); break;
-        case "orbCollected": this.audio.play("orb"); break;
-        case "orbsSpawned": this.audio.play("orbSpawn"); break;
-        case "powerActivated": this.audio.play("power"); break;
-        case "gameOver": this.audio.play(e.winner === this.youId ? "win" : "error"); break;
+        case "moved":         this.audio.play("move"); break;
+        case "captured":      this.audio.play("capture"); break;
+        case "orbCollected":  this.audio.play("orb"); break;
+        case "orbsSpawned":   this.audio.play("orbSpawn"); break;
+        case "powerActivated": this.audio.playPower(e.power); break;
+        case "gameOver":      this.audio.play(e.winner === this.youId ? "win" : "error"); break;
         default: break;
       }
     }

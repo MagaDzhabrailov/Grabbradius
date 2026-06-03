@@ -45,7 +45,20 @@ export function advanceTurn(state: GameState, now: number, events: GameEvent[]):
   state.ply++;
   state.turnDeadline = now + TURN_SECONDS * 1000;
 
-  // Expire transient Lava tiles whose time is up (uses the new ply).
+  // Kill any pieces standing on lava tiles and scorch those tiles permanently.
+  for (const id of Object.keys(state.pieces)) {
+    const p = state.pieces[id];
+    if (!p) continue;
+    const t = state.tiles[p.y * state.width + p.x];
+    if (!t || t.kind !== TileKind.Lava) continue;
+    delete state.pieces[id];
+    events.push({ type: "captured", pieceId: id, x: p.x, y: p.y, cause: "lava" });
+    t.kind = TileKind.Hole;
+    t.expiresPly = undefined;
+    events.push({ type: "tilesChanged", tiles: [{ x: t.x, y: t.y }] });
+  }
+
+  // Expire remaining transient Lava tiles whose time is up (uses the new ply).
   const reverted: { x: number; y: number }[] = [];
   for (const t of state.tiles) {
     if (t.kind === TileKind.Lava && t.expiresPly !== undefined && state.ply >= t.expiresPly) {
