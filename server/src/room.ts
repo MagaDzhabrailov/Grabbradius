@@ -9,9 +9,12 @@ import {
   PLAYER_COLORS,
   TURN_SECONDS,
   applyIntent,
+  applyPickup,
   createGame,
+  piecesOf,
   playerName,
   pushLog,
+  POWER_LIST,
 } from "@quadradius/shared";
 import type { GameEvent, GameState, Intent, LobbyPlayer, LobbyView } from "@quadradius/shared";
 import { TurnClock } from "./clock";
@@ -139,6 +142,15 @@ export class Room {
     const { events } = applyIntent(this.game, cur, { type: "endTurn" }, Date.now());
     this.broadcastState(events);
     this.syncClock();
+  }
+
+  debugGivePowers(playerId: string): void {
+    if (!this.game) return;
+    const consumable = POWER_LIST.filter((d) => d.implemented && d.trigger === "consumable");
+    for (const piece of piecesOf(this.game, playerId)) {
+      for (const def of consumable) applyPickup(piece, def.id);
+    }
+    this.broadcastState([]);
   }
 
   // --- connection lifecycle ----------------------------------------------

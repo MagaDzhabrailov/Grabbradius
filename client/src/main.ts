@@ -73,13 +73,18 @@ class App {
     this.wireConnection();
     this.wirePointer();
 
-    // Debug handle (used by automated end-to-end checks / console tinkering).
+    // Debug handle — open browser devtools and call:
+    //   __qr.debugGivePowers()   → gives every power to all your pieces
     (window as unknown as { __qr: App }).__qr = this;
 
     const hashCode = location.hash.replace(/^#/, "").toUpperCase().slice(0, 4);
     this.lobby.showEntry(hashCode);
     this.audio.startLobbyMusic();
     this.conn.connect();
+  }
+
+  debugGivePowers(): void {
+    this.conn.send({ type: "debugGivePowers" });
   }
 
   // --- connection ---------------------------------------------------------
@@ -122,7 +127,7 @@ class App {
 
   private onState(state: ClientGameState, events: GameEvent[]): void {
     const prevTurn = this.state?.currentPlayerId;
-    this.state = state;
+    const prevState = this.state; // snapshot before update (needed for animations)
 
     if (!this.inGame) {
       this.inGame = true;
@@ -131,8 +136,27 @@ class App {
       this.audio.startIngameMusic();
       this.hud.show();
       this.panel.show();
+      // No animation on the first game state.
+      this.state = state;
+      this.applyViewUpdate(state, events, prevTurn);
+      return;
     }
 
+    // Try to play a power cinematic BEFORE applying the new state so pieces
+    // remain visible in their old positions during the animation.
+    const animated = this.view.triggerPowerEffect(
+      events,
+      prevState,
+      () => { this.state = state; this.applyViewUpdate(state, events, prevTurn); },
+      (evt) => {
+        if (evt === "bomb_land" || evt === "acid_pop" || evt === "kamikaze_explode")
+          this.audio.play("capture");
+      },
+    );
+    if (!animated) { this.state = state; this.applyViewUpdate(state, events, prevTurn); }
+  }
+
+  private applyViewUpdate(state: ClientGameState, events: GameEvent[], prevTurn: string | undefined): void {
     // Drop a stale selection (piece captured, or no longer ours).
     if (this.selectedId && !state.pieces.some((p) => p.id === this.selectedId && p.owner === this.youId)) {
       this.selectedId = null;

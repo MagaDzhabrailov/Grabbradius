@@ -4,7 +4,7 @@ import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { TileKind } from "@quadradius/shared";
-import type { ClientGameState, ClientPiece } from "@quadradius/shared";
+import type { ClientGameState, ClientPiece, GameEvent } from "@quadradius/shared";
 
 const TILE = 0.97;
 const SLAB = 0.7;
@@ -61,6 +61,7 @@ export class View {
   private highlightPool: THREE.Mesh[] = [];
   private selectionRing: THREE.Mesh;
   private hoverRing: THREE.Mesh;
+  private effects: { update(dt: number): boolean; dispose(): void }[] = [];
 
   private tileGeo = new THREE.BoxGeometry(TILE, SLAB, TILE);
   // Just the top-face square outline (a clean grid), not all 12 cube edges —
@@ -594,6 +595,8 @@ export class View {
     for (const s of this.orbMeshes.values()) s.scale.setScalar(0.62 + Math.sin(t * 4 + s.position.x) * 0.1);
     this.selectionRing.rotation.z += dt * 1.6;
     this.sortTransparentTiles();
+    if (this.effects.length)
+      this.effects = this.effects.filter((e) => { const a = e.update(dt); if (!a) e.dispose(); return a; });
     this.composer.render();
   }
 
@@ -635,6 +638,386 @@ export class View {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
     this.composer.setSize(w, h);
+  }
+
+  // === Power animation effects ===============================================
+
+  /** Call BEFORE view.setState(newState). Returns true if a cinematic was
+   *  started — caller must wait for onComplete before calling setState. */
+  triggerPowerEffect(
+    events: GameEvent[],
+    prevState: ClientGameState | null,
+    onComplete: () => void,
+    onAudio: (evt: string) => void,
+  ): boolean {
+    if (!prevState || this.effects.length > 0) return false;
+    const pa = events.find((e) => e.type === "powerActivated");
+    if (!pa || pa.type !== "powerActivated") return false;
+
+    const baseId = (pa.power as string).replace(/_(row|column|radial)$/, "");
+
+    if (baseId === "cluster_bomb") {
+      const tc = events.find((e) => e.type === "tilesChanged");
+      if (!tc || tc.type !== "tilesChanged" || !tc.tiles.length) return false;
+      const bombMap = new Map<string, string>();
+      for (const ev of events)
+        if (ev.type === "captured" && ev.cause === "bomb") bombMap.set(ev.x + "," + ev.y, ev.pieceId);
+      this.startClusterBombEffect(tc.tiles.slice(0, 3), bombMap, onComplete, onAudio);
+      return true;
+    }
+
+    if (baseId === "kamikaze") {
+      const caps: { id: string; x: number; y: number }[] = [];
+      for (const ev of events)
+        if (ev.type === "captured" && ev.cause === "destroy") caps.push({ id: ev.pieceId, x: ev.x, y: ev.y });
+      if (!caps.length) return false;
+      const src = caps.find((c) => c.id === pa.pieceId) ?? caps[0];
+      this.startKamikazeEffect(src, caps.filter((c) => c.id !== pa.pieceId), caps, onComplete, onAudio);
+      return true;
+    }
+
+    if (baseId === "acidic_blast") {
+      const caps: { id: string; x: number; y: number }[] = [];
+      for (const ev of events)
+        if (ev.type === "captured" && ev.cause === "acid") caps.push({ id: ev.pieceId, x: ev.x, y: ev.y });
+      if (!caps.length) return false;
+      this.startAcidEffect(caps, onComplete, onAudio);
+      return true;
+    }
+
+    return false;
+  }
+
+  // --- Cluster Bomb: 3 bombs fall from the sky one by one -------------------
+
+  private startClusterBombEffect(
+    tiles: { x: number; y: number }[],
+    bombMap: Map<string, string>,
+    onComplete: () => void,
+    onAudio: (evt: string) => void,
+  ): void {
+    const FALL_DUR = 0.75;
+    const INTERVAL = 0.55;
+    const EXPLODE_DUR = 0.65;
+    let remaining = tiles.length;
+    if (!remaining) { onComplete(); return; }
+
+    tiles.forEach((tile, i) => {
+      const delay = i * INTERVAL;
+      const wx = this.worldX(tile.x);
+      const wz = this.worldZ(tile.y);
+      const landY = this.tileTopY(this.state?.tiles[tile.y * this.w + tile.x]?.elevation ?? 0) + 0.05;
+      const killedId = bombMap.get(tile.x + "," + tile.y);
+
+      const bombMat = new THREE.MeshStandardMaterial({
+        color: 0x1a1a2a, metalness: 0.95, roughness: 0.15,
+        emissive: new THREE.Color(0xff4400), emissiveIntensity: 0.8,
+      });
+      const bomb = new THREE.Mesh(new THREE.SphereGeometry(0.18, 12, 10), bombMat);
+      bomb.visible = false;
+      bomb.position.set(wx, 9, wz);
+      this.scene.add(bomb);
+
+      const trailMat = new THREE.SpriteMaterial({
+        map: this.glowTex, color: new THREE.Color(0xff7700),
+        transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
+      });
+      const trail = new THREE.Sprite(trailMat);
+      trail.scale.setScalar(0.1);
+      trail.position.set(wx, 9.25, wz);
+      this.scene.add(trail);
+
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0xff6600, transparent: true, opacity: 0.9,
+        depthWrite: false, blending: THREE.AdditiveBlending,
+      });
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.3, 0.12, 8, 40), ringMat);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.set(wx, landY, wz);
+      ring.visible = false;
+      this.scene.add(ring);
+
+      const flashMat = new THREE.SpriteMaterial({
+        map: this.glowTex, color: new THREE.Color(0xffdd44),
+        transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
+      });
+      const flash = new THREE.Sprite(flashMat);
+      flash.scale.setScalar(0.1);
+      flash.position.set(wx, landY + 0.3, wz);
+      this.scene.add(flash);
+
+      const scene = this.scene;
+      const pieceMeshes = this.pieceMeshes;
+      let phase: "wait" | "fall" | "explode" = "wait";
+      let t = 0;
+
+      this.effects.push({
+        update(dt) {
+          t += dt;
+          if (phase === "wait") {
+            if (t >= delay) { phase = "fall"; t = 0; bomb.visible = true; }
+            return true;
+          }
+          if (phase === "fall") {
+            const p = Math.min(t / FALL_DUR, 1);
+            const ep = p * p; // gravity ease-in
+            bomb.position.y = 9 + (landY - 9) * ep;
+            trail.position.set(wx, bomb.position.y + 0.3, wz);
+            trailMat.opacity = 0.15 + p * 0.75;
+            trail.scale.setScalar(0.15 + p * 0.9);
+            bombMat.emissiveIntensity = 0.5 + p * 2.5;
+            if (p >= 1) {
+              phase = "explode"; t = 0;
+              bomb.visible = false; trail.scale.setScalar(0);
+              ring.visible = true;
+              if (killedId) { const pv = pieceMeshes.get(killedId); if (pv) pv.group.visible = false; }
+              onAudio("bomb_land");
+            }
+            return true;
+          }
+          // explode phase
+          const p = Math.min(t / EXPLODE_DUR, 1);
+          ring.scale.setScalar(1 + p * 8);
+          ringMat.opacity = 0.85 * (1 - p);
+          const fp = p < 0.25 ? p / 0.25 : Math.max(0, 1 - (p - 0.25) / 0.75);
+          flash.scale.setScalar(fp * 4.5);
+          flashMat.opacity = fp * 0.95;
+          if (p >= 1) { remaining--; if (remaining <= 0) setTimeout(onComplete, 150); return false; }
+          return true;
+        },
+        dispose() {
+          [bomb, ring].forEach((m) => { (m.material as THREE.Material).dispose(); m.geometry.dispose(); scene.remove(m); });
+          [trail, flash].forEach((s) => { (s.material as THREE.Material).dispose(); scene.remove(s); });
+        },
+      });
+    });
+  }
+
+  // --- Kamikaze: plasma lines seek each piece, then simultaneous explosion --
+
+  private startKamikazeEffect(
+    src: { id: string; x: number; y: number },
+    targets: { id: string; x: number; y: number }[],
+    all: { id: string; x: number; y: number }[],
+    onComplete: () => void,
+    onAudio: (evt: string) => void,
+  ): void {
+    const CONNECT_DUR = 0.18;
+    const HOLD_DUR = 0.45;
+    const EXPLODE_DUR = 0.75;
+
+    const toWorld = (p: { x: number; y: number }): THREE.Vector3 => {
+      const elev = this.state?.tiles[p.y * this.w + p.x]?.elevation ?? 0;
+      return new THREE.Vector3(this.worldX(p.x), this.tileTopY(elev) + 0.2, this.worldZ(p.y));
+    };
+    const srcPos = toWorld(src);
+
+    // Growing plasma lines from src to each target
+    const lines: THREE.Line[] = [];
+    const lineMats: THREE.LineBasicMaterial[] = [];
+    const lineBufs: Float32Array[] = [];
+    const lineTgts: THREE.Vector3[] = [];
+
+    for (const tgt of targets) {
+      lineTgts.push(toWorld(tgt));
+      const buf = new Float32Array([srcPos.x, srcPos.y, srcPos.z, srcPos.x, srcPos.y, srcPos.z]);
+      const attr = new THREE.BufferAttribute(buf, 3);
+      attr.setUsage(THREE.DynamicDrawUsage);
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", attr);
+      const mat = new THREE.LineBasicMaterial({
+        color: 0x55ffbb, transparent: true, opacity: 0.8,
+        depthWrite: false, blending: THREE.AdditiveBlending,
+      });
+      const line = new THREE.Line(geo, mat);
+      this.scene.add(line);
+      lines.push(line);
+      lineMats.push(mat);
+      lineBufs.push(buf);
+    }
+
+    // Charging sphere at source
+    const chargeMat = new THREE.MeshBasicMaterial({
+      color: 0x55ffbb, transparent: true, opacity: 0.5,
+      depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    const charge = new THREE.Mesh(new THREE.SphereGeometry(0.25, 14, 12), chargeMat);
+    charge.position.copy(srcPos);
+    this.scene.add(charge);
+
+    // Explosion sprites, one per affected piece
+    const explosions: THREE.Sprite[] = [];
+    const explodeMats: THREE.SpriteMaterial[] = [];
+    for (const p of all) {
+      const mat = new THREE.SpriteMaterial({
+        map: this.glowTex, color: new THREE.Color(0x66ffcc),
+        transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
+      });
+      const sp = new THREE.Sprite(mat);
+      sp.scale.setScalar(0.1);
+      sp.position.copy(toWorld(p));
+      this.scene.add(sp);
+      explosions.push(sp);
+      explodeMats.push(mat);
+    }
+
+    const scene = this.scene;
+    const pieceMeshes = this.pieceMeshes;
+    const totalConnectT = targets.length * CONNECT_DUR;
+    let phase: "connect" | "hold" | "explode" = "connect";
+    let t = 0;
+
+    this.effects.push({
+      update(dt) {
+        t += dt;
+
+        if (phase === "connect") {
+          for (let i = 0; i < lines.length; i++) {
+            const p = Math.max(0, Math.min(1, (t - i * CONNECT_DUR) / CONNECT_DUR));
+            lineBufs[i][3] = srcPos.x + (lineTgts[i].x - srcPos.x) * p;
+            lineBufs[i][4] = srcPos.y + (lineTgts[i].y - srcPos.y) * p;
+            lineBufs[i][5] = srcPos.z + (lineTgts[i].z - srcPos.z) * p;
+            (lines[i].geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+            lineMats[i].opacity = 0.4 + p * 0.5;
+          }
+          const cp = Math.min(t / Math.max(totalConnectT, 0.01), 1);
+          charge.scale.setScalar(1 + Math.sin(t * 20) * 0.2 + cp * 0.5);
+          chargeMat.opacity = 0.3 + cp * 0.4;
+          if (t >= totalConnectT || !targets.length) { phase = "hold"; t = 0; }
+          return true;
+        }
+
+        if (phase === "hold") {
+          const pulse = 0.6 + Math.sin(t * 18) * 0.4;
+          for (const m of lineMats) m.opacity = pulse;
+          chargeMat.opacity = pulse * 0.8;
+          charge.scale.setScalar(1.3 + Math.sin(t * 22) * 0.25);
+          if (t >= HOLD_DUR) {
+            phase = "explode"; t = 0;
+            for (const p of all) { const pv = pieceMeshes.get(p.id); if (pv) pv.group.visible = false; }
+            for (const l of lines) l.visible = false;
+            charge.visible = false;
+            onAudio("kamikaze_explode");
+          }
+          return true;
+        }
+
+        // explode phase
+        const p = Math.min(t / EXPLODE_DUR, 1);
+        for (let i = 0; i < explosions.length; i++) {
+          const fp = p < 0.3 ? p / 0.3 : Math.max(0, 1 - (p - 0.3) / 0.7);
+          explosions[i].scale.setScalar(fp * (2.5 + (i % 3) * 0.8));
+          explodeMats[i].opacity = fp * 0.95;
+        }
+        if (p >= 1) { setTimeout(onComplete, 100); return false; }
+        return true;
+      },
+      dispose() {
+        lines.forEach((l) => { l.geometry.dispose(); scene.remove(l); });
+        lineMats.forEach((m) => m.dispose());
+        charge.geometry.dispose(); chargeMat.dispose(); scene.remove(charge);
+        explosions.forEach((s) => scene.remove(s));
+        explodeMats.forEach((m) => m.dispose());
+      },
+    });
+  }
+
+  // --- Acidic Blast: pieces bubble like being microwaved, then pop -----------
+
+  private startAcidEffect(
+    pieces: { id: string; x: number; y: number }[],
+    onComplete: () => void,
+    onAudio: (evt: string) => void,
+  ): void {
+    const BUBBLE_DUR = 1.1;
+    const POP_DUR = 0.5;
+
+    const toWorld = (p: { x: number; y: number }): THREE.Vector3 => {
+      const elev = this.state?.tiles[p.y * this.w + p.x]?.elevation ?? 0;
+      return new THREE.Vector3(this.worldX(p.x), this.tileTopY(elev) + 0.2, this.worldZ(p.y));
+    };
+
+    const scene = this.scene;
+    const pieceMeshes = this.pieceMeshes;
+
+    const bubbles: THREE.Mesh[] = [];
+    const bubbleMats: THREE.MeshStandardMaterial[] = [];
+    const pops: THREE.Sprite[] = [];
+    const popMats: THREE.SpriteMaterial[] = [];
+
+    for (const piece of pieces) {
+      const pos = toWorld(piece);
+
+      const bMat = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(0x44ff88), emissive: new THREE.Color(0x22cc55),
+        emissiveIntensity: 1.5, transparent: true, opacity: 0.45,
+        depthWrite: false, roughness: 0.55, metalness: 0,
+      });
+      const bubble = new THREE.Mesh(new THREE.SphereGeometry(0.32, 14, 12), bMat);
+      bubble.scale.setScalar(0.05);
+      bubble.position.copy(pos);
+      scene.add(bubble);
+      bubbles.push(bubble);
+      bubbleMats.push(bMat);
+
+      const pMat = new THREE.SpriteMaterial({
+        map: this.glowTex, color: new THREE.Color(0x55ff99),
+        transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
+      });
+      const pop = new THREE.Sprite(pMat);
+      pop.scale.setScalar(0.1);
+      pop.position.copy(pos);
+      scene.add(pop);
+      pops.push(pop);
+      popMats.push(pMat);
+    }
+
+    let phase: "bubble" | "pop" = "bubble";
+    let t = 0;
+
+    this.effects.push({
+      update(dt) {
+        t += dt;
+
+        if (phase === "bubble") {
+          const p = Math.min(t / BUBBLE_DUR, 1);
+          for (let i = 0; i < bubbles.length; i++) {
+            // jittery microwave boil — faster and more violent near pop
+            const speed = 14 + p * 22;
+            const wobX = 1 + Math.sin(t * speed + i * 1.3) * (0.05 + p * 0.12);
+            const wobZ = 1 + Math.sin(t * (speed * 1.3) + i * 2.7) * (0.05 + p * 0.10);
+            const base = 0.05 + p * 0.95;
+            bubbles[i].scale.set(base * wobX, base, base * wobZ);
+            bubbleMats[i].emissiveIntensity = 0.8 + p * 2.0;
+            bubbleMats[i].opacity = 0.3 + p * 0.3;
+          }
+          if (p >= 1) {
+            phase = "pop"; t = 0;
+            for (const piece of pieces) { const pv = pieceMeshes.get(piece.id); if (pv) pv.group.visible = false; }
+            onAudio("acid_pop");
+          }
+          return true;
+        }
+
+        // pop phase
+        const p = Math.min(t / POP_DUR, 1);
+        for (let i = 0; i < bubbles.length; i++) {
+          bubbles[i].scale.setScalar(1 + p * 3.5);
+          bubbleMats[i].opacity = Math.max(0, 0.6 * (1 - p * 1.4));
+          const fp = p < 0.35 ? p / 0.35 : Math.max(0, 1 - (p - 0.35) / 0.65);
+          pops[i].scale.setScalar(fp * 3.0);
+          popMats[i].opacity = fp * 0.85;
+        }
+        if (p >= 1) { setTimeout(onComplete, 100); return false; }
+        return true;
+      },
+      dispose() {
+        bubbles.forEach((b) => { b.geometry.dispose(); scene.remove(b); });
+        bubbleMats.forEach((m) => m.dispose());
+        pops.forEach((s) => scene.remove(s));
+        popMats.forEach((m) => m.dispose());
+      },
+    });
   }
 }
 

@@ -109,6 +109,7 @@ export type ClientMessage =
   | { type: "setReady"; ready: boolean }
   | { type: "startGame" }
   | { type: "intent"; intent: Intent }
+  | { type: "debugGivePowers" }
   | { type: "ping" };
 
 export type ServerMessage =
