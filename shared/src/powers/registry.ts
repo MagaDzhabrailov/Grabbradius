@@ -1,0 +1,657 @@
+// The full power pool (GDD §12). Definitions for all 33; resolvers for the 10
+// MVP powers. Permanent powers are applied on pickup (applyPickup); consumables
+// run through POWER_RESOLVERS on activation.
+
+import { ELEV_MAX, ELEV_MIN, LAVA_TURNS, MAX_GROW, RARITY_WEIGHTS } from "../constants";
+import { inBounds, orbAt, pieceAt, tileAt } from "../board";
+import { TileKind, defaultFlags } from "../types";
+import type { GameState, Piece } from "../types";
+import { randInt, shuffle, weightedPick } from "../rng";
+import type { RngState } from "../rng";
+import { clampElevation } from "../util";
+import type { GameEvent } from "../protocol";
+import { rcrTiles } from "./aoe";
+import { PowerId } from "./types";
+import type { Orientation, PowerDef, PowerTarget, Rarity } from "./types";
+
+type KillCause = "destroy" | "acid" | "lava" | "bomb";
+
+export interface PowerContext {
+  state: GameState;
+  piece: Piece;
+  target: PowerTarget;
+  now: number;
+  events: GameEvent[];
+}
+
+/** Returns an error string, or null on success. */
+export type PowerResolver = (ctx: PowerContext) => string | null;
+
+// --- shared effect helpers -------------------------------------------------
+
+function killPiece(state: GameState, p: Piece, cause: KillCause, events: GameEvent[]): void {
+  delete state.pieces[p.id];
+  events.push({ type: "captured", pieceId: p.id, x: p.x, y: p.y, cause });
+}
+
+function chebyshev(ax: number, ay: number, bx: number, by: number): number {
+  return Math.max(Math.abs(ax - bx), Math.abs(ay - by));
+}
+
+function swapPositions(a: Piece, b: Piece, events: GameEvent[]): void {
+  const ax = a.x;
+  const ay = a.y;
+  const bx = b.x;
+  const by = b.y;
+  a.x = bx;
+  a.y = by;
+  b.x = ax;
+  b.y = ay;
+  events.push({ type: "moved", pieceId: a.id, fromX: ax, fromY: ay, toX: bx, toY: by });
+  events.push({ type: "moved", pieceId: b.id, fromX: bx, fromY: by, toX: ax, toY: ay });
+}
+
+function stripPowers(p: Piece): void {
+  p.powers = [];
+  p.flags.diagonal = false;
+  p.flags.climb = false;
+  p.flags.jumpProof = false;
+  p.flags.growLevel = 0;
+  p.flags.invisible = false;
+}
+
+// --- resolvers (MVP) -------------------------------------------------------
+
+const teleport: PowerResolver = ({ state, piece, target, events }) => {
+  const { x, y } = target;
+  if (x === undefined || y === undefined) return "Pick a destination tile";
+  if (!inBounds(state, x, y)) return "Out of bounds";
+  if (tileAt(state, x, y).kind !== TileKind.Normal) return "Can't teleport onto that tile";
+  if (pieceAt(state, x, y)) return "That tile is occupied";
+  if (orbAt(state, x, y)) return "Collect that orb by moving onto it";
+  const fromX = piece.x;
+  const fromY = piece.y;
+  piece.x = x;
+  piece.y = y;
+  events.push({ type: "moved", pieceId: piece.id, fromX, fromY, toX: x, toY: y });
+  return null;
+};
+
+const raiseLowerTile: PowerResolver = ({ state, piece, target, events }) => {
+  const { x, y, delta } = target;
+  if (x === undefined || y === undefined) return "Pick an adjacent tile";
+  if (delta !== 1 && delta !== -1) return "Choose raise or lower";
+  if (!inBounds(state, x, y)) return "Out of bounds";
+  if (chebyshev(piece.x, piece.y, x, y) !== 1) return "Tile must be adjacent";
+  const t = tileAt(state, x, y);
+  if (t.kind === TileKind.Hole) return "Can't change a hole";
+  t.elevation = clampElevation(t.elevation + delta);
+  events.push({ type: "tilesChanged", tiles: [{ x, y }] });
+  return null;
+};
+
+const wallTrench: PowerResolver = ({ state, piece, target, events }) => {
+  const { orientation, delta } = target;
+  if (orientation !== "row" && orientation !== "column") return "Pick row or column";
+  if (delta !== 1 && delta !== -1) return "Choose wall (+) or trench (-)";
+  const changed: { x: number; y: number }[] = [];
+  for (const c of rcrTiles(state, piece, orientation, piece.flags.growLevel)) {
+    const t = tileAt(state, c.x, c.y);
+    if (t.kind === TileKind.Hole) continue;
+    t.elevation = clampElevation(t.elevation + delta);
+    changed.push(c);
+  }
+  if (changed.length) events.push({ type: "tilesChanged", tiles: changed });
+  return null;
+};
+
+const destroy: PowerResolver = ({ state, piece, target, events }) => {
+  const { orientation } = target;
+  if (!orientation) return "Pick row, column, or radial";
+  const set = tileKeySet(state, piece, orientation);
+  for (const id of Object.keys(state.pieces)) {
+    const p = state.pieces[id];
+    if (!p || p.owner === piece.owner) continue;
+    if (set.has(p.x + "," + p.y)) killPiece(state, p, "destroy", events);
+  }
+  return null;
+};
+
+const acidicBlast: PowerResolver = ({ state, piece, target, events }) => {
+  const { orientation } = target;
+  if (!orientation) return "Pick row, column, or radial";
+  const set = tileKeySet(state, piece, orientation);
+  const changed: { x: number; y: number }[] = [];
+  for (const id of Object.keys(state.pieces)) {
+    const p = state.pieces[id];
+    if (!p || p.owner === piece.owner) continue;
+    if (set.has(p.x + "," + p.y)) {
+      const tx = p.x;
+      const ty = p.y;
+      killPiece(state, p, "acid", events);
+      tileAt(state, tx, ty).kind = TileKind.Hole;
+      changed.push({ x: tx, y: ty });
+    }
+  }
+  if (changed.length) events.push({ type: "tilesChanged", tiles: changed });
+  return null;
+};
+
+const empShock: PowerResolver = ({ state, piece, target }) => {
+  const { orientation } = target;
+  if (!orientation) return "Pick row, column, or radial";
+  const set = tileKeySet(state, piece, orientation);
+  for (const id of Object.keys(state.pieces)) {
+    const p = state.pieces[id];
+    if (!p || p.owner === piece.owner) continue;
+    if (set.has(p.x + "," + p.y)) p.flags.disabledForTurns = Math.max(p.flags.disabledForTurns, 1);
+  }
+  return null;
+};
+
+const multiply: PowerResolver = ({ state, piece, target, events }) => {
+  const { x, y } = target;
+  if (x === undefined || y === undefined) return "Pick an adjacent tile";
+  if (!inBounds(state, x, y)) return "Out of bounds";
+  if (chebyshev(piece.x, piece.y, x, y) !== 1) return "Tile must be adjacent";
+  if (tileAt(state, x, y).kind !== TileKind.Normal) return "Can't spawn there";
+  if (pieceAt(state, x, y)) return "That tile is occupied";
+  if (orbAt(state, x, y)) return "That tile has an orb";
+  const id = "p" + state.nextPieceId++;
+  state.pieces[id] = { id, owner: piece.owner, x, y, powers: [], flags: defaultFlags() };
+  events.push({ type: "pieceSpawned", pieceId: id, x, y });
+  return null;
+};
+
+// --- terrain ---------------------------------------------------------------
+
+const spire: PowerResolver = ({ state, piece, target, events }) => {
+  const { x, y } = target;
+  if (x === undefined || y === undefined) return "Pick an adjacent tile";
+  if (!inBounds(state, x, y)) return "Out of bounds";
+  if (chebyshev(piece.x, piece.y, x, y) !== 1) return "Tile must be adjacent";
+  const t = tileAt(state, x, y);
+  if (t.kind === TileKind.Hole) return "Can't change a hole";
+  t.elevation = ELEV_MAX;
+  events.push({ type: "tilesChanged", tiles: [{ x, y }] });
+  return null;
+};
+
+const faultLine: PowerResolver = ({ state, piece, target, events }) => {
+  const { orientation } = target;
+  if (orientation !== "row" && orientation !== "column") return "Pick row or column";
+  const changed: { x: number; y: number }[] = [];
+  for (const c of rcrTiles(state, piece, orientation, piece.flags.growLevel)) {
+    const t = tileAt(state, c.x, c.y);
+    if (t.kind === TileKind.Hole) continue;
+    t.elevation = ELEV_MIN;
+    changed.push(c);
+  }
+  if (changed.length) events.push({ type: "tilesChanged", tiles: changed });
+  return null;
+};
+
+const moat: PowerResolver = ({ state, piece, events }) => {
+  const changed: { x: number; y: number }[] = [];
+  const center = tileAt(state, piece.x, piece.y);
+  if (center.kind !== TileKind.Hole) {
+    center.elevation = clampElevation(center.elevation + 1);
+    changed.push({ x: piece.x, y: piece.y });
+  }
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      const x = piece.x + dx;
+      const y = piece.y + dy;
+      if (!inBounds(state, x, y)) continue;
+      const t = tileAt(state, x, y);
+      if (t.kind === TileKind.Hole) continue;
+      t.elevation = clampElevation(t.elevation - 1);
+      changed.push({ x, y });
+    }
+  }
+  events.push({ type: "tilesChanged", tiles: changed });
+  return null;
+};
+
+const tectonicShift: PowerResolver = ({ state, events }) => {
+  const all: { x: number; y: number }[] = [];
+  for (let y = 0; y < state.height; y++) {
+    for (let x = 0; x < state.width; x++) if (tileAt(state, x, y).kind !== TileKind.Hole) all.push({ x, y });
+  }
+  shuffle(state.rng, all);
+  const raise = randInt(state.rng, 3, 5);
+  const lower = randInt(state.rng, 3, 5);
+  const changed: { x: number; y: number }[] = [];
+  let i = 0;
+  for (let k = 0; k < raise && i < all.length; k++, i++) {
+    const t = tileAt(state, all[i].x, all[i].y);
+    t.elevation = clampElevation(t.elevation + 1);
+    changed.push(all[i]);
+  }
+  for (let k = 0; k < lower && i < all.length; k++, i++) {
+    const t = tileAt(state, all[i].x, all[i].y);
+    t.elevation = clampElevation(t.elevation - 1);
+    changed.push(all[i]);
+  }
+  if (changed.length) events.push({ type: "tilesChanged", tiles: changed });
+  return null;
+};
+
+const collapseZone: PowerResolver = ({ state, target, events }) => {
+  const { x, y } = target;
+  if (x === undefined || y === undefined) return "Pick a tile";
+  if (!inBounds(state, x, y)) return "Out of bounds";
+  const changed: { x: number; y: number }[] = [];
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const tx = x + dx;
+      const ty = y + dy;
+      if (!inBounds(state, tx, ty)) continue;
+      const t = tileAt(state, tx, ty);
+      if (t.kind === TileKind.Hole) continue;
+      t.elevation = ELEV_MIN;
+      changed.push({ x: tx, y: ty });
+    }
+  }
+  if (changed.length) events.push({ type: "tilesChanged", tiles: changed });
+  return null;
+};
+
+// --- combat ----------------------------------------------------------------
+
+const kamikaze: PowerResolver = ({ state, piece, target, events }) => {
+  const { orientation } = target;
+  if (!orientation) return "Pick row, column, or radial";
+  const set = tileKeySet(state, piece, orientation);
+  for (const id of Object.keys(state.pieces)) {
+    const p = state.pieces[id];
+    if (!p) continue;
+    if (set.has(p.x + "," + p.y)) killPiece(state, p, "destroy", events); // allies + activator included
+  }
+  return null;
+};
+
+const lava: PowerResolver = ({ state, piece, target, events }) => {
+  const { orientation } = target;
+  if (orientation !== "row" && orientation !== "column") return "Pick row or column";
+  const expiry = state.ply + LAVA_TURNS + 1; // lethal for the next LAVA_TURNS turns
+  const changed: { x: number; y: number }[] = [];
+  for (const c of rcrTiles(state, piece, orientation, piece.flags.growLevel)) {
+    if (c.x === piece.x && c.y === piece.y) continue; // don't strand the caster
+    const t = tileAt(state, c.x, c.y);
+    if (t.kind === TileKind.Hole) continue;
+    t.kind = TileKind.Lava;
+    t.expiresPly = expiry;
+    changed.push(c);
+  }
+  if (changed.length) events.push({ type: "tilesChanged", tiles: changed });
+  return null;
+};
+
+const clusterBomb: PowerResolver = ({ state, events }) => {
+  const tiles: { x: number; y: number }[] = [];
+  for (let y = 0; y < state.height; y++) for (let x = 0; x < state.width; x++) tiles.push({ x, y });
+  shuffle(state.rng, tiles);
+  const changed: { x: number; y: number }[] = [];
+  for (let i = 0; i < 3 && i < tiles.length; i++) {
+    const c = tiles[i];
+    const occ = pieceAt(state, c.x, c.y);
+    if (occ) killPiece(state, occ, "bomb", events);
+    const t = tileAt(state, c.x, c.y);
+    if (t.kind !== TileKind.Hole) t.elevation = clampElevation(t.elevation - 1);
+    changed.push(c);
+  }
+  if (changed.length) events.push({ type: "tilesChanged", tiles: changed });
+  return null;
+};
+
+const sniperSight: PowerResolver = ({ state, piece, target, events }) => {
+  const id = target.pieceId;
+  if (!id) return "Pick an enemy exactly 2 tiles away";
+  const tgt = state.pieces[id];
+  if (!tgt) return "No such piece";
+  if (tgt.owner === piece.owner) return "Must target an enemy";
+  const dx = Math.abs(tgt.x - piece.x);
+  const dy = Math.abs(tgt.y - piece.y);
+  const ortho2 = (dx === 2 && dy === 0) || (dy === 2 && dx === 0);
+  const diag2 = dx === 2 && dy === 2;
+  if (!ortho2 && !diag2) return "Target must be exactly 2 tiles away (straight or diagonal)";
+  killPiece(state, tgt, "destroy", events);
+  return null;
+};
+
+// --- repositioning ---------------------------------------------------------
+
+const shadowStep: PowerResolver = ({ state, piece, target, events }) => {
+  const id = target.pieceId;
+  if (!id) return "Pick an enemy within 3 tiles";
+  const tgt = state.pieces[id];
+  if (!tgt) return "No such piece";
+  if (tgt.owner === piece.owner) return "Must target an enemy";
+  if (chebyshev(piece.x, piece.y, tgt.x, tgt.y) > 3) return "Target must be within 3 tiles";
+  swapPositions(piece, tgt, events);
+  return null;
+};
+
+const switcheroo: PowerResolver = ({ state, piece, target, events }) => {
+  const id = target.pieceId;
+  if (!id) return "Pick an allied piece";
+  const tgt = state.pieces[id];
+  if (!tgt) return "No such piece";
+  if (tgt.owner !== piece.owner) return "Must target an allied piece";
+  if (tgt.id === piece.id) return "Pick a different piece";
+  swapPositions(piece, tgt, events);
+  return null;
+};
+
+const scramble: PowerResolver = ({ state, piece, target, events }) => {
+  const { orientation } = target;
+  if (!orientation) return "Pick row, column, or radial";
+  const tiles = rcrTiles(state, piece, orientation, piece.flags.growLevel).filter((c) => tileAt(state, c.x, c.y).kind === TileKind.Normal);
+  const set = new Set(tiles.map((t) => t.x + "," + t.y));
+  const inRange: Piece[] = [];
+  for (const id of Object.keys(state.pieces)) {
+    const p = state.pieces[id];
+    if (set.has(p.x + "," + p.y)) inRange.push(p);
+  }
+  const dests = tiles.slice();
+  shuffle(state.rng, dests);
+  for (let i = 0; i < inRange.length && i < dests.length; i++) {
+    const p = inRange[i];
+    const d = dests[i];
+    if (p.x !== d.x || p.y !== d.y) events.push({ type: "moved", pieceId: p.id, fromX: p.x, fromY: p.y, toX: d.x, toY: d.y });
+    p.x = d.x;
+    p.y = d.y;
+  }
+  return null;
+};
+
+const vortex: PowerResolver = ({ state, piece, events }) => {
+  const claimed = new Set<string>();
+  const moves: { p: Piece; nx: number; ny: number }[] = [];
+  for (const id of Object.keys(state.pieces)) {
+    const p = state.pieces[id];
+    if (p.id === piece.id) continue;
+    const dist = chebyshev(piece.x, piece.y, p.x, p.y);
+    if (dist < 1 || dist > 2) continue;
+    const nx = p.x + Math.sign(piece.x - p.x);
+    const ny = p.y + Math.sign(piece.y - p.y);
+    if (!inBounds(state, nx, ny)) continue;
+    if (nx === piece.x && ny === piece.y) continue;
+    if (tileAt(state, nx, ny).kind === TileKind.Hole) continue;
+    if (pieceAt(state, nx, ny)) continue;
+    const key = nx + "," + ny;
+    if (claimed.has(key)) continue;
+    claimed.add(key);
+    moves.push({ p, nx, ny });
+  }
+  for (const m of moves) {
+    events.push({ type: "moved", pieceId: m.p.id, fromX: m.p.x, fromY: m.p.y, toX: m.nx, toY: m.ny });
+    m.p.x = m.nx;
+    m.p.y = m.ny;
+  }
+  return null;
+};
+
+// --- utility / network -----------------------------------------------------
+
+const refurb: PowerResolver = ({ state, piece, target, events }) => {
+  const { orientation } = target;
+  if (!orientation) return "Pick row, column, or radial";
+  const changed: { x: number; y: number }[] = [];
+  for (const c of rcrTiles(state, piece, orientation, piece.flags.growLevel)) {
+    const t = tileAt(state, c.x, c.y);
+    if (t.kind !== TileKind.Normal) {
+      t.kind = TileKind.Normal;
+      t.expiresPly = undefined;
+      changed.push(c);
+    }
+  }
+  if (changed.length) events.push({ type: "tilesChanged", tiles: changed });
+  return null;
+};
+
+const spyware: PowerResolver = ({ state, piece, target }) => {
+  const { orientation } = target;
+  if (!orientation) return "Pick row, column, or radial";
+  const set = tileKeySet(state, piece, orientation);
+  for (const id of Object.keys(state.pieces)) {
+    const p = state.pieces[id];
+    if (!p || p.owner === piece.owner) continue;
+    if (set.has(p.x + "," + p.y) && !p.flags.bugged.includes(piece.owner)) p.flags.bugged.push(piece.owner);
+  }
+  return null;
+};
+
+const orbicRehash: PowerResolver = ({ state }) => {
+  for (const id of Object.keys(state.orbs)) delete state.orbs[id];
+  return null; // gamestate respawns a fresh set after this resolves
+};
+
+const recruit: PowerResolver = ({ state, piece, target }) => {
+  const { orientation } = target;
+  if (!orientation) return "Pick row, column, or radial";
+  const set = tileKeySet(state, piece, orientation);
+  for (const id of Object.keys(state.pieces)) {
+    const p = state.pieces[id];
+    if (!p || p.owner === piece.owner) continue;
+    if (set.has(p.x + "," + p.y)) {
+      p.owner = piece.owner;
+      p.flags.bugged = [];
+    }
+  }
+  return null;
+};
+
+// --- synergy ---------------------------------------------------------------
+
+const learn: PowerResolver = ({ state, piece, target }) => {
+  const { orientation } = target;
+  if (!orientation) return "Pick row, column, or radial";
+  const set = tileKeySet(state, piece, orientation);
+  for (const id of Object.keys(state.pieces)) {
+    const p = state.pieces[id];
+    if (!p || p.owner !== piece.owner || p.id === piece.id) continue;
+    if (set.has(p.x + "," + p.y)) for (const inst of [...p.powers]) applyPickup(piece, inst.id);
+  }
+  return null;
+};
+
+const pilfer: PowerResolver = ({ state, piece, target }) => {
+  const { orientation } = target;
+  if (!orientation) return "Pick row, column, or radial";
+  const set = tileKeySet(state, piece, orientation);
+  for (const id of Object.keys(state.pieces)) {
+    const p = state.pieces[id];
+    if (!p || p.owner === piece.owner) continue;
+    if (set.has(p.x + "," + p.y)) {
+      for (const inst of [...p.powers]) applyPickup(piece, inst.id);
+      stripPowers(p);
+    }
+  }
+  return null;
+};
+
+const beneficiary: PowerResolver = ({ state, piece }) => {
+  for (const id of Object.keys(state.pieces)) {
+    const p = state.pieces[id];
+    if (!p || p.owner !== piece.owner || p.id === piece.id) continue;
+    for (const inst of [...p.powers]) applyPickup(piece, inst.id);
+    stripPowers(p);
+  }
+  return null;
+};
+
+const doubleTurn: PowerResolver = ({ state }) => {
+  state.bonusMoves += 1;
+  return null;
+};
+
+function tileKeySet(state: GameState, piece: Piece, orientation: "row" | "column" | "radial"): Set<string> {
+  const set = new Set<string>();
+  for (const c of rcrTiles(state, piece, orientation, piece.flags.growLevel)) set.add(c.x + "," + c.y);
+  return set;
+}
+
+/** Apply a power when a piece collects it from an orb. */
+export function applyPickup(piece: Piece, id: PowerId): void {
+  const def = POWER_DEFS[id];
+  if (def.trigger === "permanent") {
+    switch (id) {
+      case PowerId.DiagonalMove:
+        piece.flags.diagonal = true;
+        break;
+      case PowerId.JumpProof:
+        piece.flags.jumpProof = true;
+        break;
+      case PowerId.GrowQuadradius:
+        piece.flags.growLevel = Math.min(MAX_GROW, piece.flags.growLevel + 1);
+        break;
+      case PowerId.ClimbTile:
+        piece.flags.climb = true;
+        break;
+      case PowerId.Invisible:
+        piece.flags.invisible = true;
+        break;
+      default:
+        break;
+    }
+  }
+  piece.powers.push({ id });
+}
+
+let rollable: PowerId[] | null = null;
+function rollablePowers(): PowerId[] {
+  if (!rollable) rollable = Object.values(POWER_DEFS).filter((d) => d.implemented).map((d) => d.id);
+  return rollable;
+}
+
+/** Pick a random implemented power, weighted by rarity (for orb pickups). */
+export function rollPower(rng: RngState): PowerId {
+  return weightedPick(rng, rollablePowers(), (id) => RARITY_WEIGHTS[POWER_DEFS[id].rarity]);
+}
+
+export function getDef(id: PowerId): PowerDef {
+  return POWER_DEFS[id];
+}
+
+/** Build a split power's id, e.g. (Destroy, "row") -> "destroy_row". */
+export function rcrVariant(base: PowerId, o: Orientation): PowerId {
+  return `${base}_${o}`;
+}
+
+// --- definition table + resolver map ---------------------------------------
+// Row/Column/Radial powers and Wall/Trench are split into separate collectible
+// powers, each with a baked orientation (no in-power orientation choice).
+
+function def(d: PowerDef): PowerDef {
+  return d;
+}
+
+const O3: Orientation[] = ["row", "column", "radial"];
+const O2: Orientation[] = ["row", "column"];
+const OLABEL: Record<Orientation, string> = { row: "Row", column: "Column", radial: "Radial" };
+const OAREA: Record<Orientation, string> = { row: "row", column: "column", radial: "radial area" };
+
+// Powers that are NOT split (fixed defs).
+const STATIC_DEFS: PowerDef[] = [
+  def({ id: PowerId.DiagonalMove, name: "Diagonal Move", category: "Mobility", trigger: "permanent", rarity: "common", aoe: "self", target: "none", implemented: true, description: "Piece can permanently move and capture diagonally." }),
+  def({ id: PowerId.ClimbTile, name: "Climb Tile", category: "Mobility", trigger: "permanent", rarity: "common", aoe: "self", target: "none", implemented: true, description: "Can move onto any tile regardless of height differential." }),
+  def({ id: PowerId.DoubleTurn, name: "Double Turn", category: "Mobility", trigger: "consumable", rarity: "uncommon", aoe: "self", target: "none", implemented: true, description: "Take another action immediately (move again this turn)." }),
+  def({ id: PowerId.Teleport, name: "Teleport", category: "Mobility", trigger: "consumable", rarity: "uncommon", aoe: "global", target: "tile", implemented: true, description: "Move to any empty tile, ignoring height and distance." }),
+  def({ id: PowerId.ShadowStep, name: "Shadow Step", category: "Mobility", trigger: "consumable", rarity: "uncommon", aoe: "single", target: "piece", implemented: true, description: "Swap positions with any enemy piece within 3 tiles." }),
+  def({ id: PowerId.Switcheroo, name: "Switcheroo", category: "Mobility", trigger: "consumable", rarity: "rare", aoe: "global", target: "piece", implemented: true, description: "Swap position with any allied piece." }),
+  def({ id: PowerId.Vortex, name: "Vortex", category: "Mobility", trigger: "consumable", rarity: "rare", aoe: "radial", target: "none", implemented: true, description: "Pulls all pieces within 2 tiles one tile closer to this piece." }),
+  def({ id: PowerId.RaiseLowerTile, name: "Raise / Lower Tile", category: "Terrain", trigger: "consumable", rarity: "common", aoe: "single", target: "tile", signed: true, implemented: true, description: "Adjust a single adjacent tile's height by +1 or -1." }),
+  def({ id: PowerId.Moat, name: "Moat", category: "Terrain", trigger: "consumable", rarity: "common", aoe: "area", target: "none", implemented: true, description: "Lowers the 8 surrounding tiles by -1; raises the center tile by +1." }),
+  def({ id: PowerId.Spire, name: "Spire", category: "Terrain", trigger: "consumable", rarity: "uncommon", aoe: "single", target: "tile", implemented: true, description: "Raises a chosen adjacent tile to maximum height." }),
+  def({ id: PowerId.TectonicShift, name: "Tectonic Shift", category: "Terrain", trigger: "consumable", rarity: "rare", aoe: "global", target: "none", implemented: true, description: "Randomly raises 3–5 tiles by +1 and lowers 3–5 tiles by -1." }),
+  def({ id: PowerId.CollapseZone, name: "Collapse Zone", category: "Terrain", trigger: "consumable", rarity: "rare", aoe: "area", target: "tile", implemented: true, description: "Forces a 3×3 grid (centered on the chosen tile) to the lowest elevation." }),
+  def({ id: PowerId.SniperSight, name: "Sniper Sight", category: "Combat", trigger: "consumable", rarity: "uncommon", aoe: "single", target: "piece", implemented: true, description: "Capture an enemy exactly 2 tiles away — straight line or diagonal." }),
+  def({ id: PowerId.ClusterBomb, name: "Cluster Bomb", category: "Combat", trigger: "consumable", rarity: "rare", aoe: "global", target: "none", implemented: true, description: "Drops 3 random bombs; destroys hit pieces and punches tiles down 1 level." }),
+  def({ id: PowerId.JumpProof, name: "Jump Proof", category: "Defense", trigger: "permanent", rarity: "common", aoe: "self", target: "none", implemented: true, description: "Cannot be captured by standard capture (still vulnerable to powers/swaps)." }),
+  def({ id: PowerId.Invisible, name: "Invisible", category: "Defense", trigger: "permanent", rarity: "uncommon", aoe: "self", target: "none", implemented: true, description: "Opponents cannot see this piece; it flickers once every 3 rounds." }),
+  def({ id: PowerId.GrowQuadradius, name: "Grow Quadradius", category: "Utility", trigger: "permanent", rarity: "uncommon", aoe: "self", target: "none", implemented: true, description: "Extends the range of this piece's row/column/radial powers. Stacks up to 3×." }),
+  def({ id: PowerId.Multiply, name: "Multiply", category: "Utility", trigger: "consumable", rarity: "rare", aoe: "single", target: "tile", implemented: true, description: "Spawns a new, powerless allied piece on an adjacent tile." }),
+  def({ id: PowerId.OrbicRehash, name: "Orbic Rehash", category: "Utility", trigger: "consumable", rarity: "rare", aoe: "global", target: "none", implemented: true, description: "Wipes all uncollected orbs from the board and respawns a fresh set." }),
+  def({ id: PowerId.Beneficiary, name: "Beneficiary", category: "Synergy", trigger: "consumable", rarity: "rare", aoe: "global", target: "none", implemented: true, description: "All other allied pieces transfer their powers onto this single piece." }),
+];
+
+const STATIC_RESOLVERS: [PowerId, PowerResolver][] = [
+  [PowerId.Teleport, teleport],
+  [PowerId.RaiseLowerTile, raiseLowerTile],
+  [PowerId.Multiply, multiply],
+  [PowerId.Spire, spire],
+  [PowerId.Moat, moat],
+  [PowerId.TectonicShift, tectonicShift],
+  [PowerId.CollapseZone, collapseZone],
+  [PowerId.ClusterBomb, clusterBomb],
+  [PowerId.SniperSight, sniperSight],
+  [PowerId.ShadowStep, shadowStep],
+  [PowerId.Switcheroo, switcheroo],
+  [PowerId.Vortex, vortex],
+  [PowerId.DoubleTurn, doubleTurn],
+  [PowerId.OrbicRehash, orbicRehash],
+  [PowerId.Beneficiary, beneficiary],
+];
+
+interface SplitSpec {
+  id: PowerId;
+  name: string;
+  category: string;
+  rarity: Rarity;
+  resolver: PowerResolver;
+  orientations: Orientation[];
+  desc: (area: string) => string;
+  delta?: 1 | -1;
+}
+
+const SPLITS: SplitSpec[] = [
+  { id: PowerId.Destroy, name: "Destroy", category: "Combat", rarity: "uncommon", resolver: destroy, orientations: O3, desc: (a) => `Destroys all enemy pieces in the ${a}.` },
+  { id: PowerId.AcidicBlast, name: "Acidic Blast", category: "Combat", rarity: "uncommon", resolver: acidicBlast, orientations: O3, desc: (a) => `Destroys enemies in the ${a}; tiles where they die become permanent holes.` },
+  { id: PowerId.Kamikaze, name: "Kamikaze", category: "Combat", rarity: "rare", resolver: kamikaze, orientations: O3, desc: (a) => `Destroys everything in the ${a}, including allies and the activator.` },
+  { id: PowerId.EmpShock, name: "EMP Shock", category: "Utility", rarity: "common", resolver: empShock, orientations: O3, desc: (a) => `Disables enemy pieces in the ${a} for 1 turn.` },
+  { id: PowerId.Refurb, name: "Refurb", category: "Utility", rarity: "common", resolver: refurb, orientations: O3, desc: (a) => `Clears hazards from the ${a}. Elevation remains.` },
+  { id: PowerId.Spyware, name: "Spyware", category: "Utility", rarity: "common", resolver: spyware, orientations: O3, desc: (a) => `Bugs enemies in the ${a}, revealing their inventory to you.` },
+  { id: PowerId.Recruit, name: "Recruit", category: "Network", rarity: "rare", resolver: recruit, orientations: O3, desc: (a) => `Converts enemies in the ${a} to your squadron, keeping their powers.` },
+  { id: PowerId.Learn, name: "Learn", category: "Synergy", rarity: "uncommon", resolver: learn, orientations: O3, desc: (a) => `Learns all powers of allied pieces in the ${a}.` },
+  { id: PowerId.Pilfer, name: "Pilfer", category: "Synergy", rarity: "uncommon", resolver: pilfer, orientations: O3, desc: (a) => `Steals all powers from enemies in the ${a}, leaving them empty.` },
+  { id: PowerId.Scramble, name: "Scramble", category: "Mobility", rarity: "rare", resolver: scramble, orientations: O3, desc: (a) => `Randomly redistributes all pieces in the ${a}.` },
+  { id: PowerId.FaultLine, name: "Fault Line", category: "Terrain", rarity: "uncommon", resolver: faultLine, orientations: O2, desc: (a) => `Forces the ${a} to the lowest elevation.` },
+  { id: PowerId.Lava, name: "Lava", category: "Combat", rarity: "rare", resolver: lava, orientations: O2, desc: (a) => `Turns the ${a} into lava — instant death to anything entering, for a few turns.` },
+  { id: PowerId.Wall, name: "Wall", category: "Terrain", rarity: "common", resolver: wallTrench, orientations: O2, delta: 1, desc: (a) => `Raises the entire ${a} by 1.` },
+  { id: PowerId.Trench, name: "Trench", category: "Terrain", rarity: "common", resolver: wallTrench, orientations: O2, delta: -1, desc: (a) => `Lowers the entire ${a} by 1.` },
+];
+
+/** Wraps a resolver so it always acts with a fixed orientation/delta. */
+function inject(base: PowerResolver, extra: Partial<PowerTarget>): PowerResolver {
+  return (ctx) => base({ ...ctx, target: { ...ctx.target, ...extra } });
+}
+
+const builtDefs: Record<string, PowerDef> = {};
+const builtResolvers: Record<string, PowerResolver> = {};
+for (const d of STATIC_DEFS) builtDefs[d.id] = d;
+for (const [id, r] of STATIC_RESOLVERS) builtResolvers[id] = r;
+for (const s of SPLITS) {
+  for (const o of s.orientations) {
+    const vid = rcrVariant(s.id, o);
+    builtDefs[vid] = def({
+      id: vid,
+      name: `${s.name} ${OLABEL[o]}`,
+      category: s.category,
+      trigger: "consumable",
+      rarity: s.rarity,
+      aoe: o,
+      target: "none",
+      bakedOrientation: o,
+      implemented: true,
+      description: s.desc(OAREA[o]),
+    });
+    builtResolvers[vid] = inject(s.resolver, s.delta !== undefined ? { orientation: o, delta: s.delta } : { orientation: o });
+  }
+}
+
+export const POWER_DEFS: Record<string, PowerDef> = builtDefs;
+export const POWER_RESOLVERS: Record<string, PowerResolver> = builtResolvers;
+export const POWER_LIST: PowerDef[] = Object.values(POWER_DEFS);

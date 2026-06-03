@@ -1,0 +1,64 @@
+// Central, tunable game constants. Several GDD values were inconsistent; the
+// chosen defaults are documented inline so they're easy to change later.
+
+/** Elevation range. GDD: "roughly from -2 to +2". */
+export const ELEV_MIN = -2;
+export const ELEV_MAX = 2;
+
+/** Server-authoritative seconds per turn (GDD §5, "default 45s"). */
+export const TURN_SECONDS = 45;
+
+/**
+ * Orb spawn cadence in rounds. GDD is inconsistent: §3/§4 say ~3 rounds, §10
+ * says ~7. We default to 3 (matches the "game opens up after ~3 rounds" pacing).
+ */
+export const ORB_SPAWN_EVERY_ROUNDS = 3;
+/** Orbs per spawn ≈ tiles / divisor, floored to a minimum. */
+export const ORB_SPAWN_DIVISOR = 40;
+export const ORB_MIN_PER_SPAWN = 2;
+
+/** Grow Quadradius stacks up to 3× (GDD §12.5). */
+export const MAX_GROW = 3;
+
+/** How many turns a Lava tile stays lethal before reverting to normal. */
+export const LAVA_TURNS = 3;
+
+export const MIN_PLAYERS = 2;
+export const MAX_PLAYERS = 6;
+
+/**
+ * Board size + pieces-per-player by player count (GDD §10 table).
+ * §10 text says "2–5" but the table goes to 6, so we support 2–6 (superset).
+ */
+export interface BoardSpec {
+  width: number;
+  height: number;
+  piecesPerPlayer: number;
+}
+export const BOARD_SPECS: Record<number, BoardSpec> = {
+  2: { width: 10, height: 8, piecesPerPlayer: 20 },
+  3: { width: 12, height: 10, piecesPerPlayer: 16 },
+  4: { width: 14, height: 12, piecesPerPlayer: 14 },
+  5: { width: 16, height: 16, piecesPerPlayer: 12 },
+  6: { width: 16, height: 14, piecesPerPlayer: 12 },
+};
+
+/** Distinct, saturated neon colors per player (GDD §7 "per-player color"). */
+export const PLAYER_COLORS = [
+  "#ff3b6b", // magenta-red
+  "#36c5ff", // cobalt
+  "#3bff9d", // emerald
+  "#ffd23b", // gold
+  "#b06bff", // violet
+  "#ff8f3b", // orange
+];
+
+/** Spawn-weight by rarity for the orb generator (GDD §12.1). */
+export const RARITY_WEIGHTS: Record<"common" | "uncommon" | "rare", number> = {
+  common: 60,
+  uncommon: 30,
+  rare: 10,
+};
+
+/** Max log entries retained in game state. */
+export const LOG_LIMIT = 120;

@@ -1,0 +1,183 @@
+import { POWER_DEFS, POWER_LIST, PowerId } from "@quadradius/shared";
+import type { ClientGameState, ClientPiece, Orientation } from "@quadradius/shared";
+import { clear, h } from "./dom";
+
+export interface PowerActions {
+  isMyTurn: () => boolean;
+  activateOrientation: (pieceId: string, power: PowerId, orientation: Orientation, delta?: 1 | -1) => void;
+  activateNone: (pieceId: string, power: PowerId) => void;
+  beginTilePower: (pieceId: string, power: PowerId, delta?: 1 | -1) => void;
+  beginPiecePower: (pieceId: string, power: PowerId) => void;
+  previewOrientation: (pieceId: string, power: PowerId, orientation: Orientation) => void;
+  clearPreview: () => void;
+}
+
+const OLABEL: Record<Orientation, string> = { row: "Row", column: "Col", radial: "Rad" };
+
+export class PowerPanel {
+  private root: HTMLElement;
+  private tabsEl: HTMLElement;
+  private bodyEl: HTMLElement;
+  private tab: "my" | "pool" = "my";
+
+  constructor(parent: HTMLElement, private actions: PowerActions) {
+    this.tabsEl = h("div", { class: "tabs" }, [
+      h("button", { class: "tab active", onclick: () => this.setTab("my") }, ["My Powers"]),
+      h("button", { class: "tab", onclick: () => this.setTab("pool") }, ["Power Pool"]),
+    ]);
+    this.bodyEl = h("div", { class: "panel-body" });
+    this.root = h("div", { class: "panel hud-right", style: "display:none" }, [this.tabsEl, this.bodyEl]);
+    parent.append(this.root);
+  }
+
+  show(): void {
+    this.root.style.display = "";
+  }
+
+  private setTab(t: "my" | "pool"): void {
+    this.tab = t;
+    [...this.tabsEl.children].forEach((c, i) => c.classList.toggle("active", (t === "my") === (i === 0)));
+    if (this.lastState) this.update(this.lastState, this.lastSelected);
+  }
+
+  private lastState: ClientGameState | null = null;
+  private lastSelected: string | null = null;
+
+  update(state: ClientGameState, selectedPieceId: string | null): void {
+    this.lastState = state;
+    this.lastSelected = selectedPieceId;
+    clear(this.bodyEl);
+    if (this.tab === "pool") return this.renderPool();
+    this.renderMy(state, selectedPieceId);
+  }
+
+  private renderMy(state: ClientGameState, selectedPieceId: string | null): void {
+    const piece = selectedPieceId ? state.pieces.find((p) => p.id === selectedPieceId) : null;
+    if (!piece || piece.owner !== state.youId || !piece.flags) {
+      this.bodyEl.append(h("p", { class: "hint" }, ["Select one of your pieces to see its powers."]));
+      return;
+    }
+
+    // Passive buffs (from flags so duplicates don't double up).
+    const passives: string[] = [];
+    if (piece.flags.diagonal) passives.push("Diagonal");
+    if (piece.flags.jumpProof) passives.push("Jump Proof");
+    if (piece.flags.climb) passives.push("Climb");
+    if (piece.flags.growLevel > 0) passives.push(`Grow ×${piece.flags.growLevel}`);
+    if (passives.length) {
+      this.bodyEl.append(
+        h("div", { class: "badges" }, passives.map((t) => h("span", { class: "badge" }, [t]))),
+      );
+    }
+
+    // Consumable inventory, grouped with counts.
+    const counts = new Map<PowerId, number>();
+    for (const inst of piece.powers ?? []) {
+      const def = POWER_DEFS[inst.id];
+      if (def.trigger === "consumable") counts.set(inst.id, (counts.get(inst.id) ?? 0) + 1);
+    }
+
+    if (counts.size === 0 && passives.length === 0) {
+      this.bodyEl.append(h("p", { class: "hint" }, ["This piece has no powers yet. Collect orbs!"]));
+    }
+
+    const disabled = !this.actions.isMyTurn() || piece.disabled;
+    if (piece.disabled) this.bodyEl.append(h("p", { class: "hint warn" }, ["This piece is EMP-disabled this turn."]));
+
+    for (const [id, count] of counts) {
+      const def = POWER_DEFS[id];
+      const row = h("div", { class: "power" }, [
+        h("div", { class: "phead" }, [
+          h("span", { class: "ptitle" }, [def.name + (count > 1 ? ` ×${count}` : "")]),
+          h("span", { class: "q", title: def.description }, ["?"]),
+        ]),
+      ]);
+      const controls = h("div", { class: "pctrls" });
+
+      if (def.target === "rcr") {
+        const orientations = def.orientations ?? ["row", "column", "radial"];
+        if (def.signed) {
+          for (const sign of [1, -1] as const) {
+            for (const o of orientations) {
+              controls.append(this.orientBtn(piece.id, id, o, disabled, `${sign === 1 ? "Wall" : "Trench"} ${OLABEL[o]}`, sign));
+            }
+          }
+        } else {
+          for (const o of orientations) {
+            controls.append(this.orientBtn(piece.id, id, o, disabled, OLABEL[o]));
+          }
+        }
+      } else if (def.target === "tile") {
+        if (def.signed) {
+          controls.append(this.tileBtn(piece.id, id, "Raise", disabled, 1));
+          controls.append(this.tileBtn(piece.id, id, "Lower", disabled, -1));
+        } else {
+          controls.append(this.tileBtn(piece.id, id, "Use", disabled));
+        }
+      } else if (def.target === "piece") {
+        controls.append(
+          h("button", {
+            class: "btn small",
+            disabled: disabled ? "disabled" : null,
+            onclick: () => !disabled && this.actions.beginPiecePower(piece.id, id),
+          }, ["Pick target"]),
+        );
+      } else {
+        // target === "none". Split powers carry a baked orientation; preview it on hover.
+        const o = def.bakedOrientation;
+        controls.append(
+          h("button", {
+            class: "btn small",
+            disabled: disabled ? "disabled" : null,
+            onmouseenter: () => { if (!disabled && o) this.actions.previewOrientation(piece.id, id, o); },
+            onmouseleave: () => { if (o) this.actions.clearPreview(); },
+            onclick: () => !disabled && this.actions.activateNone(piece.id, id),
+          }, ["Use"]),
+        );
+      }
+      row.append(controls);
+      this.bodyEl.append(row);
+    }
+  }
+
+  private orientBtn(pieceId: string, power: PowerId, o: Orientation, disabled: boolean, label: string, delta?: 1 | -1): HTMLElement {
+    return h("button", {
+      class: "btn small",
+      disabled: disabled ? "disabled" : null,
+      onmouseenter: () => !disabled && this.actions.previewOrientation(pieceId, power, o),
+      onmouseleave: () => this.actions.clearPreview(),
+      onclick: () => !disabled && this.actions.activateOrientation(pieceId, power, o, delta),
+    }, [label]);
+  }
+
+  private tileBtn(pieceId: string, power: PowerId, label: string, disabled: boolean, delta?: 1 | -1): HTMLElement {
+    return h("button", {
+      class: "btn small",
+      disabled: disabled ? "disabled" : null,
+      onclick: () => !disabled && this.actions.beginTilePower(pieceId, power, delta),
+    }, [label]);
+  }
+
+  private renderPool(): void {
+    const byCat = new Map<string, typeof POWER_LIST>();
+    for (const d of POWER_LIST) {
+      if (!byCat.has(d.category)) byCat.set(d.category, []);
+      byCat.get(d.category)!.push(d);
+    }
+    for (const [cat, defs] of byCat) {
+      this.bodyEl.append(h("div", { class: "cathead" }, [cat]));
+      for (const d of defs) {
+        this.bodyEl.append(
+          h("div", { class: "pooldef" + (d.implemented ? "" : " soon") }, [
+            h("div", { class: "phead" }, [
+              h("span", { class: "ptitle" }, [d.name]),
+              h("span", { class: "meta" }, [`${d.trigger} · ${d.rarity}`]),
+              d.implemented ? document.createTextNode("") : h("span", { class: "tag wait" }, ["soon"]),
+            ]),
+            h("div", { class: "pdesc" }, [d.description]),
+          ]),
+        );
+      }
+    }
+  }
+}

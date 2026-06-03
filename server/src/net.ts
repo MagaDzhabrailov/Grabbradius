@@ -1,0 +1,100 @@
+import { WebSocket } from "ws";
+import { countPieces, territoryControl } from "@quadradius/shared";
+import type {
+  ClientGameState,
+  ClientPiece,
+  ClientPlayer,
+  GameState,
+  ServerMessage,
+} from "@quadradius/shared";
+
+export function send(ws: WebSocket | null, msg: ServerMessage): void {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+}
+
+/**
+ * Builds the redacted view of the game for one recipient — this is where the
+ * bluff layer is enforced. Own pieces include full inventories + flags; enemy
+ * pieces expose only whether they carry *something*.
+ */
+export function buildClientState(game: GameState, recipientId: string): ClientGameState {
+  const territory = territoryControl(game);
+
+  const flicker = game.round % 3 === 0; // invisible pieces blink into view every 3rd round
+  const pieces: ClientPiece[] = [];
+  for (const p of Object.values(game.pieces)) {
+    // Permanent power-up cues are public (everyone sees a piece is buffed). The
+    // hidden consumable inventory stays redacted (only the carriesPower flag).
+    const base = {
+      id: p.id,
+      owner: p.owner,
+      x: p.x,
+      y: p.y,
+      disabled: p.flags.disabledForTurns > 0,
+      cueJumpProof: p.flags.jumpProof,
+      cueClimb: p.flags.climb,
+      cueGrow: p.flags.growLevel,
+      bugged: p.flags.bugged,
+    };
+    if (p.owner === recipientId) {
+      pieces.push({ ...base, invisible: p.flags.invisible, powers: p.powers, flags: p.flags });
+      continue;
+    }
+    // Invisible enemy pieces are hidden unless they're flickering or you've bugged them.
+    const bugged = p.flags.bugged.includes(recipientId);
+    if (p.flags.invisible && !flicker && !bugged) continue;
+    if (bugged) {
+      pieces.push({ ...base, powers: p.powers, flags: p.flags }); // Spyware reveal
+    } else {
+      pieces.push({ ...base, carriesPower: p.powers.length > 0 });
+    }
+  }
+
+  const players: ClientPlayer[] = game.players.map((pl) => ({
+    id: pl.id,
+    name: pl.name,
+    color: pl.color,
+    seat: pl.seat,
+    alive: pl.alive,
+    connected: pl.connected,
+    pieceCount: countPieces(game, pl.id),
+    orbControl: territory[pl.id] ?? 0,
+  }));
+
+  return {
+    phase: game.phase,
+    width: game.width,
+    height: game.height,
+    tiles: game.tiles,
+    pieces,
+    orbs: Object.values(game.orbs),
+    players,
+    currentPlayerId: game.currentPlayerId,
+    round: game.round,
+    turnDeadline: game.turnDeadline,
+    winner: game.winner,
+    youId: recipientId,
+    log: game.log,
+  };
+}
+
+const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ"; // no I/O for readability
+
+export function randomCode(len = 4): string {
+  let out = "";
+  for (let i = 0; i < len; i++) out += CODE_ALPHABET[Math.floor(Math.random() * CODE_ALPHABET.length)];
+  return out;
+}
+
+export function randomToken(): string {
+  return globalThis.crypto.randomUUID();
+}
+
+export function shortId(): string {
+  return globalThis.crypto.randomUUID().slice(0, 8);
+}
+
+export function cleanName(name: unknown): string {
+  const s = (name ?? "").toString().trim().slice(0, 16);
+  return s || "Player";
+}

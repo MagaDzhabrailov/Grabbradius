@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm --version)",
+      "Bash(npm install *)",
+      "Bash(npm run *)",
+      "Bash(node server/src/index.ts)",
+      "Bash(npx tsx *)",
+      "Bash(curl -s -o NUL -w \"HTTP %{http_code}  type=%{content_type}  size=%{size_download}\\\\n\" http://localhost:8080/)",
+      "Bash(curl -s http://localhost:8080/)",
+      "PowerShell($c = Get-NetTCPConnection -LocalPort 8080 -State Listen -ErrorAction SilentlyContinue; if \\($c\\) { $c | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { try { Stop-Process -Id $_ -Force -ErrorAction Stop; \"stopped PID $_\" } catch {} } } else { \"nothing on 8080\" })",
+      "Bash(npx vitest *)",
+      "Bash(npm start *)",
+      "mcp__Claude_Preview__preview_start"
+    ]
+  }
+}

@@ -1,0 +1,356 @@
+import "./style.css";
+import { rcrTiles } from "@quadradius/shared";
+import type {
+  ClientGameState,
+  ClientPiece,
+  GameEvent,
+  GameState,
+  Orientation,
+  Piece,
+  PowerId,
+  ServerMessage,
+} from "@quadradius/shared";
+import { Connection } from "./net/connection";
+import { View } from "./render/view";
+import type { Highlight, PickResult } from "./render/view";
+import { Hud } from "./ui/hud";
+import { LobbyUI } from "./ui/lobby";
+import { PowerPanel } from "./ui/powerpanel";
+import { AudioManager } from "./audio/audio";
+import { clientLegalMoves } from "./input/rules";
+
+const MOVE_COLOR = 0x3bdc8c;
+const CAPTURE_COLOR = 0xff6b8a;
+const CANDIDATE_COLOR = 0x36c5ff;
+const TARGET_COLOR = 0xff4060;
+
+class App {
+  private conn = new Connection();
+  private view: View;
+  private hud: Hud;
+  private lobby: LobbyUI;
+  private panel: PowerPanel;
+  private audio = new AudioManager();
+
+  private state: ClientGameState | null = null;
+  private youId = "";
+  private token = "";
+  private code = "";
+
+  private selectedId: string | null = null;
+  private pending: { pieceId: string; power: PowerId; delta?: 1 | -1; mode: "tile" | "piece" } | null = null;
+  private candidates = new Set<string>();
+  private inGame = false;
+
+  constructor() {
+    const appEl = document.getElementById("app")!;
+    const ui = document.createElement("div");
+    ui.id = "ui";
+    document.body.append(ui);
+
+    this.view = new View(appEl);
+    this.lobby = new LobbyUI(ui, {
+      onCreate: (name, count) => this.conn.send({ type: "createRoom", name, playerCount: count }),
+      onJoin: (code, name) => this.conn.send({ type: "joinRoom", code, name }),
+      onReady: (ready) => this.conn.send({ type: "setReady", ready }),
+      onStart: () => this.conn.send({ type: "startGame" }),
+    });
+    this.hud = new Hud(ui, {
+      onChat: (text) => this.conn.send({ type: "intent", intent: { type: "chat", text } }),
+      onResign: () => this.conn.send({ type: "intent", intent: { type: "resign" } }),
+      onToggleMute: () => this.audio.toggleMute(),
+    });
+    this.panel = new PowerPanel(ui, {
+      isMyTurn: () => this.isMyTurn(),
+      activateOrientation: (pid, power, o, delta) => this.activateOrientation(pid, power, o, delta),
+      activateNone: (pid, power) => this.activateNone(pid, power),
+      beginTilePower: (pid, power, delta) => this.beginTilePower(pid, power, delta),
+      beginPiecePower: (pid, power) => this.beginPiecePower(pid, power),
+      previewOrientation: (pid, power, o) => this.previewOrientation(pid, power, o),
+      clearPreview: () => this.recomputeHighlights(),
+    });
+
+    this.wireConnection();
+    this.wirePointer();
+
+    // Debug handle (used by automated end-to-end checks / console tinkering).
+    (window as unknown as { __qr: App }).__qr = this;
+
+    const hashCode = location.hash.replace(/^#/, "").toUpperCase().slice(0, 4);
+    this.lobby.showEntry(hashCode);
+    this.conn.connect();
+  }
+
+  // --- connection ---------------------------------------------------------
+  private wireConnection(): void {
+    this.conn.onOpen = () => {
+      if (this.token && this.code) this.conn.send({ type: "rejoin", code: this.code, token: this.token });
+    };
+    this.conn.onClose = () => {
+      this.hud.toast("Connection lost — reconnecting…");
+      setTimeout(() => this.conn.connect(), 1200);
+    };
+    this.conn.onMessage = (m) => this.handle(m);
+  }
+
+  private handle(m: ServerMessage): void {
+    switch (m.type) {
+      case "error":
+        this.hud.toast(m.message);
+        this.audio.play("error");
+        break;
+      case "roomJoined":
+        this.youId = m.youId;
+        this.token = m.token;
+        this.code = m.code;
+        location.hash = m.code;
+        if (m.lobby.phase === "lobby") this.lobby.showRoom(m.lobby, this.youId);
+        else this.lobby.hide();
+        break;
+      case "lobby":
+        if (m.lobby.phase === "lobby") this.lobby.showRoom(m.lobby, this.youId);
+        else this.lobby.hide();
+        break;
+      case "state":
+        this.onState(m.state, m.events);
+        break;
+      default:
+        break;
+    }
+  }
+
+  private onState(state: ClientGameState, events: GameEvent[]): void {
+    const prevTurn = this.state?.currentPlayerId;
+    this.state = state;
+
+    if (!this.inGame) {
+      this.inGame = true;
+      this.lobby.hide();
+      this.hud.show();
+      this.panel.show();
+    }
+
+    // Drop a stale selection (piece captured, or no longer ours).
+    if (this.selectedId && !state.pieces.some((p) => p.id === this.selectedId && p.owner === this.youId)) {
+      this.selectedId = null;
+    }
+    if (!this.isMyTurn()) this.pending = null;
+
+    this.view.setState(state);
+    this.hud.update(state);
+    this.panel.update(state, this.selectedId);
+    this.view.setSelection(this.selectedId);
+    this.recomputeHighlights();
+
+    this.playEvents(events, prevTurn);
+
+    if (state.phase === "ended") {
+      const winner = state.players.find((p) => p.id === state.winner);
+      this.hud.banner(state.winner === this.youId ? "You win! 🏆" : winner ? `${winner.name} wins!` : "Game over");
+    } else {
+      this.hud.clearBanner();
+    }
+  }
+
+  private playEvents(events: GameEvent[], prevTurn?: string): void {
+    for (const e of events) {
+      switch (e.type) {
+        case "moved": this.audio.play("move"); break;
+        case "captured": this.audio.play("capture"); break;
+        case "orbCollected": this.audio.play("orb"); break;
+        case "orbsSpawned": this.audio.play("orbSpawn"); break;
+        case "powerActivated": this.audio.play("power"); break;
+        case "gameOver": this.audio.play(e.winner === this.youId ? "win" : "error"); break;
+        default: break;
+      }
+    }
+    if (this.state && this.state.currentPlayerId !== prevTurn && this.isMyTurn()) this.audio.play("turn");
+  }
+
+  // --- interaction --------------------------------------------------------
+  private isMyTurn(): boolean {
+    return !!this.state && this.state.phase === "playing" && this.state.currentPlayerId === this.youId;
+  }
+
+  private piece(id: string | null): ClientPiece | undefined {
+    return id ? this.state?.pieces.find((p) => p.id === id) : undefined;
+  }
+
+  private wirePointer(): void {
+    const dom = this.view.renderer.domElement;
+    dom.addEventListener("pointermove", (e) => this.view.setHover(this.view.pick(e.clientX, e.clientY)));
+    dom.addEventListener("pointerdown", () => this.audio.resume());
+    dom.addEventListener("click", (e) => this.handleClick(this.view.pick(e.clientX, e.clientY)));
+    dom.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      this.deselect();
+    });
+  }
+
+  private handleClick(pick: PickResult | null): void {
+    if (!this.state) return;
+
+    if (this.pending) {
+      const hit = pick && this.candidates.has(pick.x + "," + pick.y);
+      if (hit && this.pending.mode === "piece" && pick.pieceId) {
+        this.conn.send({
+          type: "intent",
+          intent: { type: "activatePower", pieceId: this.pending.pieceId, power: this.pending.power, target: { pieceId: pick.pieceId } },
+        });
+      } else if (hit && this.pending.mode === "tile") {
+        this.conn.send({
+          type: "intent",
+          intent: { type: "activatePower", pieceId: this.pending.pieceId, power: this.pending.power, target: { x: pick.x, y: pick.y, delta: this.pending.delta } },
+        });
+      }
+      this.pending = null;
+      this.candidates.clear();
+      this.recomputeHighlights();
+      return;
+    }
+
+    if (pick?.pieceId) {
+      const p = this.piece(pick.pieceId);
+      if (p && p.owner === this.youId) {
+        this.selectPiece(pick.pieceId);
+        return;
+      }
+    }
+
+    const sel = this.piece(this.selectedId);
+    if (sel && this.isMyTurn() && pick && clientLegalMoves(this.state, sel).some((m) => m.x === pick.x && m.y === pick.y)) {
+      this.conn.send({ type: "intent", intent: { type: "move", pieceId: sel.id, x: pick.x, y: pick.y } });
+      this.deselect();
+      return;
+    }
+
+    this.deselect();
+  }
+
+  private selectPiece(id: string): void {
+    this.selectedId = id;
+    this.pending = null;
+    this.candidates.clear();
+    this.audio.resume();
+    this.audio.play("select");
+    this.view.setSelection(id);
+    this.panel.update(this.state!, id);
+    this.recomputeHighlights();
+  }
+
+  private deselect(): void {
+    this.selectedId = null;
+    this.pending = null;
+    this.candidates.clear();
+    this.view.setSelection(null);
+    if (this.state) this.panel.update(this.state, null);
+    this.recomputeHighlights();
+  }
+
+  private activateOrientation(pieceId: string, power: PowerId, orientation: Orientation, delta?: 1 | -1): void {
+    if (!this.isMyTurn()) return;
+    this.conn.send({ type: "intent", intent: { type: "activatePower", pieceId, power, target: { orientation, delta } } });
+    this.recomputeHighlights();
+  }
+
+  private activateNone(pieceId: string, power: PowerId): void {
+    if (!this.isMyTurn()) return;
+    this.conn.send({ type: "intent", intent: { type: "activatePower", pieceId, power, target: {} } });
+    this.recomputeHighlights();
+  }
+
+  private beginTilePower(pieceId: string, power: PowerId, delta?: 1 | -1): void {
+    if (!this.isMyTurn() || !this.state) return;
+    this.pending = { pieceId, power, delta, mode: "tile" };
+    this.candidates = this.computeCandidates(pieceId, power);
+    this.hud.toast("Click a highlighted tile (right-click to cancel)");
+    this.recomputeHighlights();
+  }
+
+  private beginPiecePower(pieceId: string, power: PowerId): void {
+    if (!this.isMyTurn() || !this.state) return;
+    this.pending = { pieceId, power, mode: "piece" };
+    this.candidates = this.computePieceTargets(pieceId, power);
+    this.hud.toast("Click a highlighted piece (right-click to cancel)");
+    this.recomputeHighlights();
+  }
+
+  private computeCandidates(pieceId: string, power: PowerId): Set<string> {
+    const set = new Set<string>();
+    const s = this.state!;
+    const p = this.piece(pieceId);
+    if (!p) return set;
+    const occupied = new Set(s.pieces.map((q) => q.x + "," + q.y));
+    const orbAt = new Set(s.orbs.map((o) => o.x + "," + o.y));
+    const tile = (x: number, y: number) => s.tiles[y * s.width + x];
+    const cheb = (x: number, y: number) => Math.max(Math.abs(x - p.x), Math.abs(y - p.y));
+
+    for (let y = 0; y < s.height; y++) {
+      for (let x = 0; x < s.width; x++) {
+        const t = tile(x, y);
+        const key = x + "," + y;
+        const empty = !occupied.has(key) && !orbAt.has(key);
+        if (power === ("teleport" as PowerId)) {
+          if (t.kind === "normal" && empty) set.add(key);
+        } else if (power === ("multiply" as PowerId)) {
+          if (cheb(x, y) === 1 && t.kind === "normal" && empty) set.add(key);
+        } else if (power === ("raise_lower_tile" as PowerId) || power === ("spire" as PowerId)) {
+          if (cheb(x, y) === 1 && t.kind !== "hole") set.add(key);
+        } else if (power === ("collapse_zone" as PowerId)) {
+          set.add(key); // any tile is a valid 3x3 center
+        }
+      }
+    }
+    return set;
+  }
+
+  private computePieceTargets(pieceId: string, power: PowerId): Set<string> {
+    const set = new Set<string>();
+    const s = this.state!;
+    const p = this.piece(pieceId);
+    if (!p) return set;
+    for (const q of s.pieces) {
+      const dx = Math.abs(q.x - p.x);
+      const dy = Math.abs(q.y - p.y);
+      const cheb = Math.max(dx, dy);
+      if (power === ("shadow_step" as PowerId)) {
+        if (q.owner !== this.youId && cheb <= 3 && cheb > 0) set.add(q.x + "," + q.y);
+      } else if (power === ("switcheroo" as PowerId)) {
+        if (q.owner === this.youId && q.id !== p.id) set.add(q.x + "," + q.y);
+      } else if (power === ("sniper_sight" as PowerId)) {
+        if (q.owner !== this.youId && ((dx === 2 && dy === 0) || (dy === 2 && dx === 0) || (dx === 2 && dy === 2))) set.add(q.x + "," + q.y);
+      }
+    }
+    return set;
+  }
+
+  private previewOrientation(pieceId: string, power: PowerId, orientation: Orientation): void {
+    const p = this.piece(pieceId);
+    if (!p || !p.flags || !this.state) return;
+    const tiles = rcrTiles(this.state as unknown as GameState, p as unknown as Piece, orientation, p.flags.growLevel);
+    this.view.setHighlights(tiles.map((t) => ({ x: t.x, y: t.y, color: TARGET_COLOR })));
+  }
+
+  private recomputeHighlights(): void {
+    if (!this.state) return;
+    const list: Highlight[] = [];
+    if (this.pending) {
+      for (const key of this.candidates) {
+        const [x, y] = key.split(",").map(Number);
+        list.push({ x, y, color: CANDIDATE_COLOR });
+      }
+    } else {
+      const sel = this.piece(this.selectedId);
+      if (sel && this.isMyTurn() && sel.owner === this.youId) {
+        const occupied = new Map(this.state.pieces.map((q) => [q.x + "," + q.y, q] as const));
+        for (const m of clientLegalMoves(this.state, sel)) {
+          const occ = occupied.get(m.x + "," + m.y);
+          list.push({ x: m.x, y: m.y, color: occ && occ.owner !== this.youId ? CAPTURE_COLOR : MOVE_COLOR });
+        }
+      }
+    }
+    this.view.setHighlights(list);
+  }
+}
+
+new App();

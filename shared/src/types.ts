@@ -1,0 +1,101 @@
+// Core game-state types (authoritative model held by the server).
+
+import type { PowerInstance } from "./powers/types";
+import type { RngState } from "./rng";
+
+export interface Vec2 {
+  x: number;
+  y: number;
+}
+
+export enum TileKind {
+  Normal = "normal",
+  Hole = "hole", // permanent, impassable (created by Acidic Blast)
+  Lava = "lava", // reserved (post-MVP Lava power)
+  Bug = "bug", // reserved (post-MVP Spyware)
+}
+
+export interface Tile {
+  x: number;
+  y: number;
+  elevation: number; // clamped to [ELEV_MIN, ELEV_MAX]
+  kind: TileKind;
+  expiresPly?: number; // for transient tiles (Lava): revert to Normal once ply reaches this
+}
+
+export interface PieceFlags {
+  diagonal: boolean; // Diagonal Move
+  climb: boolean; // Climb Tile
+  jumpProof: boolean; // Jump Proof
+  growLevel: number; // Grow Quadradius stacks (0..MAX_GROW)
+  disabledForTurns: number; // EMP Shock: unusable on the owner's next N turns
+  invisible: boolean; // Invisible: hidden from opponents (except periodic flicker)
+  bugged: string[]; // Spyware: player ids who can see this piece's inventory
+}
+
+export function defaultFlags(): PieceFlags {
+  return { diagonal: false, climb: false, jumpProof: false, growLevel: 0, disabledForTurns: 0, invisible: false, bugged: [] };
+}
+
+export interface Piece {
+  id: string;
+  owner: string; // PlayerId
+  x: number;
+  y: number;
+  powers: PowerInstance[]; // inventory (redacted for enemies before sending)
+  flags: PieceFlags;
+}
+
+export interface Player {
+  id: string;
+  name: string;
+  color: string; // hex, from PLAYER_COLORS
+  seat: number; // stable seat index (0-based)
+  alive: boolean;
+  connected: boolean;
+}
+
+export interface Orb {
+  id: string;
+  x: number;
+  y: number;
+  // The granted power is decided at pickup (kept out of state so it can't leak).
+}
+
+export enum GamePhase {
+  Lobby = "lobby",
+  Playing = "playing",
+  Ended = "ended",
+}
+
+export type LogKind = "move" | "capture" | "power" | "orb" | "system" | "chat";
+
+export interface LogEntry {
+  id: number;
+  kind: LogKind;
+  text: string;
+  player?: string;
+}
+
+export interface GameState {
+  phase: GamePhase;
+  width: number;
+  height: number;
+  tiles: Tile[]; // row-major, index = y * width + x
+  pieces: Record<string, Piece>;
+  orbs: Record<string, Orb>;
+  players: Player[]; // seat order
+  turnOrder: string[]; // alive players in seat order
+  currentPlayerId: string;
+  round: number;
+  ply: number; // total turns taken (monotonic)
+  movedThisTurn: boolean;
+  bonusMoves: number; // Double Turn: extra actions queued for the current player
+  turnDeadline: number | null; // epoch ms, server-authoritative
+  winner: string | null;
+  rng: RngState;
+  nextPieceId: number;
+  nextOrbId: number;
+  nextLogId: number;
+  log: LogEntry[];
+}
