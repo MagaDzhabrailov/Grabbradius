@@ -125,12 +125,13 @@ export class AudioManager {
   // --- music ----------------------------------------------------------------
 
   startLobbyMusic(url?: string): void {
+    if (this.lobbyAudio && !this.lobbyAudio.paused) return;
     this.stopLobbyMusic();
     const src = url ?? LOBBY_MUSIC_FILE;
     if (!src) return;
     const a = new Audio(src);
     a.loop = true;
-    a.volume = 0.35;
+    a.volume = 0.05;
     this.lobbyAudio = a;
     void a.play().catch(() => {});
   }
