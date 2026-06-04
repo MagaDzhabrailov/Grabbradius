@@ -37,8 +37,8 @@ export function legalMoves(state: GameState, piece: Piece): Vec2[] {
     const ny = piece.y + d.y;
     if (!inBounds(state, nx, ny)) continue;
     const t = tileAt(state, nx, ny);
-    if (t.kind === TileKind.Hole) continue;
-    if (!piece.flags.climb && t.elevation - from.elevation > 1) continue;
+    if (t.kind === TileKind.Hole || t.kind === TileKind.Scorched) continue;
+    if (!piece.flags.climb && Math.abs(t.elevation - from.elevation) > 1) continue;
     const occ = pieceAt(state, nx, ny);
     if (occ) {
       if (occ.owner === piece.owner) continue; // can't land on an ally

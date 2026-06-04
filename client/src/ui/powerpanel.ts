@@ -6,6 +6,7 @@ export interface PowerActions {
   isMyTurn: () => boolean;
   activateOrientation: (pieceId: string, power: PowerId, orientation: Orientation, delta?: 1 | -1) => void;
   activateNone: (pieceId: string, power: PowerId) => void;
+  activateDelta: (pieceId: string, power: PowerId, delta: 1 | -1) => void;
   beginTilePower: (pieceId: string, power: PowerId, delta?: 1 | -1) => void;
   beginPiecePower: (pieceId: string, power: PowerId) => void;
   previewOrientation: (pieceId: string, power: PowerId, orientation: Orientation) => void;
@@ -19,8 +20,12 @@ export class PowerPanel {
   private tabsEl: HTMLElement;
   private bodyEl: HTMLElement;
   private tab: "my" | "pool" = "my";
+  private tip: HTMLElement;
 
   constructor(parent: HTMLElement, private actions: PowerActions) {
+    this.tip = h("div", { class: "power-tip" });
+    document.body.append(this.tip);
+
     this.tabsEl = h("div", { class: "tabs" }, [
       h("button", { class: "tab active", onclick: () => this.setTab("my") }, ["My Powers"]),
       h("button", { class: "tab", onclick: () => this.setTab("pool") }, ["Power Pool"]),
@@ -89,7 +94,7 @@ export class PowerPanel {
       const row = h("div", { class: "power" }, [
         h("div", { class: "phead" }, [
           h("span", { class: "ptitle" }, [def.name + (count > 1 ? ` ×${count}` : "")]),
-          h("span", { class: "q", "data-tip": def.description }, ["?"]),
+          this.makeQ(def.description),
         ]),
       ]);
       const controls = h("div", { class: "pctrls" });
@@ -122,6 +127,15 @@ export class PowerPanel {
             onclick: () => !disabled && this.actions.beginPiecePower(piece.id, id),
           }, ["Pick target"]),
         );
+      } else if (def.signed) {
+        // Signed instant-cast with no target (e.g. Raise/Lower own tile).
+        for (const [label, delta] of [["Raise", 1], ["Lower", -1]] as const) {
+          controls.append(h("button", {
+            class: "btn small",
+            disabled: disabled ? "disabled" : null,
+            onclick: () => !disabled && this.actions.activateDelta(piece.id, id, delta),
+          }, [label]));
+        }
       } else {
         // target === "none". Split powers carry a baked orientation; preview it on hover.
         const o = def.bakedOrientation;
@@ -138,6 +152,22 @@ export class PowerPanel {
       row.append(controls);
       this.bodyEl.append(row);
     }
+  }
+
+  private makeQ(desc: string): HTMLElement {
+    const el = h("span", { class: "q" }, ["?"]);
+    el.addEventListener("mouseenter", () => {
+      this.tip.textContent = desc;
+      this.tip.style.display = "block";
+      const r = el.getBoundingClientRect();
+      // Right-align with the button; bottom of tooltip sits 8 px above the button
+      this.tip.style.right = (window.innerWidth - r.right) + "px";
+      this.tip.style.left = "auto";
+      this.tip.style.bottom = (window.innerHeight - r.top + 8) + "px";
+      this.tip.style.top = "auto";
+    });
+    el.addEventListener("mouseleave", () => { this.tip.style.display = "none"; });
+    return el;
   }
 
   private orientBtn(pieceId: string, power: PowerId, o: Orientation, disabled: boolean, label: string, delta?: 1 | -1): HTMLElement {

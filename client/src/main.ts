@@ -65,6 +65,7 @@ class App {
       isMyTurn: () => this.isMyTurn(),
       activateOrientation: (pid, power, o, delta) => this.activateOrientation(pid, power, o, delta),
       activateNone: (pid, power) => this.activateNone(pid, power),
+      activateDelta: (pid, power, delta) => this.conn.send({ type: "intent", intent: { type: "activatePower", pieceId: pid, power, target: { delta } } }),
       beginTilePower: (pid, power, delta) => this.beginTilePower(pid, power, delta),
       beginPiecePower: (pid, power) => this.beginPiecePower(pid, power),
       previewOrientation: (pid, power, o) => this.previewOrientation(pid, power, o),
@@ -169,6 +170,8 @@ class App {
         if (evt === "bomb_land" || evt === "acid_pop" || evt === "kamikaze_explode" ||
             evt === "sniper_hit")
           this.audio.play("capture");
+        else if (evt === "kamikaze_connect") this.audio.play("select");
+        else if (evt === "lava_bubble") this.audio.play("power");
         else if (evt === "teleport_out" || evt === "teleport_in")
           this.audio.play("move");
         else if (evt === "sniper_fire")
@@ -352,8 +355,8 @@ class App {
           if (t.kind === "normal" && empty) set.add(key);
         } else if (power === ("multiply" as PowerId)) {
           if (cheb(x, y) === 1 && t.kind === "normal" && empty) set.add(key);
-        } else if (power === ("raise_lower_tile" as PowerId) || power === ("spire" as PowerId)) {
-          if (cheb(x, y) === 1 && t.kind !== "hole") set.add(key);
+        } else if (power === ("spire" as PowerId)) {
+          if (cheb(x, y) === 1 && t.kind !== "hole" && t.kind !== "scorched") set.add(key);
         } else if (power === ("collapse_zone" as PowerId)) {
           set.add(key); // any tile is a valid 3x3 center
         }

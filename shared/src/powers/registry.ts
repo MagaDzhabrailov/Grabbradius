@@ -85,15 +85,12 @@ const teleport: PowerResolver = ({ state, piece, events }) => {
 };
 
 const raiseLowerTile: PowerResolver = ({ state, piece, target, events }) => {
-  const { x, y, delta } = target;
-  if (x === undefined || y === undefined) return "Pick an adjacent tile";
+  const { delta } = target;
   if (delta !== 1 && delta !== -1) return "Choose raise or lower";
-  if (!inBounds(state, x, y)) return "Out of bounds";
-  if (chebyshev(piece.x, piece.y, x, y) !== 1) return "Tile must be adjacent";
-  const t = tileAt(state, x, y);
-  if (t.kind === TileKind.Hole) return "Can't change a hole";
+  const t = tileAt(state, piece.x, piece.y);
+  if (t.kind === TileKind.Hole || t.kind === TileKind.Scorched) return "Can't change this tile";
   t.elevation = clampElevation(t.elevation + delta);
-  events.push({ type: "tilesChanged", tiles: [{ x, y }] });
+  events.push({ type: "tilesChanged", tiles: [{ x: piece.x, y: piece.y }] });
   return null;
 };
 
@@ -101,12 +98,14 @@ const wallTrench: PowerResolver = ({ state, piece, target, events }) => {
   const { orientation, delta } = target;
   if (orientation !== "row" && orientation !== "column") return "Pick row or column";
   if (delta !== 1 && delta !== -1) return "Choose wall (+) or trench (-)";
+  // Wall snaps to max elevation; Trench snaps to min — creating true barriers
+  // that require Climb Tile to cross (elevation diff > 1).
+  const targetElev = delta === 1 ? ELEV_MAX : ELEV_MIN;
   const changed: { x: number; y: number }[] = [];
   for (const c of rcrTiles(state, piece, orientation, piece.flags.growLevel)) {
     const t = tileAt(state, c.x, c.y);
-    if (t.kind === TileKind.Hole) continue;
-    t.elevation = clampElevation(t.elevation + delta);
-    changed.push(c);
+    if (t.kind === TileKind.Hole || t.kind === TileKind.Scorched) continue;
+    if (t.elevation !== targetElev) { t.elevation = targetElev; changed.push(c); }
   }
   if (changed.length) events.push({ type: "tilesChanged", tiles: changed });
   return null;
@@ -170,7 +169,7 @@ const spire: PowerResolver = ({ state, piece, target, events }) => {
   if (!inBounds(state, x, y)) return "Out of bounds";
   if (chebyshev(piece.x, piece.y, x, y) !== 1) return "Tile must be adjacent";
   const t = tileAt(state, x, y);
-  if (t.kind === TileKind.Hole) return "Can't change a hole";
+  if (t.kind === TileKind.Hole || t.kind === TileKind.Scorched) return "Can't change this tile";
   t.elevation = ELEV_MAX;
   events.push({ type: "tilesChanged", tiles: [{ x, y }] });
   return null;
@@ -182,7 +181,7 @@ const faultLine: PowerResolver = ({ state, piece, target, events }) => {
   const changed: { x: number; y: number }[] = [];
   for (const c of rcrTiles(state, piece, orientation, piece.flags.growLevel)) {
     const t = tileAt(state, c.x, c.y);
-    if (t.kind === TileKind.Hole) continue;
+    if (t.kind === TileKind.Hole || t.kind === TileKind.Scorched) continue;
     t.elevation = ELEV_MIN;
     changed.push(c);
   }
@@ -204,7 +203,7 @@ const moat: PowerResolver = ({ state, piece, events }) => {
       const y = piece.y + dy;
       if (!inBounds(state, x, y)) continue;
       const t = tileAt(state, x, y);
-      if (t.kind === TileKind.Hole) continue;
+      if (t.kind === TileKind.Hole || t.kind === TileKind.Scorched) continue;
       t.elevation = clampElevation(t.elevation - 1);
       changed.push({ x, y });
     }
@@ -248,7 +247,7 @@ const collapseZone: PowerResolver = ({ state, target, events }) => {
       const ty = y + dy;
       if (!inBounds(state, tx, ty)) continue;
       const t = tileAt(state, tx, ty);
-      if (t.kind === TileKind.Hole) continue;
+      if (t.kind === TileKind.Hole || t.kind === TileKind.Scorched) continue;
       t.elevation = ELEV_MIN;
       changed.push({ x: tx, y: ty });
     }
@@ -281,7 +280,7 @@ const lava: PowerResolver = ({ state, piece, target, events }) => {
   for (const c of rcrTiles(state, piece, orientation, piece.flags.growLevel)) {
     if (c.x === piece.x && c.y === piece.y) continue; // don't strand the caster
     const t = tileAt(state, c.x, c.y);
-    if (t.kind === TileKind.Hole) continue;
+    if (t.kind === TileKind.Hole || t.kind === TileKind.Scorched) continue;
     t.kind = TileKind.Lava;
     t.expiresPly = expiry;
     changed.push(c);
@@ -294,7 +293,7 @@ const lava: PowerResolver = ({ state, piece, target, events }) => {
     if (!p) continue;
     killPiece(state, p, "lava", events);
     const t = tileAt(state, c.x, c.y);
-    t.kind = TileKind.Hole;
+    t.kind = TileKind.Scorched; // stays at current elevation, renders as obsidian piece
     t.expiresPly = undefined;
     events.push({ type: "tilesChanged", tiles: [{ x: c.x, y: c.y }] });
   }
@@ -414,7 +413,7 @@ const refurb: PowerResolver = ({ state, piece, target, events }) => {
   const changed: { x: number; y: number }[] = [];
   for (const c of rcrTiles(state, piece, orientation, piece.flags.growLevel)) {
     const t = tileAt(state, c.x, c.y);
-    if (t.kind === TileKind.Hole) continue; // holes are permanent — can't refurb
+    if (t.kind === TileKind.Hole || t.kind === TileKind.Scorched) continue; // holes are permanent — can't refurb
     if (t.kind !== TileKind.Normal || t.elevation !== 0) {
       t.kind = TileKind.Normal;
       t.elevation = 0;
@@ -582,7 +581,7 @@ const STATIC_DEFS: PowerDef[] = [
   def({ id: PowerId.ShadowStep, name: "Shadow Step", category: "Mobility", trigger: "consumable", rarity: "uncommon", aoe: "single", target: "piece", implemented: true, description: "Swap positions with any enemy piece within 3 tiles." }),
   def({ id: PowerId.Switcheroo, name: "Switcheroo", category: "Mobility", trigger: "consumable", rarity: "rare", aoe: "global", target: "piece", implemented: true, description: "Swap position with any allied piece." }),
   def({ id: PowerId.Vortex, name: "Vortex", category: "Mobility", trigger: "consumable", rarity: "rare", aoe: "radial", target: "none", implemented: true, description: "Pulls all pieces within 2 tiles one tile closer to this piece." }),
-  def({ id: PowerId.RaiseLowerTile, name: "Raise / Lower Tile", category: "Terrain", trigger: "consumable", rarity: "common", aoe: "single", target: "tile", signed: true, implemented: true, description: "Adjust a single adjacent tile's height by +1 or -1." }),
+  def({ id: PowerId.RaiseLowerTile, name: "Raise / Lower Tile", category: "Terrain", trigger: "consumable", rarity: "common", aoe: "self", target: "none", signed: true, implemented: true, description: "Raise or lower the tile this piece stands on by 1 level." }),
   def({ id: PowerId.Moat, name: "Moat", category: "Terrain", trigger: "consumable", rarity: "common", aoe: "area", target: "none", implemented: true, description: "Lowers the 8 surrounding tiles by -1; raises the center tile by +1." }),
   def({ id: PowerId.Spire, name: "Spire", category: "Terrain", trigger: "consumable", rarity: "uncommon", aoe: "single", target: "tile", implemented: true, description: "Raises a chosen adjacent tile to maximum height." }),
   def({ id: PowerId.TectonicShift, name: "Tectonic Shift", category: "Terrain", trigger: "consumable", rarity: "rare", aoe: "global", target: "none", implemented: true, description: "Randomly raises 3–5 tiles by +1 and lowers 3–5 tiles by -1." }),
@@ -637,8 +636,8 @@ const SPLITS: SplitSpec[] = [
   { id: PowerId.Scramble, name: "Scramble", category: "Mobility", rarity: "rare", resolver: scramble, orientations: O3, desc: (a) => `Randomly redistributes all pieces in the ${a}.` },
   { id: PowerId.FaultLine, name: "Fault Line", category: "Terrain", rarity: "uncommon", resolver: faultLine, orientations: O2, desc: (a) => `Forces the ${a} to the lowest elevation.` },
   { id: PowerId.Lava, name: "Lava", category: "Combat", rarity: "rare", resolver: lava, orientations: O2, desc: (a) => `Turns the ${a} into lava — instant death to anything entering, for a few turns.` },
-  { id: PowerId.Wall, name: "Wall", category: "Terrain", rarity: "common", resolver: wallTrench, orientations: O2, delta: 1, desc: (a) => `Raises the entire ${a} by 1.` },
-  { id: PowerId.Trench, name: "Trench", category: "Terrain", rarity: "common", resolver: wallTrench, orientations: O2, delta: -1, desc: (a) => `Lowers the entire ${a} by 1.` },
+  { id: PowerId.Wall, name: "Wall", category: "Terrain", rarity: "common", resolver: wallTrench, orientations: O2, delta: 1, desc: (a) => `Snaps the entire ${a} to maximum height — impassable without Climb Tile.` },
+  { id: PowerId.Trench, name: "Trench", category: "Terrain", rarity: "common", resolver: wallTrench, orientations: O2, delta: -1, desc: (a) => `Snaps the entire ${a} to minimum depth — impassable without Climb Tile.` },
 ];
 
 /** Wraps a resolver so it always acts with a fixed orientation/delta. */

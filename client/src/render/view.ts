@@ -8,7 +8,7 @@ import type { ClientGameState, ClientPiece, GameEvent } from "@quadradius/shared
 
 const TILE = 0.97;
 const SLAB = 0.7;
-const ELEV_STEP = 0.5;
+const ELEV_STEP = 0.25; // halved — walls/trenches stay visible from top-down angle
 const PIECE_LIFT = 0.02;
 
 export interface Highlight {
@@ -59,6 +59,7 @@ export class View {
   private pieceMeshes = new Map<string, PieceView>();
   private orbMeshes = new Map<string, THREE.Sprite>();
   private prevFlags = new Map<string, { outline: boolean; boosters: boolean; eyes: boolean; grow: number }>();
+  private obsidianPool = new Map<string, THREE.Mesh>(); // key = "x,y", obsidian piece for Scorched tiles
   private highlightPool: THREE.Mesh[] = [];
   private selectionRing: THREE.Mesh;
   private hoverRing: THREE.Mesh;
@@ -115,8 +116,8 @@ export class View {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);
 
-    this.camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 400);
-    this.camera.position.set(0, 10, 6);
+    this.camera = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.1, 400);
+    this.camera.position.set(0, 12, 4);
     this.camera.lookAt(0, 0, 0);
 
     this.makeEnvironment();
@@ -192,6 +193,8 @@ export class View {
   // --- board build ----------------------------------------------------------
   private buildBoard(state: ClientGameState): void {
     for (const m of this.tileMeshes) (m.material as THREE.Material).dispose();
+    for (const m of this.obsidianPool.values()) { (m.material as THREE.Material).dispose(); m.geometry.dispose(); this.scene.remove(m); }
+    this.obsidianPool.clear();
     this.boardGroup.clear();
     this.tileMeshes = [];
     this.w = state.width;
@@ -233,7 +236,7 @@ export class View {
     const span = Math.max(state.width, state.height);
     // Pull camera back far enough that the near board-edge never clips the frustum.
     // z * 0.68 (vs old 0.5) gives ~4° of margin on 16×16 boards with FOV 50.
-    this.camera.position.set(0, span * 0.96, span * 0.68);
+    this.camera.position.set(0, span * 1.28, span * 0.35);
     this.camera.lookAt(0, 0, 0);
   }
 
@@ -248,16 +251,26 @@ export class View {
 
   private syncTiles(state: ClientGameState): void {
     let signIdx = 0;
+    const seenObsidian = new Set<string>();
+
     for (const mesh of this.tileMeshes) {
       const { x, y } = mesh.userData as { x: number; y: number };
       const tile = state.tiles[y * state.width + x];
       const mat = mesh.material as THREE.MeshStandardMaterial;
+
       if (tile.kind === TileKind.Hole) {
         mat.color.set(0x0a1420);
         mat.emissive.set(0x000000);
         mat.emissiveIntensity = 0;
         mat.opacity = 0.5;
         mesh.position.y = -ELEV_STEP * 2.4;
+      } else if (tile.kind === TileKind.Scorched) {
+        // Scorched: stays at elevation, rendered dark but tile is still visible
+        mat.color.set(0x1a1008);
+        mat.emissive.set(0x220800);
+        mat.emissiveIntensity = 0.4;
+        mat.opacity = 0.75;
+        mesh.position.y = tile.elevation * ELEV_STEP;
       } else if (tile.kind === TileKind.Lava) {
         mat.color.set(0xff5a2a);
         mat.emissive.set(0xff2200);
@@ -273,8 +286,7 @@ export class View {
         mesh.position.y = tile.elevation * ELEV_STEP;
       }
 
-      // Glowing "no entry" sign above Hole tiles — created when a piece is burned by
-      // lava or destroyed by acid (the scorched/dissolved tile becomes permanently impassable).
+      // Acid-created Hole tiles get a "no entry" sign at board surface level.
       if (tile.kind === TileKind.Hole) {
         if (signIdx >= this.blockSignPool.length) {
           const s = new THREE.Sprite(
@@ -285,12 +297,36 @@ export class View {
           this.blockSignPool.push(s);
         }
         const s = this.blockSignPool[signIdx++];
-        const signY = (tile.kind === TileKind.Hole ? 0 : tile.elevation * ELEV_STEP) + SLAB / 2 + 0.5;
-        s.position.set(this.worldX(x), signY, this.worldZ(y));
+        s.position.set(this.worldX(x), this.tileTopY(0) + 0.08, this.worldZ(y));
         s.visible = true;
       }
+
+      // Scorched tiles get a permanent obsidian piece (dark, magma-cracked housing).
+      if (tile.kind === TileKind.Scorched) {
+        const key = x + "," + y;
+        seenObsidian.add(key);
+        if (!this.obsidianPool.has(key)) {
+          const mat2 = new THREE.MeshStandardMaterial({
+            color: 0x0d0806, metalness: 0.3, roughness: 0.92,
+            emissive: new THREE.Color(0x3a0a00), emissiveIntensity: 0.7,
+          });
+          const m = new THREE.Mesh(this.housingGeo, mat2);
+          // Random distortion so each looks unique
+          m.scale.set(0.88 + Math.random() * 0.16, 0.72 + Math.random() * 0.2, 0.85 + Math.random() * 0.18);
+          m.rotation.y = Math.random() * Math.PI * 2;
+          this.scene.add(m);
+          this.obsidianPool.set(key, m);
+        }
+        const om = this.obsidianPool.get(key)!;
+        om.position.set(this.worldX(x), this.tileTopY(tile.elevation) + PIECE_LIFT, this.worldZ(y));
+        om.visible = true;
+      }
     }
+
     for (let i = signIdx; i < this.blockSignPool.length; i++) this.blockSignPool[i].visible = false;
+    for (const [key, om] of this.obsidianPool) {
+      if (!seenObsidian.has(key)) om.visible = false;
+    }
   }
 
   private colorOf(state: ClientGameState, owner: string): string {
@@ -665,6 +701,17 @@ export class View {
 
     const baseId = (pa.power as string).replace(/_(row|column|radial)$/, "");
 
+    if (baseId === "lava") {
+      const lavaEv = events.find((e) => e.type === "tilesChanged");
+      if (!lavaEv || lavaEv.type !== "tilesChanged") return false;
+      const lavaTiles = lavaEv.tiles;
+      const lavaCaps: { id: string; x: number; y: number }[] = [];
+      for (const ev of events)
+        if (ev.type === "captured" && ev.cause === "lava") lavaCaps.push({ id: ev.pieceId, x: ev.x, y: ev.y });
+      this.startLavaEffect(lavaTiles, lavaCaps, onComplete, onAudio);
+      return true;
+    }
+
     if (baseId === "cluster_bomb") {
       const tc = events.find((e) => e.type === "tilesChanged");
       if (!tc || tc.type !== "tilesChanged" || !tc.tiles.length) return false;
@@ -739,9 +786,9 @@ export class View {
     onComplete: () => void,
     onAudio: (evt: string) => void,
   ): void {
-    const FALL_DUR = 0.75;
-    const INTERVAL = 0.55;
-    const EXPLODE_DUR = 0.65;
+    const FALL_DUR = 1.15;
+    const INTERVAL = 0.95;
+    const EXPLODE_DUR = 0.9;
     let remaining = tiles.length;
     if (!remaining) { onComplete(); return; }
 
@@ -845,9 +892,10 @@ export class View {
     onComplete: () => void,
     onAudio: (evt: string) => void,
   ): void {
-    const CONNECT_DUR = 0.18;
-    const HOLD_DUR = 0.45;
-    const EXPLODE_DUR = 0.75;
+    const CONNECT_DUR = 0.35;  // time to grow each plasma arc
+    const HOLD_DUR    = 1.1;   // hold all connected, building charge
+    const EXPLODE_DUR = 0.9;
+    const PTS = 8; // control points per lightning arc (more = more jag)
 
     const toWorld = (p: { x: number; y: number }): THREE.Vector3 => {
       const elev = this.state?.tiles[p.y * this.w + p.x]?.elevation ?? 0;
@@ -855,40 +903,41 @@ export class View {
     };
     const srcPos = toWorld(src);
 
-    // Growing plasma lines from src to each target
+    // Each arc: PTS-point buffer for jagged plasma lightning
     const lines: THREE.Line[] = [];
     const lineMats: THREE.LineBasicMaterial[] = [];
     const lineBufs: Float32Array[] = [];
     const lineTgts: THREE.Vector3[] = [];
+    const lineConnected: boolean[] = []; // whether this arc has fully reached its target
 
     for (const tgt of targets) {
       lineTgts.push(toWorld(tgt));
-      const buf = new Float32Array([srcPos.x, srcPos.y, srcPos.z, srcPos.x, srcPos.y, srcPos.z]);
+      const buf = new Float32Array(PTS * 3);
+      // initialise all points at source
+      for (let k = 0; k < PTS; k++) { buf[k*3]=srcPos.x; buf[k*3+1]=srcPos.y; buf[k*3+2]=srcPos.z; }
       const attr = new THREE.BufferAttribute(buf, 3);
       attr.setUsage(THREE.DynamicDrawUsage);
       const geo = new THREE.BufferGeometry();
       geo.setAttribute("position", attr);
       const mat = new THREE.LineBasicMaterial({
-        color: 0x55ffbb, transparent: true, opacity: 0.8,
+        color: 0x88ffcc, transparent: true, opacity: 0,
         depthWrite: false, blending: THREE.AdditiveBlending,
       });
       const line = new THREE.Line(geo, mat);
       this.scene.add(line);
-      lines.push(line);
-      lineMats.push(mat);
-      lineBufs.push(buf);
+      lines.push(line); lineMats.push(mat); lineBufs.push(buf); lineConnected.push(false);
     }
 
     // Charging sphere at source
     const chargeMat = new THREE.MeshBasicMaterial({
-      color: 0x55ffbb, transparent: true, opacity: 0.5,
+      color: 0x66ffcc, transparent: true, opacity: 0.4,
       depthWrite: false, blending: THREE.AdditiveBlending,
     });
-    const charge = new THREE.Mesh(new THREE.SphereGeometry(0.25, 14, 12), chargeMat);
+    const charge = new THREE.Mesh(new THREE.SphereGeometry(0.28, 14, 12), chargeMat);
     charge.position.copy(srcPos);
     this.scene.add(charge);
 
-    // Explosion sprites, one per affected piece
+    // Explosion sprites
     const explosions: THREE.Sprite[] = [];
     const explodeMats: THREE.SpriteMaterial[] = [];
     for (const p of all) {
@@ -897,11 +946,8 @@ export class View {
         transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
       });
       const sp = new THREE.Sprite(mat);
-      sp.scale.setScalar(0.1);
-      sp.position.copy(toWorld(p));
-      this.scene.add(sp);
-      explosions.push(sp);
-      explodeMats.push(mat);
+      sp.scale.setScalar(0.1); sp.position.copy(toWorld(p));
+      this.scene.add(sp); explosions.push(sp); explodeMats.push(mat);
     }
 
     const scene = this.scene;
@@ -917,24 +963,61 @@ export class View {
         if (phase === "connect") {
           for (let i = 0; i < lines.length; i++) {
             const p = Math.max(0, Math.min(1, (t - i * CONNECT_DUR) / CONNECT_DUR));
-            lineBufs[i][3] = srcPos.x + (lineTgts[i].x - srcPos.x) * p;
-            lineBufs[i][4] = srcPos.y + (lineTgts[i].y - srcPos.y) * p;
-            lineBufs[i][5] = srcPos.z + (lineTgts[i].z - srcPos.z) * p;
+            const tgt = lineTgts[i];
+            const buf = lineBufs[i];
+            // First point always at source; last point grows toward target
+            buf[0] = srcPos.x; buf[1] = srcPos.y; buf[2] = srcPos.z;
+            for (let k = 1; k < PTS - 1; k++) {
+              const frac = k / (PTS - 1);
+              if (frac > p) {
+                // beyond current growth front — keep at source
+                buf[k*3]   = srcPos.x + (tgt.x - srcPos.x) * p;
+                buf[k*3+1] = srcPos.y + (tgt.y - srcPos.y) * p;
+                buf[k*3+2] = srcPos.z + (tgt.z - srcPos.z) * p;
+              } else {
+                const jitter = 0.12 * p;
+                buf[k*3]   = srcPos.x + (tgt.x - srcPos.x) * frac + (Math.random()-0.5)*jitter*2;
+                buf[k*3+1] = srcPos.y + (tgt.y - srcPos.y) * frac + (Math.random()-0.5)*jitter;
+                buf[k*3+2] = srcPos.z + (tgt.z - srcPos.z) * frac + (Math.random()-0.5)*jitter*2;
+              }
+            }
+            buf[(PTS-1)*3]   = srcPos.x + (tgt.x - srcPos.x) * p;
+            buf[(PTS-1)*3+1] = srcPos.y + (tgt.y - srcPos.y) * p;
+            buf[(PTS-1)*3+2] = srcPos.z + (tgt.z - srcPos.z) * p;
             (lines[i].geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
-            lineMats[i].opacity = 0.4 + p * 0.5;
+            lineMats[i].opacity = 0.3 + p * 0.7;
+            // Fire "connection" sound once when this arc fully reaches its target
+            if (p >= 1 && !lineConnected[i]) {
+              lineConnected[i] = true;
+              onAudio("kamikaze_connect");
+            }
           }
           const cp = Math.min(t / Math.max(totalConnectT, 0.01), 1);
-          charge.scale.setScalar(1 + Math.sin(t * 20) * 0.2 + cp * 0.5);
-          chargeMat.opacity = 0.3 + cp * 0.4;
+          charge.scale.setScalar(1 + Math.sin(t * 18) * 0.22 + cp * 0.6);
+          chargeMat.opacity = 0.3 + cp * 0.5;
           if (t >= totalConnectT || !targets.length) { phase = "hold"; t = 0; }
           return true;
         }
 
         if (phase === "hold") {
-          const pulse = 0.6 + Math.sin(t * 18) * 0.4;
-          for (const m of lineMats) m.opacity = pulse;
-          chargeMat.opacity = pulse * 0.8;
-          charge.scale.setScalar(1.3 + Math.sin(t * 22) * 0.25);
+          // Arcs stay alive, jittering randomly — alive plasma lightning feel
+          for (let i = 0; i < lines.length; i++) {
+            const tgt = lineTgts[i]; const buf = lineBufs[i];
+            buf[0]=srcPos.x; buf[1]=srcPos.y; buf[2]=srcPos.z;
+            const jitter = 0.1 + Math.sin(t * 12) * 0.05;
+            for (let k = 1; k < PTS-1; k++) {
+              const frac = k / (PTS-1);
+              buf[k*3]   = srcPos.x + (tgt.x-srcPos.x)*frac + (Math.random()-0.5)*jitter*2;
+              buf[k*3+1] = srcPos.y + (tgt.y-srcPos.y)*frac + (Math.random()-0.5)*jitter;
+              buf[k*3+2] = srcPos.z + (tgt.z-srcPos.z)*frac + (Math.random()-0.5)*jitter*2;
+            }
+            buf[(PTS-1)*3]=tgt.x; buf[(PTS-1)*3+1]=tgt.y; buf[(PTS-1)*3+2]=tgt.z;
+            (lines[i].geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+            lineMats[i].opacity = 0.5 + Math.sin(t * 22 + i) * 0.45;
+          }
+          const pulse = 0.6 + Math.sin(t * 14) * 0.4;
+          chargeMat.opacity = pulse * 0.9;
+          charge.scale.setScalar(1.4 + Math.sin(t * 20) * 0.3);
           if (t >= HOLD_DUR) {
             phase = "explode"; t = 0;
             for (const p of all) { const pv = pieceMeshes.get(p.id); if (pv) pv.group.visible = false; }
@@ -945,14 +1028,14 @@ export class View {
           return true;
         }
 
-        // explode phase
+        // explode
         const p = Math.min(t / EXPLODE_DUR, 1);
         for (let i = 0; i < explosions.length; i++) {
-          const fp = p < 0.3 ? p / 0.3 : Math.max(0, 1 - (p - 0.3) / 0.7);
-          explosions[i].scale.setScalar(fp * (2.5 + (i % 3) * 0.8));
+          const fp = p < 0.3 ? p/0.3 : Math.max(0, 1-(p-0.3)/0.7);
+          explosions[i].scale.setScalar(fp * (2.8 + (i % 3) * 0.9));
           explodeMats[i].opacity = fp * 0.95;
         }
-        if (p >= 1) { setTimeout(onComplete, 100); return false; }
+        if (p >= 1) { setTimeout(onComplete, 120); return false; }
         return true;
       },
       dispose() {
@@ -1063,73 +1146,195 @@ export class View {
     });
   }
 
-  // --- Permanent power-up acquisition animations ----------------------------
+  // --- Lava: tiles heat up then scorch, pieces obsidianify -------------------
+
+  private startLavaEffect(
+    lavaTiles: { x: number; y: number }[],
+    lavaCaps: { id: string; x: number; y: number }[],
+    onComplete: () => void,
+    onAudio: (evt: string) => void,
+  ): void {
+    // Tiles keep their normal colour throughout — only pieces heat up.
+    // Phase 1 (0 → DELAY): nothing visible, lava sound plays.
+    // Phase 2 (DELAY → DELAY+HEAT): pieces glow orange→red, shrink, vanish.
+    const DELAY    = 1.0;  // 1 second of suspense before pieces react
+    const HEAT_DUR = 0.9;  // how long the piece heat-up takes
+    const pieceMeshes = this.pieceMeshes;
+
+    // Cap burst glow at each dying piece position
+    const capFlashes: THREE.Sprite[] = [];
+    const capFlashMats: THREE.SpriteMaterial[] = [];
+    for (const c of lavaCaps) {
+      const elev = this.state?.tiles[c.y * this.w + c.x]?.elevation ?? 0;
+      const fm = new THREE.SpriteMaterial({ map: this.glowTex, color: new THREE.Color(0xff5500), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+      const fs = new THREE.Sprite(fm);
+      fs.scale.setScalar(0.1);
+      fs.position.set(this.worldX(c.x), this.tileTopY(elev) + 0.4, this.worldZ(c.y));
+      this.scene.add(fs);
+      capFlashes.push(fs); capFlashMats.push(fm);
+    }
+
+    const scene = this.scene;
+    let t = 0;
+    onAudio("lava_bubble");
+
+    this.effects.push({
+      update(dt) {
+        t += dt;
+
+        // Before delay: nothing to animate
+        if (t < DELAY) return true;
+
+        // Piece heat-up phase
+        const p = Math.min((t - DELAY) / HEAT_DUR, 1);
+
+        for (let i = 0; i < lavaCaps.length; i++) {
+          const pv = pieceMeshes.get(lavaCaps[i].id);
+          if (!pv) continue;
+          // Glow shifts from team colour → orange → red
+          const heat = new THREE.Color(0xff8800).lerp(new THREE.Color(0xff1100), p);
+          pv.glowMat.emissive.copy(heat);
+          pv.glowMat.emissiveIntensity = 1.5 + p * 3.0;
+          // Slight pulse then rapid shrink in last 30%
+          const shrink = p < 0.7 ? 1 + Math.sin(p * 30) * 0.04 : Math.max(0, 1 - (p - 0.7) / 0.3);
+          pv.group.scale.setScalar(shrink);
+          // Burst flash near the end
+          const fp = p > 0.65 ? (p - 0.65) / 0.35 : 0;
+          capFlashMats[i].opacity = fp * (1 - fp) * 3.5; // bell curve
+          capFlashes[i].scale.setScalar(fp * 3.0);
+          if (p >= 1) pv.group.visible = false;
+        }
+
+        if (p >= 1) {
+          setTimeout(onComplete, 150);
+          return false;
+        }
+        return true;
+      },
+      dispose() {
+        // Reset any tile position offsets that might have drifted
+        capFlashes.forEach((s) => scene.remove(s));
+        capFlashMats.forEach((m) => m.dispose());
+        for (const pv of pieceMeshes.values()) pv.group.scale.setScalar(1);
+      },
+    });
+  }
+
+  // --- Permanent power-up acquisition animations (heavy / mechanical) --------
 
   private playPickupAnim(pv: PieceView, kind: "outline" | "boosters" | "eyes" | "antenna"): void {
     if (kind === "outline") {
-      // Glowing scanner ring sweeps around + outline springs into place.
-      const ringMat = new THREE.MeshBasicMaterial({
-        color: 0x4488ff, transparent: true, opacity: 0.9,
-        depthWrite: false, blending: THREE.AdditiveBlending,
+      // 8 armor plates slam in clockwise one by one, then fade — outline spring-punches in.
+      const NUM = 8;
+      const plateMat = new THREE.MeshStandardMaterial({
+        color: 0x3366bb, metalness: 0.92, roughness: 0.18,
+        emissive: new THREE.Color(0x1144aa), emissiveIntensity: 0.9,
+        transparent: true, opacity: 1,
       });
-      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.54, 0.04, 6, 48), ringMat);
-      ring.rotation.x = Math.PI / 2;
-      ring.position.y = 0.08;
-      pv.group.add(ring);
-      pv.outline.scale.set(1.6, 1, 1.6);
-      let t = 0;
+      const plates: THREE.Mesh[] = [];
+      for (let k = 0; k < NUM; k++) {
+        const angle = (k / NUM) * Math.PI * 2;
+        const pl = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.07, 0.1), plateMat);
+        pl.position.set(Math.cos(angle) * 0.55, 0.07, Math.sin(angle) * 0.55);
+        pl.rotation.y = -angle;
+        pl.scale.setScalar(0);
+        pv.group.add(pl);
+        plates.push(pl);
+      }
+      pv.outline.scale.set(1.7, 1, 1.7);
+      const PLATE_IN = 0.1;   // time each plate takes to slam in
+      const DELAY    = 0.12;  // delay between consecutive plates
+      const TOTAL    = NUM * DELAY + PLATE_IN + 0.35;
+      const FADE_DUR = 0.5;
+      let t = 0; let phase: "arrive" | "fade" = "arrive";
       this.effects.push({
         update(dt) {
           t += dt;
-          const p = Math.min(t / 0.65, 1);
-          ring.rotation.z += dt * 7;
-          ringMat.opacity = 0.85 * (1 - p);
-          // Damped spring: 1 + A·e^(-kt)·cos(ωt)
-          const s = 1 + 0.6 * Math.exp(-p * 9) * Math.cos(p * 22);
-          pv.outline.scale.set(Math.max(0.5, s), 1, Math.max(0.5, s));
+          if (phase === "arrive") {
+            for (let k = 0; k < NUM; k++) {
+              const p = Math.max(0, Math.min(1, (t - k * DELAY) / PLATE_IN));
+              const s = p < 0.55 ? (p / 0.55) * 1.4 : 1.4 - ((p - 0.55) / 0.45) * 0.4;
+              plates[k].scale.setScalar(Math.max(0, s));
+            }
+            const op = Math.min(t / TOTAL, 1);
+            const s2 = 1 + 0.65 * Math.exp(-op * 10) * Math.cos(op * 24);
+            pv.outline.scale.set(Math.max(0.5, s2), 1, Math.max(0.5, s2));
+            if (t >= TOTAL) { pv.outline.scale.set(1, 1, 1); phase = "fade"; t = 0; }
+            return true;
+          }
+          // Fade plates out
+          const p = Math.min(t / FADE_DUR, 1);
+          plateMat.opacity = 1 - p;
           if (p >= 1) {
-            pv.outline.scale.set(1, 1, 1);
-            pv.group.remove(ring); ring.geometry.dispose(); ringMat.dispose();
+            plates.forEach((pl) => { pv.group.remove(pl); pl.geometry.dispose(); });
+            plateMat.dispose();
             return false;
           }
           return true;
         },
         dispose() {
           pv.outline.scale.set(1, 1, 1);
-          if (ring.parent) ring.parent.remove(ring);
-          ring.geometry.dispose(); ringMat.dispose();
+          plates.forEach((pl) => { if (pl.parent) pl.parent.remove(pl); pl.geometry.dispose(); });
+          plateMat.dispose();
         },
       });
+
     } else if (kind === "boosters") {
-      // Boosters scale up from zero with an elastic overshoot.
+      // Boosters drop in from above with a heavy slam + impact dust ring.
+      pv.boosters.position.y = 0.5;
       pv.boosters.scale.setScalar(0);
+      const dustMat = new THREE.MeshBasicMaterial({ color: 0x8ab4d4, transparent: true, opacity: 0.7, depthWrite: false, blending: THREE.AdditiveBlending });
+      const dust = new THREE.Mesh(new THREE.TorusGeometry(0.38, 0.04, 6, 36), dustMat);
+      dust.rotation.x = Math.PI / 2;
+      dust.position.y = 0.02;
+      dust.scale.setScalar(0.4);
+      pv.group.add(dust);
+      const DROP = 1.1;
       let t = 0;
       this.effects.push({
         update(dt) {
           t += dt;
-          const p = Math.min(t / 0.55, 1);
-          const s = 1 + 0.35 * Math.exp(-p * 8) * Math.cos(p * 18); // spring
-          pv.boosters.scale.setScalar(Math.max(0, s));
-          if (p >= 1) { pv.boosters.scale.setScalar(1); return false; }
+          const p = Math.min(t / DROP, 1);
+          // Cubic ease-in — slow at first, slams down
+          const ep = p * p * p;
+          pv.boosters.position.y = 0.5 * (1 - ep);
+          pv.boosters.scale.setScalar(0.2 + ep * 0.9);
+          // Impact ring expands on landing
+          if (p > 0.85) {
+            const ip = (p - 0.85) / 0.15;
+            dust.scale.setScalar(0.4 + ip * 1.8);
+            dustMat.opacity = 0.7 * (1 - ip);
+          }
+          if (p >= 1) {
+            pv.boosters.position.y = 0;
+            pv.boosters.scale.setScalar(1);
+            pv.group.remove(dust); dust.geometry.dispose(); dustMat.dispose();
+            return false;
+          }
           return true;
         },
-        dispose() { pv.boosters.scale.setScalar(1); },
+        dispose() {
+          pv.boosters.position.y = 0; pv.boosters.scale.setScalar(1);
+          if (dust.parent) { dust.parent.remove(dust); }
+          dust.geometry.dispose(); dustMat.dispose();
+        },
       });
+
     } else if (kind === "eyes") {
-      // Eyes pop in one by one with a scale-bounce, 120 ms apart.
+      // Eyes pop in one by one (200 ms apart) with a heavy bounce.
       pv.eyes.children.forEach((e) => (e as THREE.Mesh).scale.setScalar(0));
       const count = pv.eyes.children.length;
+      const DELAY2 = 0.2; const EYE_DUR = 0.35;
       let t = 0;
       this.effects.push({
         update(dt) {
           t += dt;
           for (let i = 0; i < count; i++) {
-            const p = Math.max(0, Math.min(1, (t - i * 0.12) / 0.22));
-            // Overshoot: 0→1.4→1.0
-            const s = p < 0.55 ? (p / 0.55) * 1.4 : 1.4 - ((p - 0.55) / 0.45) * 0.4;
+            const p = Math.max(0, Math.min(1, (t - i * DELAY2) / EYE_DUR));
+            const s = p < 0.5 ? (p / 0.5) * 1.5 : 1.5 - ((p - 0.5) / 0.5) * 0.5;
             (pv.eyes.children[i] as THREE.Mesh).scale.setScalar(Math.max(0, s));
           }
-          if (t >= count * 0.12 + 0.3) {
+          if (t >= count * DELAY2 + EYE_DUR + 0.1) {
             pv.eyes.children.forEach((e) => (e as THREE.Mesh).scale.setScalar(1));
             return false;
           }
@@ -1137,17 +1342,20 @@ export class View {
         },
         dispose() { pv.eyes.children.forEach((e) => (e as THREE.Mesh).scale.setScalar(1)); },
       });
+
     } else {
-      // Antenna grows upward from scale.y=0.
-      const ts = pv.antenna.scale.x; // uniform target set by updatePiece
+      // Antenna shoots up fast then settles with a spring bounce, impact dust ring at top.
+      const ts = pv.antenna.scale.x;
       pv.antenna.scale.set(ts, 0, ts);
+      const SHOOT = 1.0;
       let t = 0;
       this.effects.push({
         update(dt) {
           t += dt;
-          const p = Math.min(t / 0.6, 1);
-          const ep = 1 - Math.pow(1 - p, 3); // ease-out cubic
-          pv.antenna.scale.set(ts, ep * ts, ts);
+          const p = Math.min(t / SHOOT, 1);
+          // Fast shoot with overshoot spring
+          const ep = p < 0.6 ? (p / 0.6) * 1.25 : 1.25 - ((p - 0.6) / 0.4) * 0.25;
+          pv.antenna.scale.set(ts, Math.max(0, ep) * ts, ts);
           if (p >= 1) { pv.antenna.scale.setScalar(ts); return false; }
           return true;
         },

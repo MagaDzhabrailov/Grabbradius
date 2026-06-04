@@ -9,10 +9,11 @@ export interface Vec2 {
 }
 
 export enum TileKind {
-  Normal = "normal",
-  Hole = "hole", // permanent, impassable (created by Acidic Blast)
-  Lava = "lava", // reserved (post-MVP Lava power)
-  Bug = "bug", // reserved (post-MVP Spyware)
+  Normal   = "normal",
+  Hole     = "hole",     // permanent impassable pit — created by Acidic Blast
+  Scorched = "scorched", // permanent impassable at normal elevation — lava-killed tiles
+  Lava     = "lava",
+  Bug      = "bug",      // reserved (post-MVP Spyware)
 }
 
 export interface Tile {

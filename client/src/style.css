@@ -169,7 +169,7 @@ canvas {
   max-height: calc(100vh - 32px);
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: visible; /* tooltips must escape the panel bounds */
 }
 .tabs { display: flex; border-bottom: 1px solid var(--line); }
 .tab { flex: 1; pointer-events: auto; background: transparent; border: none; color: var(--muted); padding: 11px; font-size: 13px; cursor: pointer; }
@@ -183,16 +183,14 @@ canvas {
 .phead { display: flex; align-items: center; gap: 8px; }
 .ptitle { font-size: 13px; font-weight: 600; flex: 1; }
 .q {
-  position: relative;
   width: 16px; height: 16px; line-height: 16px; text-align: center;
   border-radius: 50%; border: 1px solid var(--line);
   font-size: 11px; color: var(--muted); cursor: help; flex-shrink: 0;
 }
-.q::after {
-  content: attr(data-tip);
-  position: absolute;
-  bottom: calc(100% + 7px);
-  right: 0;
+/* Tooltip rendered as a fixed body-level div (see PowerPanel.ts) */
+.power-tip {
+  position: fixed;
+  z-index: 9999;
   width: 230px;
   background: rgba(8, 14, 34, 0.97);
   border: 1px solid var(--line-bright);
@@ -203,13 +201,8 @@ canvas {
   line-height: 1.45;
   pointer-events: none;
   white-space: normal;
-  text-align: left;
-  opacity: 0;
-  transform: translateY(4px);
-  transition: opacity 0.15s, transform 0.15s;
-  z-index: 200;
+  display: none;
 }
-.q:hover::after { opacity: 1; transform: translateY(0); }
 .meta { font-size: 11px; color: var(--muted); }
 .pctrls { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
 .cathead { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); margin: 12px 0 6px; }
