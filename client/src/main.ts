@@ -1,5 +1,5 @@
 import "./style.css";
-import { rcrTiles } from "@quadradius/shared";
+import { rcrTiles, POWER_DEFS } from "@quadradius/shared";
 import type {
   ClientGameState,
   ClientPiece,
@@ -42,6 +42,15 @@ class App {
   private candidates = new Set<string>();
   private inGame = false;
   private animNonce = 0; // incremented each onState call; stale animation callbacks check this
+
+  private spyTooltip = (() => {
+    const el = document.createElement("div");
+    el.style.cssText =
+      "position:fixed;display:none;background:rgba(0,10,20,0.92);border:1px solid #44aaff;" +
+      "padding:8px 12px;border-radius:6px;font-size:12px;color:#cce6ff;pointer-events:none;z-index:100;max-width:200px;";
+    document.body.append(el);
+    return el;
+  })();
 
   constructor() {
     const appEl = document.getElementById("app")!;
@@ -240,13 +249,33 @@ class App {
 
   private wirePointer(): void {
     const dom = this.view.renderer.domElement;
-    dom.addEventListener("pointermove", (e) => this.view.setHover(this.view.pick(e.clientX, e.clientY)));
+    dom.addEventListener("pointermove", (e) => {
+      const pick = this.view.pick(e.clientX, e.clientY);
+      this.view.setHover(pick);
+      this.updateSpyTooltip(pick, e.clientX, e.clientY);
+    });
+    dom.addEventListener("pointerleave", () => { this.spyTooltip.style.display = "none"; });
     dom.addEventListener("pointerdown", () => this.audio.resume());
     dom.addEventListener("click", (e) => this.handleClick(this.view.pick(e.clientX, e.clientY)));
     dom.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       this.deselect();
     });
+  }
+
+  private updateSpyTooltip(pick: PickResult | null, cx: number, cy: number): void {
+    if (!this.state || !pick?.pieceId) { this.spyTooltip.style.display = "none"; return; }
+    const piece = this.state.pieces.find((p) => p.id === pick.pieceId);
+    if (!piece || piece.owner === this.youId || !piece.powers?.length || !piece.bugged?.includes(this.youId)) {
+      this.spyTooltip.style.display = "none";
+      return;
+    }
+    const lines = piece.powers.map((pw) => POWER_DEFS[pw.id]?.name ?? pw.id);
+    this.spyTooltip.innerHTML =
+      `<b style="color:#44aaff;font-size:11px">SPY INTEL</b><br>` + lines.map((l) => `• ${l}`).join("<br>");
+    this.spyTooltip.style.display = "block";
+    this.spyTooltip.style.left = cx + 12 + "px";
+    this.spyTooltip.style.top = cy - 8 + "px";
   }
 
   private handleClick(pick: PickResult | null): void {

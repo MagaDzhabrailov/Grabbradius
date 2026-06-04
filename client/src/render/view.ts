@@ -39,6 +39,7 @@ interface PieceView {
   eyes: THREE.Group;       // Diagonal movement: 4 lens bumps at 45° corners
   stars: THREE.Group;      // Spyware: little colored stars (one per spy)
   sparks: THREE.LineSegments; // EMP: electrical "broken" sparks
+  doubleTurnLabel: THREE.Sprite; // "2×" badge — visible while bonusMoves > 0
   disabled: boolean;       // EMP state (drives the spark animation)
   target: THREE.Vector3;
 }
@@ -64,19 +65,26 @@ export class View {
   private selectionRing: THREE.Mesh;
   private hoverRing: THREE.Mesh;
   private effects: { update(dt: number): boolean; dispose(): void }[] = [];
+  private doubleTurnPieceId: string | null = null; // which piece last activated Double Turn
 
-  private tileGeo = new THREE.BoxGeometry(TILE, SLAB, TILE);
-  // Just the top-face square outline (a clean grid), not all 12 cube edges —
-  // the full wireframe read as cluttered overlapping lines through the glass.
+  // Unit-height box with bottom anchored at y=0. Scale.y drives column height.
+  private tileGeo = (() => {
+    const g = new THREE.BoxGeometry(TILE, 1, TILE);
+    g.translate(0, 0.5, 0);
+    return g;
+  })();
+  // Just the top-face square outline — placed at local y=1 (top of unit box) so it
+  // tracks the column top correctly when the parent mesh is Y-scaled.
   private topEdgeGeo = (() => {
     const hh = TILE / 2;
-    const yy = SLAB / 2 + 0.001;
+    const yy = 1.001;
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", new THREE.Float32BufferAttribute([-hh, yy, -hh, hh, yy, -hh, hh, yy, hh, -hh, yy, hh], 3));
     return g;
   })();
   private glowTex = makeGlowTexture();
   private starTex = makeStarTexture();
+  private twoxTex = makeTwoxTexture();
   private blockSignTex = makeBlockSignTexture();
   private wallScratchTex = makeWallScratchTexture();
 
@@ -169,7 +177,7 @@ export class View {
     return y - this.h / 2 + 0.5;
   }
   private tileTopY(elev: number): number {
-    return elev * ELEV_STEP + SLAB / 2;
+    return SLAB + elev * ELEV_STEP;
   }
 
   // --- environment ----------------------------------------------------------
@@ -193,7 +201,11 @@ export class View {
 
   // --- board build ----------------------------------------------------------
   private buildBoard(state: ClientGameState): void {
-    for (const m of this.tileMeshes) (m.material as THREE.Material).dispose();
+    for (const m of this.tileMeshes) {
+      const ud = m.userData as any;
+      ud.topMat?.dispose();
+      ud.sideMat?.dispose();
+    }
     for (const m of this.obsidianPool.values()) { (m.material as THREE.Material).dispose(); m.geometry.dispose(); this.scene.remove(m); }
     this.obsidianPool.clear();
     this.boardGroup.clear();
@@ -203,19 +215,31 @@ export class View {
 
     for (let y = 0; y < state.height; y++) {
       for (let x = 0; x < state.width; x++) {
-        const mat = new THREE.MeshStandardMaterial({
+        // Top face (index 2): light glassy surface
+        const topMat = new THREE.MeshPhysicalMaterial({
           color: 0x9fc4e8,
-          metalness: 0.1,
-          roughness: 0.15,
+          metalness: 0.05,
+          roughness: 0.12,
           transparent: true,
-          opacity: 0.3,
-          envMapIntensity: 0.7,
-          depthWrite: false, // glass shouldn't occlude the backdrop behind it
+          opacity: 0.35,
+          envMapIntensity: 1.1,
+          depthWrite: false,
+          clearcoat: 0.7,
+          clearcoatRoughness: 0.1,
         });
-        const mesh = new THREE.Mesh(this.tileGeo, mat);
+        // Side / bottom faces (indices 0,1,3,4,5): dark opaque column walls
+        const sideMat = new THREE.MeshStandardMaterial({
+          color: 0x152235,
+          metalness: 0.18,
+          roughness: 0.88,
+        });
+        // BoxGeometry group order: +x(0), -x(1), +y/top(2), -y/bottom(3), +z(4), -z(5)
+        const mesh = new THREE.Mesh(this.tileGeo, [sideMat, sideMat, topMat, sideMat, sideMat, sideMat]);
         mesh.position.set(this.worldX(x), 0, this.worldZ(y));
-        mesh.userData = { x, y };
+        mesh.scale.y = SLAB; // initial column height for elev=0
+        mesh.userData = { x, y, topMat, sideMat };
         mesh.receiveShadow = true;
+        mesh.castShadow = true;
 
         // Invisible depth-mask (Z-Write fix): writes to the depth buffer before the
         // transparent glass renders, so grid lines from tiles behind are occluded.
@@ -257,59 +281,78 @@ export class View {
     for (const mesh of this.tileMeshes) {
       const { x, y } = mesh.userData as { x: number; y: number };
       const tile = state.tiles[y * state.width + x];
-      const mat = mesh.material as THREE.MeshStandardMaterial;
+      const { topMat, sideMat } = mesh.userData as { topMat: THREE.MeshPhysicalMaterial; sideMat: THREE.MeshStandardMaterial };
 
       if (tile.kind === TileKind.Hole) {
-        mat.color.set(0x0a1420);
-        mat.emissive.set(0x000000);
-        mat.emissiveIntensity = 0;
-        mat.opacity = 0.5;
-        mesh.position.y = -ELEV_STEP * 2.4;
+        topMat.color.set(0x0a1420);
+        topMat.emissive.set(0x000000);
+        topMat.emissiveIntensity = 0;
+        topMat.roughness = 0.9;
+        topMat.opacity = 0.5;
+        sideMat.color.set(0x060c14);
+        sideMat.roughness = 0.97;
+        // Sink the column so its top sits flush with the floor (y=0)
+        mesh.scale.y = SLAB;
+        mesh.position.y = -SLAB;
       } else if (tile.kind === TileKind.Scorched) {
-        // Scorched: stays at elevation, rendered dark but tile is still visible
-        mat.color.set(0x1a1008);
-        mat.emissive.set(0x220800);
-        mat.emissiveIntensity = 0.4;
-        mat.opacity = 0.75;
-        mesh.position.y = tile.elevation * ELEV_STEP;
+        topMat.color.set(0x1a1008);
+        topMat.emissive.set(0x220800);
+        topMat.emissiveIntensity = 0.4;
+        topMat.roughness = 0.85;
+        topMat.opacity = 0.75;
+        sideMat.color.set(0x100804);
+        sideMat.roughness = 0.97;
+        mesh.scale.y = SLAB + tile.elevation * ELEV_STEP;
+        mesh.position.y = 0;
       } else if (tile.kind === TileKind.Lava) {
-        mat.color.set(0xff5a2a);
-        mat.emissive.set(0xff2200);
-        mat.emissiveIntensity = 1.3;
-        mat.opacity = 0.92;
-        mesh.position.y = tile.elevation * ELEV_STEP;
+        topMat.color.set(0xff5a2a);
+        topMat.emissive.set(0xff2200);
+        topMat.emissiveIntensity = 1.3;
+        topMat.roughness = 0.5;
+        topMat.opacity = 0.92;
+        sideMat.color.set(0x3d1205);
+        sideMat.roughness = 0.9;
+        mesh.scale.y = SLAB + tile.elevation * ELEV_STEP;
+        mesh.position.y = 0;
       } else {
         const elev = tile.elevation;
         const isWall = elev >= ELEV_MAX;
         const isTrench = elev <= ELEV_MIN;
-        // Wall tiles: dark scratched-glass look so their sides read as thick barriers.
+        // Wall tiles: dark scratched-glass top so their surface reads as thick barriers.
         if (isWall) {
-          mat.color.set(0x4a5f9a);
-          mat.emissive.set(0x000000);
-          mat.emissiveIntensity = 0;
-          mat.roughness = 0.68;
-          mat.metalness = 0.04;
-          mat.opacity = 0.78;
-          if (mat.map !== this.wallScratchTex) { mat.map = this.wallScratchTex; mat.needsUpdate = true; }
+          topMat.color.set(0x4a5f9a);
+          topMat.emissive.set(0x000000);
+          topMat.emissiveIntensity = 0;
+          topMat.roughness = 0.68;
+          topMat.metalness = 0.04;
+          topMat.opacity = 0.78;
+          sideMat.color.set(0x1e2840);
+          sideMat.roughness = 0.9;
+          if (topMat.map !== this.wallScratchTex) { topMat.map = this.wallScratchTex; topMat.needsUpdate = true; }
         } else if (isTrench) {
-          mat.color.set(0x182438);
-          mat.emissive.set(0x000000);
-          mat.emissiveIntensity = 0;
-          mat.roughness = 0.45;
-          mat.metalness = 0.1;
-          mat.opacity = 0.55;
-          if (mat.map) { mat.map = null; mat.needsUpdate = true; }
+          topMat.color.set(0x182438);
+          topMat.emissive.set(0x000000);
+          topMat.emissiveIntensity = 0;
+          topMat.roughness = 0.45;
+          topMat.metalness = 0.1;
+          topMat.opacity = 0.55;
+          sideMat.color.set(0x0c1520);
+          sideMat.roughness = 0.95;
+          if (topMat.map) { topMat.map = null; topMat.needsUpdate = true; }
         } else {
           const t = (elev + 2) / 4;
-          mat.color.copy(TINT_LOW).lerp(TINT_HIGH, 0.3 + t * 0.6);
-          mat.emissive.set(0x000000);
-          mat.emissiveIntensity = 0;
-          mat.roughness = 0.15;
-          mat.metalness = 0.1;
-          mat.opacity = 0.3;
-          if (mat.map) { mat.map = null; mat.needsUpdate = true; }
+          topMat.color.copy(TINT_LOW).lerp(TINT_HIGH, 0.3 + t * 0.6);
+          topMat.emissive.set(0x000000);
+          topMat.emissiveIntensity = 0;
+          topMat.roughness = 0.12;
+          topMat.metalness = 0.05;
+          topMat.opacity = 0.35;
+          sideMat.color.set(0x152235);
+          sideMat.roughness = 0.88;
+          if (topMat.map) { topMat.map = null; topMat.needsUpdate = true; }
         }
-        mesh.position.y = elev * ELEV_STEP;
+        mesh.scale.y = SLAB + elev * ELEV_STEP;
+        mesh.position.y = 0;
       }
 
       // Acid-created Hole tiles get a "no entry" sign at board surface level.
@@ -323,7 +366,8 @@ export class View {
           this.blockSignPool.push(s);
         }
         const s = this.blockSignPool[signIdx++];
-        s.position.set(this.worldX(x), this.tileTopY(0) + 0.08, this.worldZ(y));
+        // Hole columns are sunk so their top is at y=0; place sign just above that.
+        s.position.set(this.worldX(x), 0.08, this.worldZ(y));
         s.visible = true;
       }
 
@@ -481,7 +525,14 @@ export class View {
     sparks.visible = false;
     group.add(sparks);
 
-    const pv: PieceView = { group, body, hitbox, core, ringIn, ringOut, halo, glowMat, outline, boosters, antenna, eyes, stars, sparks, disabled: false, target: new THREE.Vector3() };
+    // Double-turn "2×" badge — sits top-right of the piece, driven by bonusMoves state.
+    const doubleTurnLabel = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.twoxTex, transparent: true, depthWrite: false }));
+    doubleTurnLabel.scale.setScalar(0.38);
+    doubleTurnLabel.position.set(0.3, 0.46, 0);
+    doubleTurnLabel.visible = false;
+    group.add(doubleTurnLabel);
+
+    const pv: PieceView = { group, body, hitbox, core, ringIn, ringOut, halo, glowMat, outline, boosters, antenna, eyes, stars, sparks, doubleTurnLabel, disabled: false, target: new THREE.Vector3() };
     group.position.set(this.worldX(p.x), this.pieceY(p), this.worldZ(p.y));
     pv.target.copy(group.position);
     this.scene.add(group);
@@ -525,6 +576,9 @@ export class View {
     if (grow > 0) pv.antenna.scale.setScalar(1.2 + (grow - 1) * 0.5);
     this.syncStars(pv, p.bugged ?? [], state);
 
+    // "2×" label: visible only on the exact piece that activated Double Turn.
+    pv.doubleTurnLabel.visible = (state.bonusMoves ?? 0) > 0 && p.id === this.doubleTurnPieceId;
+
     // Detect newly gained permanent flags → play acquisition animation.
     const pf = this.prevFlags.get(p.id) ?? { outline: false, boosters: false, eyes: false, grow: 0 };
     if (!!p.cueJumpProof && !pf.outline) this.playPickupAnim(pv, "outline");
@@ -535,20 +589,21 @@ export class View {
   }
 
   /** Spyware: render a matte dark-green star per spy. Flat mesh so it casts a shadow. */
-  private syncStars(pv: PieceView, bugged: string[], _state: ClientGameState): void {
+  private syncStars(pv: PieceView, bugged: string[], state: ClientGameState): void {
     while (pv.stars.children.length > bugged.length) {
       const last = pv.stars.children[pv.stars.children.length - 1] as THREE.Mesh;
       pv.stars.remove(last);
       (last.material as THREE.MeshStandardMaterial).dispose();
     }
-    bugged.forEach((_spyId, i) => {
+    bugged.forEach((spyId, i) => {
+      const spyColor = state.players.find((p) => p.id === spyId)?.color ?? "#1d7a1d";
       let star = pv.stars.children[i] as THREE.Mesh | undefined;
       if (!star) {
         const mat = new THREE.MeshStandardMaterial({
           map: this.starTex,
           transparent: true,
           alphaTest: 0.4,
-          color: 0x1d7a1d,
+          color: new THREE.Color(spyColor),
           roughness: 1.0,
           metalness: 0.0,
           side: THREE.DoubleSide,
@@ -832,6 +887,84 @@ export class View {
       return true;
     }
 
+    if (baseId === "pilfer" || baseId === "learn") {
+      const caster = prevState.pieces.find((p) => p.id === pa.pieceId);
+      if (!caster) return false;
+      const orientMatch = (pa.power as string).match(/_(row|column|radial)$/);
+      const orient = orientMatch ? (orientMatch[1] as "row" | "column" | "radial") : null;
+      if (!orient) return false;
+      const area = this.affectedTileKeys(prevState, caster, orient);
+      const isLearn = baseId === "learn";
+      const sources = prevState.pieces.filter(
+        (p) =>
+          area.has(p.x + "," + p.y) &&
+          (isLearn ? p.owner === pa.player : p.owner !== pa.player) &&
+          ((p.powers?.length ?? 0) > 0 || p.carriesPower),
+      );
+      if (!sources.length) return false;
+      this.startPilferLearnEffect(caster, sources, onComplete, onAudio);
+      return true;
+    }
+
+    if (baseId === "beneficiary") {
+      const caster = prevState.pieces.find((p) => p.id === pa.pieceId);
+      if (!caster) return false;
+      const allies = prevState.pieces.filter((p) => p.owner === pa.player && p.id !== pa.pieceId);
+      if (!allies.length) return false;
+      this.startBeneficiaryEffect(caster, allies, onComplete, onAudio);
+      return true;
+    }
+
+    if (baseId === "emp_shock") {
+      const caster = prevState.pieces.find((p) => p.id === pa.pieceId);
+      if (!caster) return false;
+      const orientMatch = (pa.power as string).match(/_(row|column|radial)$/);
+      const orient = orientMatch ? (orientMatch[1] as "row" | "column" | "radial") : "radial";
+      const area = this.affectedTileKeys(prevState, caster, orient);
+      const shocked = prevState.pieces.filter(
+        (p) => p.owner !== pa.player && area.has(p.x + "," + p.y) && !p.disabled,
+      );
+      this.startEmpShockEffect(caster, shocked, orient, onComplete, onAudio);
+      return true;
+    }
+
+    if (baseId === "orbic_rehash") {
+      if (!prevState.orbs.length) return false;
+      this.startOrbicRehashEffect(prevState, onComplete, onAudio);
+      return true;
+    }
+
+    if (baseId === "double_turn") {
+      this.startDoubleTurnEffect(pa.pieceId, onComplete, onAudio);
+      return true;
+    }
+
+    if (baseId === "shadow_step") {
+      const casterMv = events.find((e) => e.type === "moved" && e.pieceId === pa.pieceId);
+      const targetMv = events.find((e) => e.type === "moved" && e.pieceId !== pa.pieceId);
+      if (!casterMv || casterMv.type !== "moved" || !targetMv || targetMv.type !== "moved") return false;
+      this.startShadowStepEffect(
+        pa.pieceId, targetMv.pieceId,
+        { x: casterMv.fromX, y: casterMv.fromY },
+        { x: targetMv.fromX, y: targetMv.fromY },
+        onComplete, onAudio,
+      );
+      return true;
+    }
+
+    if (baseId === "recruit") {
+      const caster = prevState.pieces.find((p) => p.id === pa.pieceId);
+      if (!caster) return false;
+      const orientMatch = (pa.power as string).match(/_(row|column|radial)$/);
+      const orient = orientMatch ? (orientMatch[1] as "row" | "column" | "radial") : "radial";
+      const area = this.affectedTileKeys(prevState, caster, orient);
+      const recruited = prevState.pieces.filter((p) => p.owner !== pa.player && area.has(p.x + "," + p.y));
+      if (!recruited.length) return false;
+      const ownerColor = new THREE.Color(prevState.players.find((pl) => pl.id === pa.player)?.color ?? "#ffffff");
+      this.startRecruitEffect(caster, recruited, ownerColor, onComplete, onAudio);
+      return true;
+    }
+
     return false;
   }
 
@@ -855,12 +988,34 @@ export class View {
       const wz = this.worldZ(tile.y);
       const landY = this.tileTopY(this.state?.tiles[tile.y * this.w + tile.x]?.elevation ?? 0) + 0.05;
       const killedId = bombMap.get(tile.x + "," + tile.y);
+      const tileMesh = this.tileMeshes.find((m) => { const ud = m.userData as { x: number; y: number }; return ud.x === tile.x && ud.y === tile.y; }) ?? null;
+      const tileOrigScaleY = tileMesh?.scale.y ?? SLAB;
+      const tileFinalScaleY = Math.max(SLAB * 0.3, tileOrigScaleY - ELEV_STEP);
 
       const bombMat = new THREE.MeshStandardMaterial({
         color: 0x1a1a2a, metalness: 0.95, roughness: 0.15,
         emissive: new THREE.Color(0xff4400), emissiveIntensity: 0.8,
       });
-      const bomb = new THREE.Mesh(new THREE.SphereGeometry(0.18, 12, 10), bombMat);
+      // "Fat Man" silhouette: bulbous teardrop body + 4 tail fins
+      const bodyGeo = new THREE.LatheGeometry([
+        new THREE.Vector2(0.01, 0.30), new THREE.Vector2(0.11, 0.24),
+        new THREE.Vector2(0.20, 0.13), new THREE.Vector2(0.24, 0.01),
+        new THREE.Vector2(0.22, -0.10), new THREE.Vector2(0.16, -0.20),
+        new THREE.Vector2(0.08, -0.28), new THREE.Vector2(0.02, -0.34),
+      ], 20);
+      const bomb = new THREE.Group();
+      bomb.add(new THREE.Mesh(bodyGeo, bombMat));
+      // Nose-down orientation (Y+ is nose, so flip 180°)
+      bomb.rotation.x = Math.PI;
+      const finMat = new THREE.MeshStandardMaterial({ color: 0x1a1a2a, metalness: 0.9, roughness: 0.2 });
+      for (let k = 0; k < 4; k++) {
+        const finGeo = new THREE.BoxGeometry(0.05, 0.14, 0.05);
+        finGeo.translate(0, 0.28, 0); // position fins at tail end (local +Y after flip = world -Y = back)
+        const fin = new THREE.Mesh(finGeo, finMat);
+        const a = k * Math.PI / 2;
+        fin.position.set(Math.cos(a) * 0.17, 0, Math.sin(a) * 0.17);
+        bomb.add(fin);
+      }
       bomb.visible = false;
       bomb.position.set(wx, 9, wz);
       this.scene.add(bomb);
@@ -909,6 +1064,7 @@ export class View {
             const p = Math.min(t / FALL_DUR, 1);
             const ep = p * p; // gravity ease-in
             bomb.position.y = 9 + (landY - 9) * ep;
+            bomb.rotation.z = Math.sin(t * 7) * 0.06; // slight wobble during fall
             trail.position.set(wx, bomb.position.y + 0.3, wz);
             trailMat.opacity = 0.15 + p * 0.75;
             trail.scale.setScalar(0.15 + p * 0.9);
@@ -929,11 +1085,15 @@ export class View {
           const fp = p < 0.25 ? p / 0.25 : Math.max(0, 1 - (p - 0.25) / 0.75);
           flash.scale.setScalar(fp * 4.5);
           flashMat.opacity = fp * 0.95;
+          // Lower this tile's column independently on impact
+          if (tileMesh) tileMesh.scale.y = tileOrigScaleY + (tileFinalScaleY - tileOrigScaleY) * Math.min(p * 2, 1);
           if (p >= 1) { remaining--; if (remaining <= 0) setTimeout(onComplete, 150); return false; }
           return true;
         },
         dispose() {
-          [bomb, ring].forEach((m) => { (m.material as THREE.Material).dispose(); m.geometry.dispose(); scene.remove(m); });
+          bomb.traverse((c) => { if ((c as THREE.Mesh).isMesh) { (c as THREE.Mesh).geometry.dispose(); } });
+          scene.remove(bomb);
+          (ring.material as THREE.Material).dispose(); ring.geometry.dispose(); scene.remove(ring);
           [trail, flash].forEach((s) => { (s.material as THREE.Material).dispose(); scene.remove(s); });
         },
       });
@@ -1950,6 +2110,737 @@ export class View {
       },
     });
   }
+
+  // --- Pilfer / Learn: squash-stretched energy orbs sucked from pieces to caster ---
+
+  private startPilferLearnEffect(
+    caster: ClientPiece,
+    sources: ClientPiece[],
+    onComplete: () => void,
+    _onAudio: (evt: string) => void,
+  ): void {
+    const FLY_DUR = 1.8; // slow "suck-out" extraction feel
+    const scene = this.scene;
+
+    const casterElev = this.state?.tiles[caster.y * this.w + caster.x]?.elevation ?? 0;
+    const cWX = this.worldX(caster.x);
+    const cWY = this.tileTopY(casterElev) + 0.3;
+    const cWZ = this.worldZ(caster.y);
+
+    const orbs: THREE.Mesh[] = [];
+    const orbGeos: THREE.SphereGeometry[] = [];
+    const orbMats: THREE.MeshStandardMaterial[] = [];
+    const orbSrc: { wx: number; wy: number; wz: number }[] = [];
+    const yUp = new THREE.Vector3(0, 1, 0);
+
+    for (const p of sources) {
+      const elev = this.state?.tiles[p.y * this.w + p.x]?.elevation ?? 0;
+      const geo = new THREE.SphereGeometry(0.12, 8, 6);
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0xffe49a, emissive: new THREE.Color(0xffcc44), emissiveIntensity: 2.2,
+        transparent: true, opacity: 0.9, depthWrite: false, roughness: 0.4, metalness: 0,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      const wx = this.worldX(p.x), wy = this.tileTopY(elev) + 0.3, wz = this.worldZ(p.y);
+      mesh.position.set(wx, wy, wz);
+      scene.add(mesh);
+      orbs.push(mesh); orbGeos.push(geo); orbMats.push(mat); orbSrc.push({ wx, wy, wz });
+    }
+
+    if (!orbs.length) { onComplete(); return; }
+
+    const dirVec = new THREE.Vector3();
+    let t = 0;
+    this.effects.push({
+      update(dt) {
+        t += dt;
+        const p = Math.min(t / FLY_DUR, 1);
+        // Strong ease-in: slow pull at start, accelerating rush to caster
+        const ep = p * p * p;
+        for (let i = 0; i < orbs.length; i++) {
+          const s = orbSrc[i];
+          const arcY = Math.sin(p * Math.PI) * 0.9;
+          const nx = s.wx + (cWX - s.wx) * ep;
+          const ny = s.wy + (cWY - s.wy) * ep + arcY;
+          const nz = s.wz + (cWZ - s.wz) * ep;
+          orbs[i].position.set(nx, ny, nz);
+          orbMats[i].opacity = p < 0.88 ? 0.9 : 0.9 * (1 - (p - 0.88) / 0.12);
+
+          // Squash-stretch: elongate along the velocity direction
+          dirVec.set(cWX - nx, cWY - ny, cWZ - nz);
+          const dist = dirVec.length();
+          if (dist > 1e-4) {
+            dirVec.divideScalar(dist);
+            orbs[i].quaternion.setFromUnitVectors(yUp, dirVec);
+          }
+          const stretch = 1 + p * 3.5;
+          const squash = 1 / Math.sqrt(stretch);
+          orbs[i].scale.set(squash * 0.12, stretch * 0.12, squash * 0.12);
+        }
+        if (p >= 1) { setTimeout(onComplete, 80); return false; }
+        return true;
+      },
+      dispose() {
+        orbs.forEach((m) => scene.remove(m));
+        orbGeos.forEach((g) => g.dispose());
+        orbMats.forEach((m) => m.dispose());
+      },
+    });
+  }
+
+  // --- Beneficiary: spirit-bomb — orbs fly to board center, merge, crash onto caster ---
+
+  private startBeneficiaryEffect(
+    caster: ClientPiece,
+    allies: ClientPiece[],
+    onComplete: () => void,
+    onAudio: (evt: string) => void,
+  ): void {
+    // Slow, deliberate sequence so the player can watch it form
+    const RISE_DUR = 1.3;  // orbs travel to board center high up
+    const HOLD_DUR = 0.75; // spirit bomb pulses and builds charge
+    const CRASH_DUR = 0.9; // massive orb descends onto caster
+    const scene = this.scene;
+    const glowTex = this.glowTex;
+
+    const casterElev = this.state?.tiles[caster.y * this.w + caster.x]?.elevation ?? 0;
+    const casterWX = this.worldX(caster.x), casterWZ = this.worldZ(caster.y);
+    const casterY = this.tileTopY(casterElev) + 0.3;
+
+    // Pivot: exact center of the board, high in the air
+    const pivotX = 0, pivotZ = 0, pivotY = 5.8;
+
+    const orbs: THREE.Sprite[] = [];
+    const orbMats: THREE.SpriteMaterial[] = [];
+    const orbSrc: { wx: number; wy: number; wz: number }[] = [];
+
+    for (const p of allies) {
+      const elev = this.state?.tiles[p.y * this.w + p.x]?.elevation ?? 0;
+      const mat = new THREE.SpriteMaterial({
+        map: glowTex, color: new THREE.Color(0xaaeeff),
+        transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending,
+      });
+      const sp = new THREE.Sprite(mat);
+      const wx = this.worldX(p.x), wy = this.tileTopY(elev) + 0.3, wz = this.worldZ(p.y);
+      sp.scale.setScalar(0.55); sp.position.set(wx, wy, wz);
+      scene.add(sp); orbs.push(sp); orbMats.push(mat); orbSrc.push({ wx, wy, wz });
+    }
+
+    const crashMat = new THREE.SpriteMaterial({
+      map: glowTex, color: new THREE.Color(0x88ccff),
+      transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    const crash = new THREE.Sprite(crashMat);
+    crash.scale.setScalar(0.1); crash.position.set(pivotX, pivotY, pivotZ);
+    scene.add(crash);
+
+    let t = 0; let phase: "rise" | "hold" | "crash" = "rise";
+
+    this.effects.push({
+      update(dt) {
+        t += dt;
+        if (phase === "rise") {
+          const p = Math.min(t / RISE_DUR, 1);
+          const ep = 1 - Math.pow(1 - p, 2); // ease-out into center
+          for (let i = 0; i < orbs.length; i++) {
+            const s = orbSrc[i];
+            orbs[i].position.set(
+              s.wx + (pivotX - s.wx) * ep,
+              s.wy + (pivotY - s.wy) * ep,
+              s.wz + (pivotZ - s.wz) * ep,
+            );
+            orbMats[i].opacity = Math.max(0, 1 - p * 1.05);
+            orbs[i].scale.setScalar(0.55 * (1 - p * 0.7));
+          }
+          // Crash orb grows as allies arrive
+          crashMat.opacity = p * 0.55;
+          crash.scale.setScalar(0.4 + p * 1.6);
+          if (p >= 1) { phase = "hold"; t = 0; }
+          return true;
+        }
+        if (phase === "hold") {
+          const p = Math.min(t / HOLD_DUR, 1);
+          // Pulse and swell — building charge
+          crash.scale.setScalar(2.0 + Math.sin(p * Math.PI * 5) * 0.4);
+          crashMat.opacity = 0.75 + Math.sin(p * Math.PI * 4) * 0.2;
+          crash.position.set(pivotX, pivotY, pivotZ);
+          if (p >= 1) { phase = "crash"; t = 0; onAudio("bomb_land"); }
+          return true;
+        }
+        // crash: travels directly down from board center to caster
+        const p = Math.min(t / CRASH_DUR, 1);
+        const ep = p * p; // gravity acceleration
+        crash.position.set(
+          pivotX + (casterWX - pivotX) * ep,
+          pivotY + (casterY - pivotY) * ep,
+          pivotZ + (casterWZ - pivotZ) * ep,
+        );
+        crash.scale.setScalar(Math.max(0.15, 2.0 - p * 1.75));
+        crashMat.opacity = Math.max(0, 0.9 - p * 0.85);
+        if (p >= 1) { setTimeout(onComplete, 110); return false; }
+        return true;
+      },
+      dispose() {
+        orbs.forEach((s) => scene.remove(s)); orbMats.forEach((m) => m.dispose());
+        scene.remove(crash); crashMat.dispose();
+      },
+    });
+  }
+
+  // --- EMP Shock: radial ring or directional wavefronts ------------------------
+
+  private startEmpShockEffect(
+    caster: ClientPiece,
+    shocked: ClientPiece[],
+    orient: "row" | "column" | "radial",
+    onComplete: () => void,
+    onAudio: (evt: string) => void,
+  ): void {
+    const WAVE_DUR = 0.85, TAIL_DUR = 0.45;
+    const scene = this.scene;
+    const glowTex = this.glowTex;
+    const pieceMeshes = this.pieceMeshes;
+
+    const cx = this.worldX(caster.x), cz = this.worldZ(caster.y);
+    const cy = this.tileTopY(this.state?.tiles[caster.y * this.w + caster.x]?.elevation ?? 0) + 0.4;
+    const boardW = this.w, boardH = this.h;
+
+    const flashes: THREE.Sprite[] = [], flashMats: THREE.SpriteMaterial[] = [];
+    for (const sp of shocked) {
+      const elev = this.state?.tiles[sp.y * this.w + sp.x]?.elevation ?? 0;
+      const fm = new THREE.SpriteMaterial({
+        map: glowTex, color: new THREE.Color(0x44ccff),
+        transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
+      });
+      const fs = new THREE.Sprite(fm);
+      fs.scale.setScalar(0.1);
+      fs.position.set(this.worldX(sp.x), this.tileTopY(elev) + 0.3, this.worldZ(sp.y));
+      scene.add(fs); flashes.push(fs); flashMats.push(fm);
+    }
+
+    const geos: THREE.BufferGeometry[] = [];
+    const waveMeshes: THREE.Mesh[] = [];
+    const waveMats: THREE.MeshBasicMaterial[] = [];
+    const hitTimes: number[] = [];
+    let maxExtent: number;
+
+    if (orient === "radial") {
+      maxExtent = Math.sqrt(boardW * boardW + boardH * boardH) * 0.6;
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0x44ccff, transparent: true, opacity: 0.85,
+        depthWrite: false, blending: THREE.AdditiveBlending,
+      });
+      const geo = new THREE.TorusGeometry(0.3, 0.08, 8, 48);
+      const ring = new THREE.Mesh(geo, mat);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.set(cx, cy, cz);
+      scene.add(ring);
+      waveMeshes.push(ring); waveMats.push(mat); geos.push(geo);
+      for (const sp of shocked) {
+        const dx = this.worldX(sp.x) - cx, dz = this.worldZ(sp.y) - cz;
+        hitTimes.push((Math.sqrt(dx * dx + dz * dz) / maxExtent) * WAVE_DUR);
+      }
+    } else if (orient === "row") {
+      // Two vertical blades sweeping ±X along the caster's row
+      maxExtent = boardW * 0.5 + 1.0;
+      for (let side = 0; side < 2; side++) {
+        const mat = new THREE.MeshBasicMaterial({
+          color: 0x44ccff, transparent: true, opacity: 0.8,
+          depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+        });
+        const geo = new THREE.PlaneGeometry(1.2, 1.8);
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.rotation.y = Math.PI / 2; // face along X-axis
+        mesh.position.set(cx, cy + 0.5, cz);
+        scene.add(mesh);
+        waveMeshes.push(mesh); waveMats.push(mat); geos.push(geo);
+      }
+      for (const sp of shocked) {
+        const dx = Math.abs(this.worldX(sp.x) - cx);
+        hitTimes.push((dx / maxExtent) * WAVE_DUR);
+      }
+    } else {
+      // Column: two vertical blades sweeping ±Z along the caster's column
+      maxExtent = boardH * 0.5 + 1.0;
+      for (let side = 0; side < 2; side++) {
+        const mat = new THREE.MeshBasicMaterial({
+          color: 0x44ccff, transparent: true, opacity: 0.8,
+          depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+        });
+        const geo = new THREE.PlaneGeometry(1.2, 1.8);
+        const mesh = new THREE.Mesh(geo, mat);
+        // PlaneGeometry faces +Z by default — no extra rotation needed
+        mesh.position.set(cx, cy + 0.5, cz);
+        scene.add(mesh);
+        waveMeshes.push(mesh); waveMats.push(mat); geos.push(geo);
+      }
+      for (const sp of shocked) {
+        const dz = Math.abs(this.worldZ(sp.y) - cz);
+        hitTimes.push((dz / maxExtent) * WAVE_DUR);
+      }
+    }
+
+    const hitFired = shocked.map(() => false);
+    onAudio("power");
+    let t = 0;
+
+    this.effects.push({
+      update(dt) {
+        t += dt;
+        const p = Math.min(t / WAVE_DUR, 1);
+        const ep = 1 - Math.pow(1 - p, 2);
+
+        if (orient === "radial") {
+          waveMeshes[0].scale.setScalar(1 + ep * maxExtent * 2);
+          waveMats[0].opacity = 0.85 * (1 - p);
+        } else if (orient === "row") {
+          waveMeshes[0].position.x = cx + ep * maxExtent;
+          waveMeshes[1].position.x = cx - ep * maxExtent;
+          waveMats[0].opacity = waveMats[1].opacity = 0.8 * (1 - p * 0.6);
+        } else {
+          waveMeshes[0].position.z = cz + ep * maxExtent;
+          waveMeshes[1].position.z = cz - ep * maxExtent;
+          waveMats[0].opacity = waveMats[1].opacity = 0.8 * (1 - p * 0.6);
+        }
+
+        for (let i = 0; i < shocked.length; i++) {
+          if (!hitFired[i] && t >= hitTimes[i]) {
+            hitFired[i] = true;
+            flashMats[i].opacity = 0.9; flashes[i].scale.setScalar(0.8);
+            const pv = pieceMeshes.get(shocked[i].id);
+            if (pv) pv.sparks.visible = true;
+          }
+          if (hitFired[i]) {
+            const lp = Math.max(0, 1 - (t - hitTimes[i]) / TAIL_DUR);
+            flashMats[i].opacity = lp * 0.9;
+            flashes[i].scale.setScalar(lp * 0.8 + 0.05);
+          }
+        }
+
+        if (t >= WAVE_DUR + TAIL_DUR) { setTimeout(onComplete, 60); return false; }
+        return true;
+      },
+      dispose() {
+        geos.forEach((g) => g.dispose());
+        waveMeshes.forEach((m) => scene.remove(m));
+        waveMats.forEach((m) => m.dispose());
+        flashes.forEach((s) => scene.remove(s));
+        flashMats.forEach((m) => m.dispose());
+      },
+    });
+  }
+
+  // --- Orbic Rehash: orbs lift → converge → scatter ---------------------------
+
+  private startOrbicRehashEffect(
+    prevState: ClientGameState,
+    onComplete: () => void,
+    _onAudio: (evt: string) => void,
+  ): void {
+    const LIFT_DUR = 0.4, CONVERGE_DUR = 0.5, SCATTER_DUR = 0.5;
+    const scene = this.scene;
+    const glowTex = this.glowTex;
+    const orbMeshes = this.orbMeshes;
+
+    const pivotY = 3.5;
+
+    const srcOrbs = prevState.orbs.map((orb) => {
+      const elev = prevState.tiles[orb.y * prevState.width + orb.x]?.elevation ?? 0;
+      return { wx: this.worldX(orb.x), wy: this.tileTopY(elev) + 0.26, wz: this.worldZ(orb.y) };
+    });
+
+    const sprites: THREE.Sprite[] = [], spriteMats: THREE.SpriteMaterial[] = [];
+    for (const src of srcOrbs) {
+      const mat = new THREE.SpriteMaterial({
+        map: glowTex, color: new THREE.Color(0xffe49a),
+        transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending,
+      });
+      const sp = new THREE.Sprite(mat);
+      sp.scale.setScalar(0.7); sp.position.set(src.wx, src.wy, src.wz);
+      scene.add(sp); sprites.push(sp); spriteMats.push(mat);
+    }
+    for (const [, s] of orbMeshes) s.visible = false;
+
+    let t = 0;
+    let phase: "lift" | "converge" | "scatter" = "lift";
+    const scatterAngles = srcOrbs.map((_, i) => (i / Math.max(srcOrbs.length, 1)) * Math.PI * 2 + Math.random() * 0.5);
+
+    this.effects.push({
+      update(dt) {
+        t += dt;
+        if (phase === "lift") {
+          const p = Math.min(t / LIFT_DUR, 1);
+          for (let i = 0; i < sprites.length; i++) {
+            sprites[i].position.y = srcOrbs[i].wy + p * 1.1;
+            sprites[i].scale.setScalar(0.7 + p * 0.2);
+          }
+          if (p >= 1) { phase = "converge"; t = 0; }
+          return true;
+        }
+        if (phase === "converge") {
+          const p = Math.min(t / CONVERGE_DUR, 1);
+          const ep = 1 - Math.pow(1 - p, 2);
+          for (let i = 0; i < sprites.length; i++) {
+            const s = srcOrbs[i];
+            const liftedY = s.wy + 1.1;
+            const angle = Math.atan2(s.wz, s.wx) + p * Math.PI * 2.5;
+            const radius = Math.sqrt(s.wx * s.wx + s.wz * s.wz) * (1 - ep) * 0.8;
+            sprites[i].position.set(Math.cos(angle) * radius, liftedY + (pivotY - liftedY) * ep, Math.sin(angle) * radius);
+            spriteMats[i].opacity = 0.9; sprites[i].scale.setScalar(0.9 - p * 0.5);
+          }
+          if (p >= 1) { phase = "scatter"; t = 0; }
+          return true;
+        }
+        const p = Math.min(t / SCATTER_DUR, 1);
+        for (let i = 0; i < sprites.length; i++) {
+          const angle = scatterAngles[i];
+          const r = p * 4;
+          sprites[i].position.set(Math.cos(angle) * r, pivotY + p * 0.5, Math.sin(angle) * r);
+          spriteMats[i].opacity = Math.max(0, 0.9 - p * 1.1);
+          sprites[i].scale.setScalar(Math.max(0.05, 0.4 - p * 0.4));
+        }
+        if (p >= 1) {
+          for (const [, s] of orbMeshes) s.visible = true;
+          setTimeout(onComplete, 50); return false;
+        }
+        return true;
+      },
+      dispose() {
+        sprites.forEach((s) => scene.remove(s)); spriteMats.forEach((m) => m.dispose());
+        for (const [, s] of orbMeshes) s.visible = true;
+      },
+    });
+  }
+
+  // --- Double Turn: quick ring pulse around the caster piece ------------------
+
+  private startDoubleTurnEffect(pieceId: string, onComplete: () => void, onAudio: (evt: string) => void): void {
+    this.doubleTurnPieceId = pieceId; // scope the "2×" badge to this specific piece
+    const pv = this.pieceMeshes.get(pieceId);
+    if (!pv) { onComplete(); return; }
+    const scene = this.scene;
+    const PULSE = 0.5;
+
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0xffee44, transparent: true, opacity: 0.9,
+      depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.45, 0.06, 8, 40), ringMat);
+    ring.rotation.x = Math.PI / 2;
+    ring.position.copy(pv.group.position); ring.position.y += 0.12;
+    scene.add(ring);
+
+    const flashMat = new THREE.SpriteMaterial({
+      map: this.glowTex, color: new THREE.Color(0xffee44),
+      transparent: true, opacity: 0.7, depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    const flash = new THREE.Sprite(flashMat);
+    flash.scale.setScalar(0.1);
+    flash.position.copy(ring.position); flash.position.y += 0.2;
+    scene.add(flash);
+
+    onAudio("orb");
+    let t = 0;
+
+    this.effects.push({
+      update(dt) {
+        t += dt;
+        const p = Math.min(t / PULSE, 1);
+        ring.scale.setScalar(1 + p * 2.5); ringMat.opacity = 0.9 * (1 - p);
+        ring.position.copy(pv.group.position); ring.position.y += 0.12;
+        flash.position.copy(ring.position); flash.position.y += 0.2;
+        const fp = p < 0.4 ? p / 0.4 : Math.max(0, 1 - (p - 0.4) / 0.6);
+        flash.scale.setScalar(fp * 1.5); flashMat.opacity = fp * 0.8;
+        if (p >= 1) { setTimeout(onComplete, 30); return false; }
+        return true;
+      },
+      dispose() {
+        ring.geometry.dispose(); ringMat.dispose(); scene.remove(ring);
+        flashMat.dispose(); scene.remove(flash);
+      },
+    });
+  }
+
+  // --- Recruit: cash bricks fly to targets; targets float-flip-land and convert
+
+  private startRecruitEffect(
+    caster: ClientPiece,
+    recruited: ClientPiece[],
+    newOwnerColor: THREE.Color,
+    onComplete: () => void,
+    onAudio: (evt: string) => void,
+  ): void {
+    const FLY_DUR = 1.55, LIFT_DUR = 0.38, FLIP_DUR = 0.65, LAND_DUR = 0.32;
+    const scene = this.scene;
+    const pieceMeshes = this.pieceMeshes;
+
+    const casterElev = this.state?.tiles[caster.y * this.w + caster.x]?.elevation ?? 0;
+    const cx = this.worldX(caster.x), cy = this.tileTopY(casterElev) + 0.3, cz = this.worldZ(caster.y);
+
+    // Shared green cash-brick material
+    const cashMat = new THREE.MeshStandardMaterial({ color: 0x22bb44, metalness: 0.15, roughness: 0.55 });
+    const cashGeos: THREE.BoxGeometry[] = [];
+    const cashMeshes: THREE.Mesh[] = [];
+    const cashDst: { wx: number; wy: number; wz: number }[] = [];
+    const cashStart: number[] = [];
+
+    for (let i = 0; i < recruited.length; i++) {
+      const rp = recruited[i];
+      const elev = this.state?.tiles[rp.y * this.w + rp.x]?.elevation ?? 0;
+      const geo = new THREE.BoxGeometry(0.22, 0.09, 0.14);
+      const mesh = new THREE.Mesh(geo, cashMat);
+      mesh.position.set(cx, cy, cz);
+      scene.add(mesh);
+      cashMeshes.push(mesh); cashGeos.push(geo);
+      cashDst.push({ wx: this.worldX(rp.x), wy: this.tileTopY(elev) + 0.28, wz: this.worldZ(rp.y) });
+      cashStart.push((i / Math.max(recruited.length, 1)) * 0.35);
+    }
+
+    const origColors: THREE.Color[] = recruited.map((rp) => {
+      const pv = pieceMeshes.get(rp.id);
+      return pv ? pv.glowMat.color.clone() : new THREE.Color(0xffffff);
+    });
+    // Capture each target's base Y at flip-start time (null until cash lands)
+    const pieceBaseY: (number | null)[] = recruited.map(() => null);
+    const flyDone = recruited.map(() => false);
+    const flipDone = recruited.map(() => false);
+
+    let t = 0;
+    onAudio("power");
+
+    this.effects.push({
+      update(dt) {
+        t += dt;
+        let allDone = true;
+
+        for (let i = 0; i < cashMeshes.length; i++) {
+          const st = cashStart[i];
+          if (t < st) { allDone = false; continue; }
+          const lt = t - st;
+          const pv = pieceMeshes.get(recruited[i].id);
+
+          if (!flyDone[i]) {
+            const fp = Math.min(lt / FLY_DUR, 1);
+            const ep = fp < 0.5 ? 2 * fp * fp : 1 - Math.pow(-2 * fp + 2, 2) / 2;
+            const d = cashDst[i];
+            const arcY = Math.sin(fp * Math.PI) * 0.85;
+            cashMeshes[i].position.set(
+              cx + (d.wx - cx) * ep,
+              cy + (d.wy - cy) * ep + arcY,
+              cz + (d.wz - cz) * ep,
+            );
+            // Tumble during flight
+            cashMeshes[i].rotation.z = fp * Math.PI * 4;
+            cashMeshes[i].rotation.y = fp * Math.PI * 2;
+            if (fp >= 1) {
+              flyDone[i] = true;
+              cashMeshes[i].visible = false;
+              pieceBaseY[i] = pv ? pv.group.position.y : (d.wy - 0.28 + PIECE_LIFT);
+              onAudio("orb");
+            } else {
+              allDone = false;
+            }
+            continue;
+          }
+
+          if (flipDone[i]) continue;
+
+          const pt = lt - FLY_DUR;
+          const baseY = pieceBaseY[i]!;
+          const LIFT_END = LIFT_DUR;
+          const FLIP_END = LIFT_DUR + FLIP_DUR;
+          const LAND_END = LIFT_DUR + FLIP_DUR + LAND_DUR;
+
+          if (pt < LIFT_END) {
+            const lp = pt / LIFT_DUR;
+            const ep = 1 - Math.pow(1 - lp, 2);
+            if (pv) { pv.group.position.y = baseY + ep * 0.72; pv.target.y = pv.group.position.y; }
+            allDone = false;
+          } else if (pt < FLIP_END) {
+            const fp = (pt - LIFT_DUR) / FLIP_DUR;
+            if (pv) {
+              pv.group.position.y = baseY + 0.72; pv.target.y = pv.group.position.y;
+              pv.group.rotation.x = fp * Math.PI * 2;
+              if (fp > 0.4) {
+                const blend = Math.min((fp - 0.4) / 0.45, 1);
+                pv.glowMat.color.lerpColors(origColors[i], newOwnerColor, blend);
+                pv.glowMat.emissive.copy(pv.glowMat.color);
+              }
+            }
+            allDone = false;
+          } else if (pt < LAND_END) {
+            const lp = (pt - LIFT_DUR - FLIP_DUR) / LAND_DUR;
+            const ep = lp * lp * (3 - 2 * lp); // smooth-step ease
+            if (pv) {
+              pv.group.rotation.x = 0;
+              pv.group.position.y = baseY + 0.72 * (1 - ep);
+              pv.target.y = pv.group.position.y;
+            }
+            allDone = false;
+          } else {
+            if (pv) {
+              pv.group.rotation.x = 0;
+              pv.group.position.y = baseY; pv.target.y = baseY;
+            }
+            flipDone[i] = true;
+          }
+        }
+
+        if (allDone) { setTimeout(onComplete, 80); return false; }
+        return true;
+      },
+      dispose() {
+        cashGeos.forEach((g) => g.dispose()); cashMat.dispose();
+        cashMeshes.forEach((m) => scene.remove(m));
+        for (const pv of pieceMeshes.values()) { pv.group.rotation.x = 0; pv.target.y = pv.group.position.y; }
+      },
+    });
+  }
+
+  // --- Shadow Step: pieces dive underground, swap, emerge with shadow smoke ----
+
+  private startShadowStepEffect(
+    casterId: string,
+    targetId: string,
+    casterFrom: { x: number; y: number },
+    targetFrom: { x: number; y: number },
+    onComplete: () => void,
+    onAudio: (evt: string) => void,
+  ): void {
+    const DIVE_DUR = 0.45, DRAG_DUR = 0.3, EMERGE_DUR = 0.6;
+    const scene = this.scene;
+    const glowTex = this.glowTex;
+    const pieceMeshes = this.pieceMeshes;
+
+    const casterPv = pieceMeshes.get(casterId);
+    const targetPv = pieceMeshes.get(targetId);
+    if (!casterPv || !targetPv) { onComplete(); return; }
+
+    // Original world positions
+    const cWX = this.worldX(casterFrom.x), cWZ = this.worldZ(casterFrom.y);
+    const tWX = this.worldX(targetFrom.x), tWZ = this.worldZ(targetFrom.y);
+    // After swap: caster emerges where target was, target emerges where caster was
+    const cNewWX = tWX, cNewWZ = tWZ;
+    const tNewWX = cWX, tNewWZ = cWZ;
+
+    const cSurfY = this.tileTopY(this.state?.tiles[casterFrom.y * this.w + casterFrom.x]?.elevation ?? 0);
+    const tSurfY = this.tileTopY(this.state?.tiles[targetFrom.y * this.w + targetFrom.x]?.elevation ?? 0);
+    const cNewSurfY = this.tileTopY(this.state?.tiles[targetFrom.y * this.w + targetFrom.x]?.elevation ?? 0);
+    const tNewSurfY = this.tileTopY(this.state?.tiles[casterFrom.y * this.w + casterFrom.x]?.elevation ?? 0);
+    const underY = -0.65;
+
+    // Purple shadow blobs — one per piece, repositioned on swap
+    const makeShadow = (wx: number, wy: number, wz: number) => {
+      const mat = new THREE.SpriteMaterial({
+        map: glowTex, color: new THREE.Color(0x6622aa),
+        transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
+      });
+      const sp = new THREE.Sprite(mat);
+      sp.scale.setScalar(1.4); sp.position.set(wx, wy + 0.06, wz);
+      scene.add(sp);
+      return { sp, mat };
+    };
+    const cShadow = makeShadow(cWX, cSurfY, cWZ);
+    const tShadow = makeShadow(tWX, tSurfY, tWZ);
+
+    // Lock pieces to their start positions immediately to prevent lerp drift
+    const cBaseY = casterPv.group.position.y;
+    const tBaseY = targetPv.group.position.y;
+    casterPv.group.position.set(cWX, cBaseY, cWZ); casterPv.target.set(cWX, cBaseY, cWZ);
+    targetPv.group.position.set(tWX, tBaseY, tWZ); targetPv.target.set(tWX, tBaseY, tWZ);
+
+    let swapped = false;
+    let phase: "dive" | "drag" | "emerge" = "dive";
+    onAudio("power");
+    let t = 0;
+
+    this.effects.push({
+      update(dt) {
+        t += dt;
+
+        if (phase === "dive") {
+          const p = Math.min(t / DIVE_DUR, 1);
+          const ep = p * p;
+          casterPv.group.position.y = cBaseY + (underY - cBaseY) * ep;
+          casterPv.target.y = casterPv.group.position.y;
+          cShadow.mat.opacity = p * 0.85;
+          if (p >= 1) { casterPv.group.visible = false; phase = "drag"; }
+
+        } else if (phase === "drag") {
+          const et = t - DIVE_DUR;
+          const p = Math.min(et / DRAG_DUR, 1);
+          const ep = p * p;
+          targetPv.group.position.y = tBaseY + (underY - tBaseY) * ep;
+          targetPv.target.y = targetPv.group.position.y;
+          tShadow.mat.opacity = p * 0.85;
+          if (p >= 1) {
+            targetPv.group.visible = false;
+            if (!swapped) {
+              swapped = true;
+              // Teleport both to new X/Z while underground
+              casterPv.group.position.set(cNewWX, underY, cNewWZ);
+              casterPv.target.set(cNewWX, underY, cNewWZ);
+              targetPv.group.position.set(tNewWX, underY, tNewWZ);
+              targetPv.target.set(tNewWX, underY, tNewWZ);
+              // Move shadow blobs to emergence tiles
+              cShadow.sp.position.set(cNewWX, cNewSurfY + 0.06, cNewWZ);
+              tShadow.sp.position.set(tNewWX, tNewSurfY + 0.06, tNewWZ);
+            }
+            phase = "emerge";
+          }
+
+        } else {
+          const et = t - DIVE_DUR - DRAG_DUR;
+          const p = Math.min(et / EMERGE_DUR, 1);
+          const ep = 1 - Math.pow(1 - p, 2);
+          const cFinalY = cNewSurfY + PIECE_LIFT;
+          const tFinalY = tNewSurfY + PIECE_LIFT;
+
+          casterPv.group.visible = true; targetPv.group.visible = true;
+          casterPv.group.position.y = underY + (cFinalY - underY) * ep;
+          casterPv.target.y = casterPv.group.position.y;
+          targetPv.group.position.y = underY + (tFinalY - underY) * ep;
+          targetPv.target.y = targetPv.group.position.y;
+          cShadow.mat.opacity = 0.85 * (1 - p);
+          tShadow.mat.opacity = 0.85 * (1 - p);
+
+          if (p >= 1) {
+            casterPv.group.position.set(cNewWX, cFinalY, cNewWZ);
+            casterPv.target.set(cNewWX, cFinalY, cNewWZ);
+            targetPv.group.position.set(tNewWX, tFinalY, tNewWZ);
+            targetPv.target.set(tNewWX, tFinalY, tNewWZ);
+            setTimeout(onComplete, 60); return false;
+          }
+        }
+        return true;
+      },
+      dispose() {
+        casterPv.group.visible = true; targetPv.group.visible = true;
+        scene.remove(cShadow.sp); cShadow.mat.dispose();
+        scene.remove(tShadow.sp); tShadow.mat.dispose();
+      },
+    });
+  }
+
+  // --- RCR area helper (mirrors server-side rcrTiles without the shared dep) --
+
+  private affectedTileKeys(
+    state: ClientGameState,
+    caster: ClientPiece,
+    orientation: "row" | "column" | "radial",
+  ): Set<string> {
+    const set = new Set<string>();
+    const radius = 2 + (caster.flags?.growLevel ?? 0);
+    for (let ty = 0; ty < state.height; ty++) {
+      for (let tx = 0; tx < state.width; tx++) {
+        if (orientation === "row" && ty === caster.y) set.add(tx + "," + ty);
+        else if (orientation === "column" && tx === caster.x) set.add(tx + "," + ty);
+        else if (orientation === "radial" && Math.max(Math.abs(tx - caster.x), Math.abs(ty - caster.y)) <= radius)
+          set.add(tx + "," + ty);
+      }
+    }
+    return set;
+  }
 }
 
 // Soft round white glow sprite texture (used by orbs + carries-power halo).
@@ -1965,6 +2856,24 @@ function makeGlowTexture(): THREE.Texture {
   g.addColorStop(1, "rgba(255,255,255,0)");
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, s, s);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+// "2×" badge texture for the Double Turn power-up indicator.
+function makeTwoxTexture(): THREE.Texture {
+  const s = 64;
+  const c = document.createElement("canvas");
+  c.width = c.height = s;
+  const ctx = c.getContext("2d")!;
+  ctx.font = "bold 34px sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.shadowColor = "rgba(255,220,0,0.95)";
+  ctx.shadowBlur = 7;
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText("2×", s / 2, s / 2);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;

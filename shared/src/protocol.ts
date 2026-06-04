@@ -75,6 +75,7 @@ export interface ClientGameState {
   players: ClientPlayer[];
   currentPlayerId: string;
   round: number;
+  bonusMoves: number;
   turnDeadline: number | null;
   winner: string | null;
   youId: string;
