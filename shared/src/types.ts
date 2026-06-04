@@ -93,6 +93,7 @@ export interface GameState {
   ply: number; // total turns taken (monotonic)
   movedThisTurn: boolean;
   bonusMoves: number; // Double Turn: extra actions queued for the current player
+  selectedPieceId: string | null; // current player's selected piece (theme + shared outline); cleared at turn end
   turnDeadline: number | null; // epoch ms, server-authoritative
   winner: string | null;
   rng: RngState;

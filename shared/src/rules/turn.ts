@@ -19,6 +19,7 @@ export function advanceTurn(state: GameState, now: number, events: GameEvent[]):
     }
   }
   state.bonusMoves = 0; // any unused Double Turn lapses at end of turn
+  state.selectedPieceId = null; // selection (and its theme) ends with the turn
 
   const n = state.players.length;
   const fromSeat = fromPlayer ? fromPlayer.seat : -1;

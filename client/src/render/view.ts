@@ -67,6 +67,7 @@ export class View {
   private highlightPool: THREE.Mesh[] = [];
   private selectionRing: THREE.Mesh;
   private hoverRing: THREE.Mesh;
+  private sharedSelectionOutline: THREE.LineLoop; // white square shown to everyone
   private effects: { update(dt: number): boolean; dispose(): void }[] = [];
   private doubleTurnPieceId: string | null = null; // which piece last activated Double Turn
   private perfectCellTex: THREE.Texture | null = null;
@@ -160,6 +161,24 @@ export class View {
     this.hoverRing = this.makeRing(0xbfe6ff, 0.44, 0.03);
     this.hoverRing.visible = false;
     this.scene.add(this.hoverRing);
+
+    // Shared selection: a glowing white square outline around the spotlighted tile,
+    // visible to ALL players (driven by state.selectedPieceId). Bloom makes it pop.
+    {
+      const hh = (TILE / 2) * 1.02;
+      const g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.Float32BufferAttribute(
+        [-hh, 0, -hh, hh, 0, -hh, hh, 0, hh, -hh, 0, hh], 3,
+      ));
+      const m = new THREE.LineBasicMaterial({
+        color: 0xffffff, transparent: true, opacity: 0.95,
+        depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending,
+      });
+      this.sharedSelectionOutline = new THREE.LineLoop(g, m);
+      this.sharedSelectionOutline.renderOrder = 999;
+      this.sharedSelectionOutline.visible = false;
+      this.scene.add(this.sharedSelectionOutline);
+    }
 
     this.composer = new EffectComposer(this.renderer);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
@@ -714,6 +733,20 @@ export class View {
     }
   }
 
+  /** Shared (everyone-sees) selection — a white square on the spotlighted piece's
+   *  tile, driven by state.selectedPieceId. Falls back to hidden if the piece isn't
+   *  visible to this client (e.g. an invisible enemy piece). */
+  setSharedSelection(pieceId: string | null): void {
+    const p = pieceId && this.state ? this.state.pieces.find((q) => q.id === pieceId) : null;
+    if (!p || !this.state) {
+      this.sharedSelectionOutline.visible = false;
+      return;
+    }
+    const elev = this.state.tiles[p.y * this.state.width + p.x]?.elevation ?? 0;
+    this.sharedSelectionOutline.position.set(this.worldX(p.x), this.tileTopY(elev) + 0.07, this.worldZ(p.y));
+    this.sharedSelectionOutline.visible = true;
+  }
+
   setHover(pick: PickResult | null): void {
     if (pick && this.state) {
       const elev = this.state.tiles[pick.y * this.state.width + pick.x]?.elevation ?? 0;
@@ -763,6 +796,9 @@ export class View {
     }
     for (const s of this.orbMeshes.values()) s.scale.setScalar(0.62 + Math.sin(t * 4 + s.position.x) * 0.1);
     this.selectionRing.rotation.z += dt * 1.6;
+    if (this.sharedSelectionOutline.visible) {
+      (this.sharedSelectionOutline.material as THREE.LineBasicMaterial).opacity = 0.7 + Math.sin(t * 5) * 0.3;
+    }
     this.sortTransparentTiles();
     if (this.effects.length)
       this.effects = this.effects.filter((e) => { const a = e.update(dt); if (!a) e.dispose(); return a; });

@@ -211,6 +211,17 @@ class App {
     this.hud.update(state);
     this.panel.update(state, this.selectedId);
     this.view.setSelection(this.selectedId);
+
+    // Shared spotlight (white outline) shows for any selected piece, so everyone
+    // sees the active piece. The theme song, however, is reserved for a Perfect
+    // Piece — one carrying all four permanent powers (the Perfect Cell model).
+    const spotlight = state.phase === "playing" ? state.selectedPieceId : null;
+    this.view.setSharedSelection(spotlight);
+    const sp = spotlight ? state.pieces.find((p) => p.id === spotlight) : undefined;
+    const isPerfectPiece = !!sp && !!sp.cueJumpProof && !!sp.cueClimb && !!sp.cueDiagonal && (sp.cueGrow ?? 0) > 0;
+    if (isPerfectPiece) this.audio.startPieceTheme();
+    else this.audio.fadePieceTheme();
+
     this.recomputeHighlights();
 
     this.playEvents(events, prevTurn);
@@ -324,12 +335,17 @@ class App {
     this.candidates.clear();
     this.audio.resume();
     this.audio.play("select");
+    // Broadcast the spotlight (only matters on your turn) → shared outline + theme for everyone.
+    if (this.isMyTurn()) this.conn.send({ type: "intent", intent: { type: "select", pieceId: id } });
     this.view.setSelection(id);
     this.panel.update(this.state!, id);
     this.recomputeHighlights();
   }
 
   private deselect(): void {
+    // Tell the server to drop the shared spotlight (no-op server-side if the turn
+    // already ended, which clears it anyway).
+    if (this.isMyTurn() && this.selectedId) this.conn.send({ type: "intent", intent: { type: "select", pieceId: null } });
     this.selectedId = null;
     this.pending = null;
     this.candidates.clear();

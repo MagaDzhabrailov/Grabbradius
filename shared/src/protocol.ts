@@ -10,6 +10,7 @@ import type { PowerId, PowerInstance, PowerTarget } from "./powers/types";
 export type Intent =
   | { type: "move"; pieceId: string; x: number; y: number }
   | { type: "activatePower"; pieceId: string; power: PowerId; target: PowerTarget }
+  | { type: "select"; pieceId: string | null } // highlight a piece for everyone + play its theme
   | { type: "endTurn" }
   | { type: "resign" }
   | { type: "chat"; text: string };
@@ -76,6 +77,7 @@ export interface ClientGameState {
   currentPlayerId: string;
   round: number;
   bonusMoves: number;
+  selectedPieceId: string | null; // current player's selected piece — public, drives shared outline + theme
   turnDeadline: number | null;
   winner: string | null;
   youId: string;

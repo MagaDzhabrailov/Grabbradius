@@ -52,6 +52,7 @@ export function createGame(seed: number, seeds: PlayerSeed[]): GameState {
     ply: 0,
     movedThisTurn: false,
     bonusMoves: 0,
+    selectedPieceId: null,
     turnDeadline: null,
     winner: null,
     rng: makeRng(seed),
@@ -81,6 +82,21 @@ export function applyIntent(state: GameState, playerId: string, intent: Intent, 
 
   // Resign can happen on anyone's turn.
   if (intent.type === "resign") return doResign(state, playerId, now, events);
+
+  // Selection is cosmetic UI state (shared outline + theme). Only the current player
+  // can set it; non-current players are ignored silently (no error) so the deselect
+  // that follows a move — which already cleared selection via advanceTurn — is a no-op.
+  if (intent.type === "select") {
+    if (playerId !== state.currentPlayerId) return { events };
+    if (intent.pieceId === null) {
+      state.selectedPieceId = null;
+    } else {
+      const piece = state.pieces[intent.pieceId];
+      if (!piece || piece.owner !== playerId) return { events, error: "No such piece" };
+      state.selectedPieceId = intent.pieceId;
+    }
+    return { events };
+  }
 
   if (playerId !== state.currentPlayerId) return { events, error: "It's not your turn" };
 

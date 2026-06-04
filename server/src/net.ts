@@ -73,6 +73,7 @@ export function buildClientState(game: GameState, recipientId: string): ClientGa
     currentPlayerId: game.currentPlayerId,
     round: game.round,
     bonusMoves: game.bonusMoves,
+    selectedPieceId: game.selectedPieceId,
     turnDeadline: game.turnDeadline,
     winner: game.winner,
     youId: recipientId,

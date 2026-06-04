@@ -8,6 +8,7 @@
 // ---------------------------------------------------------------------------
 export let LOBBY_MUSIC_FILE  = "/music/theme.mp3"; // lobby background loop
 export let INGAME_MUSIC_FILE = "";                  // in-game background loop
+export let PIECE_THEME_FILE  = "/music/perfect_theme.mp3"; // placeholder: plays while a Perfect Piece is selected
 
 // ---------------------------------------------------------------------------
 // SOUND EFFECTS
@@ -114,6 +115,9 @@ export class AudioManager {
   private files: Partial<Record<Cue, HTMLAudioElement>> = {};
   private lobbyAudio:  HTMLAudioElement | null = null;
   private ingameAudio: HTMLAudioElement | null = null;
+  private themeAudio:  HTMLAudioElement | null = null;
+  private themeFade:   ReturnType<typeof setInterval> | null = null;
+  private readonly themeVolume = 0.4;
   muted = false;
 
   constructor() {
@@ -154,6 +158,56 @@ export class AudioManager {
   stopIngameMusic(): void {
     this.ingameAudio?.pause();
     this.ingameAudio = null;
+  }
+
+  // --- piece theme (plays while a piece is selected) ------------------------
+
+  /** Start the selected-piece theme, fading in from silence. No-op if already playing. */
+  startPieceTheme(url?: string): void {
+    if (this.muted) return;
+    const src = url ?? PIECE_THEME_FILE;
+    if (!src) return;
+    if (this.themeAudio && !this.themeAudio.paused) return; // already going
+    if (this.themeFade) { clearInterval(this.themeFade); this.themeFade = null; }
+
+    const a = this.themeAudio ?? new Audio(src);
+    a.loop = true;
+    a.volume = 0;
+    this.themeAudio = a;
+    void a.play().catch(() => {}); // opponent's autoplay may be blocked until they interact
+
+    // Fade in to target volume over ~0.7s.
+    const target = this.themeVolume;
+    this.themeFade = setInterval(() => {
+      if (!this.themeAudio) { this.clearThemeFade(); return; }
+      const v = Math.min(target, this.themeAudio.volume + target / 14);
+      this.themeAudio.volume = v;
+      if (v >= target) this.clearThemeFade();
+    }, 50);
+  }
+
+  /** Fade the piece theme out over ~1.2s, then stop it. */
+  fadePieceTheme(): void {
+    if (!this.themeAudio) return;
+    if (this.themeFade) { clearInterval(this.themeFade); this.themeFade = null; }
+    const startVol = this.themeAudio.volume || this.themeVolume;
+    this.themeFade = setInterval(() => {
+      const a = this.themeAudio;
+      if (!a) { this.clearThemeFade(); return; }
+      const v = a.volume - startVol / 24;
+      if (v <= 0.001) {
+        a.pause();
+        a.currentTime = 0;
+        this.themeAudio = null;
+        this.clearThemeFade();
+      } else {
+        a.volume = v;
+      }
+    }, 50);
+  }
+
+  private clearThemeFade(): void {
+    if (this.themeFade) { clearInterval(this.themeFade); this.themeFade = null; }
   }
 
   // --- sfx ------------------------------------------------------------------
