@@ -171,7 +171,8 @@ class App {
             evt === "sniper_hit")
           this.audio.play("capture");
         else if (evt === "kamikaze_connect") this.audio.play("select");
-        else if (evt === "lava_bubble") this.audio.play("power");
+        else if (evt === "lava_bubble")   this.audio.play("power");
+        else if (evt === "refurb_clean") this.audio.play("move");
         else if (evt === "teleport_out" || evt === "teleport_in")
           this.audio.play("move");
         else if (evt === "sniper_fire")

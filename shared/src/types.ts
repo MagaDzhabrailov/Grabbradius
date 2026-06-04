@@ -21,7 +21,8 @@ export interface Tile {
   y: number;
   elevation: number; // clamped to [ELEV_MIN, ELEV_MAX]
   kind: TileKind;
-  expiresPly?: number; // for transient tiles (Lava): revert to Normal once ply reaches this
+  expiresPly?: number;    // for Lava: revert when ply reaches this value
+  scorchOnExpire?: boolean; // if true, lava tile becomes Scorched (not Normal) when it expires
 }
 
 export interface PieceFlags {

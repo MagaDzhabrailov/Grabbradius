@@ -293,8 +293,9 @@ const lava: PowerResolver = ({ state, piece, target, events }) => {
     if (!p) continue;
     killPiece(state, p, "lava", events);
     const t = tileAt(state, c.x, c.y);
-    t.kind = TileKind.Scorched; // stays at current elevation, renders as obsidian piece
-    t.expiresPly = undefined;
+    // Keep the tile as Lava so it glows orange underneath the obsidian piece.
+    // When the lava expires it becomes Scorched (permanent obsidian) rather than Normal.
+    t.scorchOnExpire = true;
     events.push({ type: "tilesChanged", tiles: [{ x: c.x, y: c.y }] });
   }
   return null;
@@ -413,11 +414,13 @@ const refurb: PowerResolver = ({ state, piece, target, events }) => {
   const changed: { x: number; y: number }[] = [];
   for (const c of rcrTiles(state, piece, orientation, piece.flags.growLevel)) {
     const t = tileAt(state, c.x, c.y);
-    if (t.kind === TileKind.Hole || t.kind === TileKind.Scorched) continue; // holes are permanent — can't refurb
-    if (t.kind !== TileKind.Normal || t.elevation !== 0) {
+    // Refurb cleanses everything — acid holes, obsidian pieces, lava, and elevation.
+    const dirty = t.kind !== TileKind.Normal || t.elevation !== 0 || t.scorchOnExpire;
+    if (dirty) {
       t.kind = TileKind.Normal;
       t.elevation = 0;
       t.expiresPly = undefined;
+      t.scorchOnExpire = undefined;
       changed.push(c);
     }
   }

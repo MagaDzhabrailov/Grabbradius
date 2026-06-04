@@ -45,25 +45,26 @@ export function advanceTurn(state: GameState, now: number, events: GameEvent[]):
   state.ply++;
   state.turnDeadline = now + TURN_SECONDS * 1000;
 
-  // Kill any pieces standing on lava tiles and scorch those tiles permanently.
+  // Kill any pieces standing on lava tiles. Mark the tile so it becomes Scorched
+  // (permanent obsidian) when the lava expires rather than reverting to Normal.
   for (const id of Object.keys(state.pieces)) {
     const p = state.pieces[id];
     if (!p) continue;
     const t = state.tiles[p.y * state.width + p.x];
-    if (!t || t.kind !== TileKind.Lava) continue;
+    if (!t || t.kind !== TileKind.Lava || t.scorchOnExpire) continue;
     delete state.pieces[id];
     events.push({ type: "captured", pieceId: id, x: p.x, y: p.y, cause: "lava" });
-    t.kind = TileKind.Hole;
-    t.expiresPly = undefined;
+    t.scorchOnExpire = true; // lava stays; becomes Scorched when it expires
     events.push({ type: "tilesChanged", tiles: [{ x: t.x, y: t.y }] });
   }
 
-  // Expire remaining transient Lava tiles whose time is up (uses the new ply).
+  // Expire transient Lava tiles. Tiles with scorchOnExpire become Scorched; others revert.
   const reverted: { x: number; y: number }[] = [];
   for (const t of state.tiles) {
     if (t.kind === TileKind.Lava && t.expiresPly !== undefined && state.ply >= t.expiresPly) {
-      t.kind = TileKind.Normal;
+      t.kind = t.scorchOnExpire ? TileKind.Scorched : TileKind.Normal;
       t.expiresPly = undefined;
+      t.scorchOnExpire = undefined;
       reverted.push({ x: t.x, y: t.y });
     }
   }

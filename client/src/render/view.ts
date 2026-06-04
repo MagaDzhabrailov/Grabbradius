@@ -3,7 +3,7 @@ import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
-import { TileKind } from "@quadradius/shared";
+import { TileKind, ELEV_MAX, ELEV_MIN } from "@quadradius/shared";
 import type { ClientGameState, ClientPiece, GameEvent } from "@quadradius/shared";
 
 const TILE = 0.97;
@@ -78,6 +78,7 @@ export class View {
   private glowTex = makeGlowTexture();
   private starTex = makeStarTexture();
   private blockSignTex = makeBlockSignTexture();
+  private wallScratchTex = makeWallScratchTexture();
 
   private blockSignPool: THREE.Sprite[] = [];
 
@@ -116,8 +117,8 @@ export class View {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);
 
-    this.camera = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.1, 400);
-    this.camera.position.set(0, 12, 4);
+    this.camera = new THREE.PerspectiveCamera(44, window.innerWidth / window.innerHeight, 0.1, 400);
+    this.camera.position.set(0, 14, 4);
     this.camera.lookAt(0, 0, 0);
 
     this.makeEnvironment();
@@ -236,7 +237,7 @@ export class View {
     const span = Math.max(state.width, state.height);
     // Pull camera back far enough that the near board-edge never clips the frustum.
     // z * 0.68 (vs old 0.5) gives ~4° of margin on 16×16 boards with FOV 50.
-    this.camera.position.set(0, span * 1.28, span * 0.35);
+    this.camera.position.set(0, span * 1.15, span * 0.28);
     this.camera.lookAt(0, 0, 0);
   }
 
@@ -278,12 +279,37 @@ export class View {
         mat.opacity = 0.92;
         mesh.position.y = tile.elevation * ELEV_STEP;
       } else {
-        const t = (tile.elevation + 2) / 4;
-        mat.color.copy(TINT_LOW).lerp(TINT_HIGH, 0.3 + t * 0.6);
-        mat.emissive.set(0x000000);
-        mat.emissiveIntensity = 0;
-        mat.opacity = 0.3;
-        mesh.position.y = tile.elevation * ELEV_STEP;
+        const elev = tile.elevation;
+        const isWall = elev >= ELEV_MAX;
+        const isTrench = elev <= ELEV_MIN;
+        // Wall tiles: dark scratched-glass look so their sides read as thick barriers.
+        if (isWall) {
+          mat.color.set(0x4a5f9a);
+          mat.emissive.set(0x000000);
+          mat.emissiveIntensity = 0;
+          mat.roughness = 0.68;
+          mat.metalness = 0.04;
+          mat.opacity = 0.78;
+          if (mat.map !== this.wallScratchTex) { mat.map = this.wallScratchTex; mat.needsUpdate = true; }
+        } else if (isTrench) {
+          mat.color.set(0x182438);
+          mat.emissive.set(0x000000);
+          mat.emissiveIntensity = 0;
+          mat.roughness = 0.45;
+          mat.metalness = 0.1;
+          mat.opacity = 0.55;
+          if (mat.map) { mat.map = null; mat.needsUpdate = true; }
+        } else {
+          const t = (elev + 2) / 4;
+          mat.color.copy(TINT_LOW).lerp(TINT_HIGH, 0.3 + t * 0.6);
+          mat.emissive.set(0x000000);
+          mat.emissiveIntensity = 0;
+          mat.roughness = 0.15;
+          mat.metalness = 0.1;
+          mat.opacity = 0.3;
+          if (mat.map) { mat.map = null; mat.needsUpdate = true; }
+        }
+        mesh.position.y = elev * ELEV_STEP;
       }
 
       // Acid-created Hole tiles get a "no entry" sign at board surface level.
@@ -301,24 +327,28 @@ export class View {
         s.visible = true;
       }
 
-      // Scorched tiles get a permanent obsidian piece (dark, magma-cracked housing).
-      if (tile.kind === TileKind.Scorched) {
+      // Scorched tiles AND lava tiles with an obsidian piece (scorchOnExpire) both render
+      // an irregular black rock sitting on the tile surface.
+      const needsObsidian = tile.kind === TileKind.Scorched || (tile.kind === TileKind.Lava && tile.scorchOnExpire);
+      if (needsObsidian) {
         const key = x + "," + y;
         seenObsidian.add(key);
         if (!this.obsidianPool.has(key)) {
           const mat2 = new THREE.MeshStandardMaterial({
-            color: 0x0d0806, metalness: 0.3, roughness: 0.92,
-            emissive: new THREE.Color(0x3a0a00), emissiveIntensity: 0.7,
+            color: 0x080604, metalness: 0.15, roughness: 0.95,
+            emissive: new THREE.Color(0x1a0500), emissiveIntensity: 0.5,
           });
-          const m = new THREE.Mesh(this.housingGeo, mat2);
-          // Random distortion so each looks unique
-          m.scale.set(0.88 + Math.random() * 0.16, 0.72 + Math.random() * 0.2, 0.85 + Math.random() * 0.18);
-          m.rotation.y = Math.random() * Math.PI * 2;
+          const m = new THREE.Mesh(this.makeObsidianGeo(), mat2);
+          m.rotation.set(
+            (Math.random() - 0.5) * 0.35,
+            Math.random() * Math.PI * 2,
+            (Math.random() - 0.5) * 0.35,
+          );
           this.scene.add(m);
           this.obsidianPool.set(key, m);
         }
         const om = this.obsidianPool.get(key)!;
-        om.position.set(this.worldX(x), this.tileTopY(tile.elevation) + PIECE_LIFT, this.worldZ(y));
+        om.position.set(this.worldX(x), this.tileTopY(tile.elevation) + 0.17, this.worldZ(y));
         om.visible = true;
       }
     }
@@ -697,7 +727,16 @@ export class View {
   ): boolean {
     if (!prevState || this.effects.length > 0) return false;
     const pa = events.find((e) => e.type === "powerActivated");
-    if (!pa || pa.type !== "powerActivated") return false;
+
+    // Turn-start lava kills (no powerActivated — piece walked onto existing lava).
+    if (!pa) {
+      const lavaCaps: { id: string; x: number; y: number }[] = [];
+      for (const ev of events)
+        if (ev.type === "captured" && ev.cause === "lava") lavaCaps.push({ id: ev.pieceId, x: ev.x, y: ev.y });
+      if (lavaCaps.length > 0) { this.startLavaDeathEffect(lavaCaps, onComplete, onAudio); return true; }
+      return false;
+    }
+    if (pa.type !== "powerActivated") return false;
 
     const baseId = (pa.power as string).replace(/_(row|column|radial)$/, "");
 
@@ -763,6 +802,24 @@ export class View {
       const tc = events.find((e) => e.type === "tilesChanged");
       if (!tc) return false;
       this.startTectonicEffect(onComplete, onAudio);
+      return true;
+    }
+
+    if (baseId === "refurb") {
+      const tc = events.find((e) => e.type === "tilesChanged");
+      if (!tc || tc.type !== "tilesChanged" || !tc.tiles.length) return false;
+      const obsidianTiles: { x: number; y: number }[] = [];
+      const acidTiles: { x: number; y: number }[] = [];
+      for (const t of tc.tiles) {
+        const prev = prevState.tiles[t.y * prevState.width + t.x];
+        if (!prev) continue;
+        if (prev.kind === TileKind.Scorched || (prev.kind === TileKind.Lava && prev.scorchOnExpire))
+          obsidianTiles.push(t);
+        else if (prev.kind === TileKind.Hole)
+          acidTiles.push(t);
+      }
+      if (!obsidianTiles.length && !acidTiles.length) return false; // only elevation — no major animation
+      this.startRefurbEffect(obsidianTiles, acidTiles, onComplete, onAudio);
       return true;
     }
 
@@ -1146,7 +1203,25 @@ export class View {
     });
   }
 
-  // --- Lava: tiles heat up then scorch, pieces obsidianify -------------------
+  // --- Obsidian rock geometry (unique per piece) ----------------------------
+
+  /** Creates a randomised irregular low-poly rock for scorched/obsidian tiles. */
+  private makeObsidianGeo(): THREE.BufferGeometry {
+    const geo = new THREE.IcosahedronGeometry(0.28, 1); // 42 verts, 80 faces
+    const pos = geo.attributes.position as THREE.BufferAttribute;
+    const arr = pos.array as Float32Array;
+    for (let i = 0; i < pos.count; i++) {
+      const scale = 0.68 + Math.random() * 0.58; // wild vertex-level displacement
+      arr[i * 3]     *= scale;
+      arr[i * 3 + 1] *= scale * 0.55; // flatten Y — sits like a rock on the ground
+      arr[i * 3 + 2] *= scale;
+    }
+    pos.needsUpdate = true;
+    geo.computeVertexNormals();
+    return geo;
+  }
+
+  // --- Lava: tiles shake, pieces heat to red then obsidianify ----------------
 
   private startLavaEffect(
     lavaTiles: { x: number; y: number }[],
@@ -1154,14 +1229,27 @@ export class View {
     onComplete: () => void,
     onAudio: (evt: string) => void,
   ): void {
-    // Tiles keep their normal colour throughout — only pieces heat up.
-    // Phase 1 (0 → DELAY): nothing visible, lava sound plays.
-    // Phase 2 (DELAY → DELAY+HEAT): pieces glow orange→red, shrink, vanish.
-    const DELAY    = 1.0;  // 1 second of suspense before pieces react
-    const HEAT_DUR = 0.9;  // how long the piece heat-up takes
-    const pieceMeshes = this.pieceMeshes;
+    // Three phases:
+    //  0  → SHAKE_DUR : affected tiles tremble (heating from underneath)
+    //  SHAKE_DUR → +HEAT_DUR : pieces glow orange → red
+    //  +HEAT_DUR → +OBSID_DUR : pieces turn solid black and vanish
+    const SHAKE_DUR = 0.85;
+    const HEAT_DUR  = 1.05;
+    const OBSID_DUR = 0.65;
 
-    // Cap burst glow at each dying piece position
+    const pieceMeshes = this.pieceMeshes;
+    const scene = this.scene;
+
+    // Snapshot the tile meshes we need to shake
+    const shakeMeshes = lavaTiles
+      .map((lt) => this.tileMeshes.find((m) => {
+        const ud = m.userData as { x: number; y: number };
+        return ud.x === lt.x && ud.y === lt.y;
+      }))
+      .filter((m): m is THREE.Mesh => !!m);
+    const origPos = shakeMeshes.map((m) => m.position.clone());
+
+    // Cap burst sprites (one per dying piece)
     const capFlashes: THREE.Sprite[] = [];
     const capFlashMats: THREE.SpriteMaterial[] = [];
     for (const c of lavaCaps) {
@@ -1169,53 +1257,84 @@ export class View {
       const fm = new THREE.SpriteMaterial({ map: this.glowTex, color: new THREE.Color(0xff5500), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
       const fs = new THREE.Sprite(fm);
       fs.scale.setScalar(0.1);
-      fs.position.set(this.worldX(c.x), this.tileTopY(elev) + 0.4, this.worldZ(c.y));
-      this.scene.add(fs);
+      fs.position.set(this.worldX(c.x), this.tileTopY(elev) + 0.45, this.worldZ(c.y));
+      scene.add(fs);
       capFlashes.push(fs); capFlashMats.push(fm);
     }
 
-    const scene = this.scene;
     let t = 0;
+    let phase = 0; // 0 = shake, 1 = heat, 2 = obsidian
     onAudio("lava_bubble");
 
     this.effects.push({
       update(dt) {
         t += dt;
 
-        // Before delay: nothing to animate
-        if (t < DELAY) return true;
+        // === Phase 0: tile shake ===
+        if (phase === 0) {
+          const sp = Math.min(t / SHAKE_DUR, 1);
+          const amp = sp * 0.055; // amplitude grows as it heats
+          for (let i = 0; i < shakeMeshes.length; i++) {
+            const o = origPos[i];
+            shakeMeshes[i].position.set(
+              o.x + (Math.random() - 0.5) * amp * 2,
+              o.y + (Math.random() - 0.5) * amp * 0.4,
+              o.z + (Math.random() - 0.5) * amp * 2,
+            );
+          }
+          if (sp >= 1) {
+            phase = 1;
+            // Restore positions before heating phase
+            for (let i = 0; i < shakeMeshes.length; i++) shakeMeshes[i].position.copy(origPos[i]);
+          }
+          return true;
+        }
 
-        // Piece heat-up phase
-        const p = Math.min((t - DELAY) / HEAT_DUR, 1);
+        // === Phase 1: piece heating (orange → red) ===
+        if (phase === 1) {
+          const hp = Math.min((t - SHAKE_DUR) / HEAT_DUR, 1);
+          for (const c of lavaCaps) {
+            const pv = pieceMeshes.get(c.id);
+            if (!pv) continue;
+            const heat = new THREE.Color(0xff8800).lerp(new THREE.Color(0xff1100), hp);
+            pv.glowMat.color.copy(heat);
+            pv.glowMat.emissive.copy(heat);
+            pv.glowMat.emissiveIntensity = 1.2 + hp * 4.5;
+            pv.group.scale.setScalar(1 + Math.sin(t * 28) * 0.035 * (1 - hp * 0.5));
+          }
+          if (hp >= 1) phase = 2;
+          return true;
+        }
 
+        // === Phase 2: obsidianification (solid black → vanish) ===
+        const op = Math.min((t - SHAKE_DUR - HEAT_DUR) / OBSID_DUR, 1);
         for (let i = 0; i < lavaCaps.length; i++) {
           const pv = pieceMeshes.get(lavaCaps[i].id);
           if (!pv) continue;
-          // Glow shifts from team colour → orange → red
-          const heat = new THREE.Color(0xff8800).lerp(new THREE.Color(0xff1100), p);
-          pv.glowMat.emissive.copy(heat);
-          pv.glowMat.emissiveIntensity = 1.5 + p * 3.0;
-          // Slight pulse then rapid shrink in last 30%
-          const shrink = p < 0.7 ? 1 + Math.sin(p * 30) * 0.04 : Math.max(0, 1 - (p - 0.7) / 0.3);
-          pv.group.scale.setScalar(shrink);
-          // Burst flash near the end
-          const fp = p > 0.65 ? (p - 0.65) / 0.35 : 0;
-          capFlashMats[i].opacity = fp * (1 - fp) * 3.5; // bell curve
-          capFlashes[i].scale.setScalar(fp * 3.0);
-          if (p >= 1) pv.group.visible = false;
+          // Rapid blackening
+          const blacken = new THREE.Color(0xff1100).lerp(new THREE.Color(0x060402), op);
+          pv.glowMat.color.copy(blacken);
+          pv.glowMat.emissive.copy(blacken);
+          pv.glowMat.emissiveIntensity = Math.max(0, 2.5 - op * 3.5);
+          pv.group.scale.setScalar(Math.max(0, 1 - op * 0.85));
+          // Burst flash on impact
+          const fp = op < 0.45 ? op / 0.45 : Math.max(0, 1 - (op - 0.45) / 0.55);
+          capFlashMats[i].opacity = fp * 0.9;
+          capFlashes[i].scale.setScalar(fp * 3.2);
+          if (op >= 1) pv.group.visible = false;
         }
 
-        if (p >= 1) {
+        if (op >= 1 || (lavaCaps.length === 0 && t >= SHAKE_DUR + 0.3)) {
           setTimeout(onComplete, 150);
           return false;
         }
         return true;
       },
       dispose() {
-        // Reset any tile position offsets that might have drifted
+        for (let i = 0; i < shakeMeshes.length; i++) shakeMeshes[i].position.copy(origPos[i]);
         capFlashes.forEach((s) => scene.remove(s));
         capFlashMats.forEach((m) => m.dispose());
-        for (const pv of pieceMeshes.values()) pv.group.scale.setScalar(1);
+        for (const pv of pieceMeshes.values()) { pv.group.scale.setScalar(1); pv.group.visible = true; }
       },
     });
   }
@@ -1681,6 +1800,156 @@ export class View {
       },
     });
   }
+
+  // --- Lava walk-in death (turn-start kills, no powerActivated event) --------
+
+  private startLavaDeathEffect(
+    caps: { id: string; x: number; y: number }[],
+    onComplete: () => void,
+    onAudio: (evt: string) => void,
+  ): void {
+    // Shorter version of the lava effect — lava is already established,
+    // just show the piece heating up and obsidianifying.
+    const HEAT = 0.65;
+    const OBSID = 0.5;
+    const pieceMeshes = this.pieceMeshes;
+    const scene = this.scene;
+
+    const flashes: THREE.Sprite[] = [];
+    const flashMats: THREE.SpriteMaterial[] = [];
+    for (const c of caps) {
+      const elev = this.state?.tiles[c.y * this.w + c.x]?.elevation ?? 0;
+      const fm = new THREE.SpriteMaterial({ map: this.glowTex, color: new THREE.Color(0xff5500), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+      const fs = new THREE.Sprite(fm);
+      fs.scale.setScalar(0.1);
+      fs.position.set(this.worldX(c.x), this.tileTopY(elev) + 0.4, this.worldZ(c.y));
+      scene.add(fs); flashes.push(fs); flashMats.push(fm);
+    }
+
+    let t = 0; let phase = 0;
+    onAudio("lava_bubble");
+
+    this.effects.push({
+      update(dt) {
+        t += dt;
+        if (phase === 0) {
+          const hp = Math.min(t / HEAT, 1);
+          for (const c of caps) {
+            const pv = pieceMeshes.get(c.id);
+            if (!pv) continue;
+            const heat = new THREE.Color(0xff8800).lerp(new THREE.Color(0xff1100), hp);
+            pv.glowMat.color.copy(heat); pv.glowMat.emissive.copy(heat);
+            pv.glowMat.emissiveIntensity = 1.5 + hp * 4;
+            pv.group.scale.setScalar(1 + Math.sin(t * 28) * 0.035);
+          }
+          if (hp >= 1) { phase = 1; t = 0; }
+          return true;
+        }
+        const op = Math.min(t / OBSID, 1);
+        for (let i = 0; i < caps.length; i++) {
+          const pv = pieceMeshes.get(caps[i].id);
+          if (!pv) continue;
+          const bl = new THREE.Color(0xff1100).lerp(new THREE.Color(0x060402), op);
+          pv.glowMat.color.copy(bl); pv.glowMat.emissive.copy(bl);
+          pv.glowMat.emissiveIntensity = Math.max(0, 2.5 - op * 3.5);
+          pv.group.scale.setScalar(Math.max(0, 1 - op * 0.9));
+          const fp = op < 0.45 ? op / 0.45 : Math.max(0, 1 - (op - 0.45) / 0.55);
+          flashMats[i].opacity = fp * 0.9; flashes[i].scale.setScalar(fp * 3);
+          if (op >= 1) pv.group.visible = false;
+        }
+        if (op >= 1) { setTimeout(onComplete, 120); return false; }
+        return true;
+      },
+      dispose() {
+        flashes.forEach((s) => scene.remove(s));
+        flashMats.forEach((m) => m.dispose());
+        for (const pv of pieceMeshes.values()) { pv.group.scale.setScalar(1); pv.group.visible = true; }
+      },
+    });
+  }
+
+  // --- Refurb: obsidian evaporates, acid bubbles up, then tiles clear --------
+
+  private startRefurbEffect(
+    obsidianTiles: { x: number; y: number }[],
+    acidTiles: { x: number; y: number }[],
+    onComplete: () => void,
+    onAudio: (evt: string) => void,
+  ): void {
+    const DUR = 0.75;
+    const scene = this.scene;
+    const obsidianPool = this.obsidianPool;
+    const glowTex = this.glowTex;
+
+    // Obsidian: shrink + green smoke sprite rising upward
+    const smokeSprites: THREE.Sprite[] = [];
+    const smokeMats: THREE.SpriteMaterial[] = [];
+    for (const t of obsidianTiles) {
+      const elev = this.state?.tiles[t.y * this.w + t.x]?.elevation ?? 0;
+      const sm = new THREE.SpriteMaterial({ map: glowTex, color: new THREE.Color(0x44cc88), transparent: true, opacity: 0.8, depthWrite: false, blending: THREE.AdditiveBlending });
+      const ss = new THREE.Sprite(sm);
+      ss.scale.setScalar(0.6);
+      ss.position.set(this.worldX(t.x), this.tileTopY(elev) + 0.3, this.worldZ(t.y));
+      scene.add(ss); smokeSprites.push(ss); smokeMats.push(sm);
+    }
+
+    // Acid: small bubble sprites that pop
+    const bubbleSprites: THREE.Sprite[] = [];
+    const bubbleMats: THREE.SpriteMaterial[] = [];
+    for (const t of acidTiles) {
+      for (let k = 0; k < 4; k++) {
+        const bm = new THREE.SpriteMaterial({ map: glowTex, color: new THREE.Color(0x44ff88), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+        const bs = new THREE.Sprite(bm);
+        bs.scale.setScalar(0.05);
+        const ox = (Math.random() - 0.5) * 0.6;
+        const oz = (Math.random() - 0.5) * 0.6;
+        bs.position.set(this.worldX(t.x) + ox, this.tileTopY(0) + 0.1 + Math.random() * 0.3, this.worldZ(t.y) + oz);
+        bs.userData = { delay: k * 0.12 + Math.random() * 0.1 };
+        scene.add(bs); bubbleSprites.push(bs); bubbleMats.push(bm);
+      }
+    }
+
+    onAudio("refurb_clean");
+    let t = 0;
+
+    this.effects.push({
+      update(dt) {
+        t += dt;
+        const p = Math.min(t / DUR, 1);
+
+        // Obsidian evaporation: mesh shrinks, smoke rises
+        for (let i = 0; i < obsidianTiles.length; i++) {
+          const key = obsidianTiles[i].x + "," + obsidianTiles[i].y;
+          const om = obsidianPool.get(key);
+          if (om) { om.scale.setScalar(Math.max(0, 1 - p * 1.3)); }
+          // Smoke rises and fades
+          smokeSprites[i].position.y += dt * 0.5;
+          smokeSprites[i].scale.setScalar(0.6 + p * 1.5);
+          smokeMats[i].opacity = 0.8 * (1 - p);
+        }
+
+        // Acid bubbles: each pops with a delay
+        for (let i = 0; i < bubbleSprites.length; i++) {
+          const delay = bubbleSprites[i].userData.delay as number;
+          const bp = Math.max(0, Math.min(1, (t - delay) / 0.28));
+          const fp = bp < 0.5 ? bp / 0.5 : Math.max(0, 1 - (bp - 0.5) / 0.5);
+          bubbleSprites[i].scale.setScalar(fp * 0.45);
+          bubbleMats[i].opacity = fp * 0.85;
+        }
+
+        if (p >= 1) { setTimeout(onComplete, 100); return false; }
+        return true;
+      },
+      dispose() {
+        smokeSprites.forEach((s) => scene.remove(s));
+        smokeMats.forEach((m) => m.dispose());
+        bubbleSprites.forEach((s) => scene.remove(s));
+        bubbleMats.forEach((m) => m.dispose());
+        // Reset obsidian scales (setState will rebuild them or remove them)
+        for (const om of obsidianPool.values()) om.scale.setScalar(1);
+      },
+    });
+  }
 }
 
 // Soft round white glow sprite texture (used by orbs + carries-power halo).
@@ -1800,4 +2069,46 @@ function makeSpaceCloudTexture(): THREE.Texture {
   tex.mapping = THREE.EquirectangularReflectionMapping;
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
+}
+
+// Dark scratched-glass texture for wall tiles (applied as a colour map on elevated faces).
+function makeWallScratchTexture(): THREE.Texture {
+  const s = 256;
+  const c = document.createElement("canvas");
+  c.width = c.height = s;
+  const ctx = c.getContext("2d")!;
+
+  // Dark blue-grey base (the glass is tinted darker at ELEV_MAX)
+  ctx.fillStyle = "rgba(28, 40, 72, 1)";
+  ctx.fillRect(0, 0, s, s);
+
+  // Subtle internal imperfections (small bubbles / inclusions)
+  for (let i = 0; i < 55; i++) {
+    const x = Math.random() * s;
+    const y = Math.random() * s;
+    const r = 1 + Math.random() * 5;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, `rgba(160, 190, 255, ${0.18 + Math.random() * 0.22})`);
+    g.addColorStop(1, "rgba(160, 190, 255, 0)");
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // Random surface scratches (thin lighter lines)
+  for (let i = 0; i < 30; i++) {
+    const x1 = Math.random() * s;
+    const y1 = Math.random() * s;
+    const len = 6 + Math.random() * 45;
+    const a = Math.random() * Math.PI * 2;
+    ctx.strokeStyle = `rgba(170, 200, 255, ${0.18 + Math.random() * 0.28})`;
+    ctx.lineWidth = 0.4 + Math.random() * 1.2;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x1 + Math.cos(a) * len, y1 + Math.sin(a) * len);
+    ctx.stroke();
+  }
+
+  const wtex = new THREE.CanvasTexture(c);
+  wtex.colorSpace = THREE.SRGBColorSpace;
+  return wtex;
 }
