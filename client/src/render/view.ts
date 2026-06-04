@@ -58,6 +58,7 @@ export class View {
   private tileMeshes: THREE.Mesh[] = [];
   private pieceMeshes = new Map<string, PieceView>();
   private orbMeshes = new Map<string, THREE.Sprite>();
+  private prevFlags = new Map<string, { outline: boolean; boosters: boolean; eyes: boolean; grow: number }>();
   private highlightPool: THREE.Mesh[] = [];
   private selectionRing: THREE.Mesh;
   private hoverRing: THREE.Mesh;
@@ -376,10 +377,10 @@ export class View {
 
     // Grow Quadradius: a thin antenna with a glowing tip.
     const antenna = new THREE.Group();
-    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.32, 8), new THREE.MeshStandardMaterial({ color: 0xb8c4d4, metalness: 0.9, roughness: 0.3 }));
-    mast.position.y = 0.3;
-    const tip = new THREE.Mesh(new THREE.SphereGeometry(0.04, 12, 12), new THREE.MeshStandardMaterial({ color: 0x6fff9d, emissive: 0x3bff9d, emissiveIntensity: 2 }));
-    tip.position.y = 0.46;
+    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.013, 0.44, 8), new THREE.MeshStandardMaterial({ color: 0xb8c4d4, metalness: 0.9, roughness: 0.3 }));
+    mast.position.y = 0.38;
+    const tip = new THREE.Mesh(new THREE.SphereGeometry(0.055, 12, 12), new THREE.MeshStandardMaterial({ color: 0x6fff9d, emissive: 0x3bff9d, emissiveIntensity: 3.5 }));
+    tip.position.y = 0.62;
     antenna.add(mast, tip);
     antenna.visible = false;
     group.add(antenna);
@@ -455,8 +456,16 @@ export class View {
     pv.eyes.visible = !!p.cueDiagonal;
     const grow = p.cueGrow ?? 0;
     pv.antenna.visible = grow > 0;
-    if (grow > 0) pv.antenna.scale.setScalar(1 + (grow - 1) * 0.35);
+    if (grow > 0) pv.antenna.scale.setScalar(1.2 + (grow - 1) * 0.5);
     this.syncStars(pv, p.bugged ?? [], state);
+
+    // Detect newly gained permanent flags → play acquisition animation.
+    const pf = this.prevFlags.get(p.id) ?? { outline: false, boosters: false, eyes: false, grow: 0 };
+    if (!!p.cueJumpProof && !pf.outline) this.playPickupAnim(pv, "outline");
+    if (!!p.cueClimb    && !pf.boosters) this.playPickupAnim(pv, "boosters");
+    if (!!p.cueDiagonal && !pf.eyes)    this.playPickupAnim(pv, "eyes");
+    if (grow > pf.grow)                  this.playPickupAnim(pv, "antenna");
+    this.prevFlags.set(p.id, { outline: !!p.cueJumpProof, boosters: !!p.cueClimb, eyes: !!p.cueDiagonal, grow });
   }
 
   /** Spyware: render a matte dark-green star per spy. Flat mesh so it casts a shadow. */
@@ -682,6 +691,40 @@ export class View {
         if (ev.type === "captured" && ev.cause === "acid") caps.push({ id: ev.pieceId, x: ev.x, y: ev.y });
       if (!caps.length) return false;
       this.startAcidEffect(caps, onComplete, onAudio);
+      return true;
+    }
+
+    if (baseId === "teleport") {
+      const mv = events.find((e) => e.type === "moved" && e.pieceId === pa.pieceId);
+      if (!mv || mv.type !== "moved") return false;
+      const src = prevState.pieces.find((p) => p.id === pa.pieceId);
+      if (!src) return false;
+      this.startTeleportEffect(pa.pieceId, { x: src.x, y: src.y }, { x: mv.toX, y: mv.toY }, onComplete, onAudio);
+      return true;
+    }
+
+    if (baseId === "sniper_sight") {
+      const cap = events.find((e) => e.type === "captured" && e.cause === "destroy");
+      if (!cap || cap.type !== "captured") return false;
+      const src = prevState.pieces.find((p) => p.id === pa.pieceId);
+      if (!src) return false;
+      this.startSniperEffect(pa.pieceId, { x: src.x, y: src.y }, { id: cap.pieceId, x: cap.x, y: cap.y }, onComplete, onAudio);
+      return true;
+    }
+
+    if (baseId === "tectonic_shift") {
+      const tc = events.find((e) => e.type === "tilesChanged");
+      if (!tc) return false;
+      this.startTectonicEffect(onComplete, onAudio);
+      return true;
+    }
+
+    if (baseId === "multiply") {
+      const sp = events.find((e) => e.type === "pieceSpawned");
+      if (!sp || sp.type !== "pieceSpawned") return false;
+      const src = prevState.pieces.find((p) => p.id === pa.pieceId);
+      if (!src) return false;
+      this.startMultiplyEffect(pa.pieceId, { x: src.x, y: src.y }, { x: sp.x, y: sp.y }, onComplete, onAudio);
       return true;
     }
 
@@ -1016,6 +1059,417 @@ export class View {
         bubbleMats.forEach((m) => m.dispose());
         pops.forEach((s) => scene.remove(s));
         popMats.forEach((m) => m.dispose());
+      },
+    });
+  }
+
+  // --- Permanent power-up acquisition animations ----------------------------
+
+  private playPickupAnim(pv: PieceView, kind: "outline" | "boosters" | "eyes" | "antenna"): void {
+    if (kind === "outline") {
+      // Glowing scanner ring sweeps around + outline springs into place.
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0x4488ff, transparent: true, opacity: 0.9,
+        depthWrite: false, blending: THREE.AdditiveBlending,
+      });
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.54, 0.04, 6, 48), ringMat);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.y = 0.08;
+      pv.group.add(ring);
+      pv.outline.scale.set(1.6, 1, 1.6);
+      let t = 0;
+      this.effects.push({
+        update(dt) {
+          t += dt;
+          const p = Math.min(t / 0.65, 1);
+          ring.rotation.z += dt * 7;
+          ringMat.opacity = 0.85 * (1 - p);
+          // Damped spring: 1 + A·e^(-kt)·cos(ωt)
+          const s = 1 + 0.6 * Math.exp(-p * 9) * Math.cos(p * 22);
+          pv.outline.scale.set(Math.max(0.5, s), 1, Math.max(0.5, s));
+          if (p >= 1) {
+            pv.outline.scale.set(1, 1, 1);
+            pv.group.remove(ring); ring.geometry.dispose(); ringMat.dispose();
+            return false;
+          }
+          return true;
+        },
+        dispose() {
+          pv.outline.scale.set(1, 1, 1);
+          if (ring.parent) ring.parent.remove(ring);
+          ring.geometry.dispose(); ringMat.dispose();
+        },
+      });
+    } else if (kind === "boosters") {
+      // Boosters scale up from zero with an elastic overshoot.
+      pv.boosters.scale.setScalar(0);
+      let t = 0;
+      this.effects.push({
+        update(dt) {
+          t += dt;
+          const p = Math.min(t / 0.55, 1);
+          const s = 1 + 0.35 * Math.exp(-p * 8) * Math.cos(p * 18); // spring
+          pv.boosters.scale.setScalar(Math.max(0, s));
+          if (p >= 1) { pv.boosters.scale.setScalar(1); return false; }
+          return true;
+        },
+        dispose() { pv.boosters.scale.setScalar(1); },
+      });
+    } else if (kind === "eyes") {
+      // Eyes pop in one by one with a scale-bounce, 120 ms apart.
+      pv.eyes.children.forEach((e) => (e as THREE.Mesh).scale.setScalar(0));
+      const count = pv.eyes.children.length;
+      let t = 0;
+      this.effects.push({
+        update(dt) {
+          t += dt;
+          for (let i = 0; i < count; i++) {
+            const p = Math.max(0, Math.min(1, (t - i * 0.12) / 0.22));
+            // Overshoot: 0→1.4→1.0
+            const s = p < 0.55 ? (p / 0.55) * 1.4 : 1.4 - ((p - 0.55) / 0.45) * 0.4;
+            (pv.eyes.children[i] as THREE.Mesh).scale.setScalar(Math.max(0, s));
+          }
+          if (t >= count * 0.12 + 0.3) {
+            pv.eyes.children.forEach((e) => (e as THREE.Mesh).scale.setScalar(1));
+            return false;
+          }
+          return true;
+        },
+        dispose() { pv.eyes.children.forEach((e) => (e as THREE.Mesh).scale.setScalar(1)); },
+      });
+    } else {
+      // Antenna grows upward from scale.y=0.
+      const ts = pv.antenna.scale.x; // uniform target set by updatePiece
+      pv.antenna.scale.set(ts, 0, ts);
+      let t = 0;
+      this.effects.push({
+        update(dt) {
+          t += dt;
+          const p = Math.min(t / 0.6, 1);
+          const ep = 1 - Math.pow(1 - p, 3); // ease-out cubic
+          pv.antenna.scale.set(ts, ep * ts, ts);
+          if (p >= 1) { pv.antenna.scale.setScalar(ts); return false; }
+          return true;
+        },
+        dispose() { pv.antenna.scale.setScalar(ts); },
+      });
+    }
+  }
+
+  // --- Teleport: shake → flash out → reappear at destination ----------------
+
+  private startTeleportEffect(
+    pieceId: string,
+    from: { x: number; y: number },
+    to: { x: number; y: number },
+    onComplete: () => void,
+    onAudio: (evt: string) => void,
+  ): void {
+    const pv = this.pieceMeshes.get(pieceId);
+    if (!pv) { onComplete(); return; }
+
+    const toElev = this.state?.tiles[to.y * this.w + to.x]?.elevation ?? 0;
+    const toWX = this.worldX(to.x);
+    const toWY = this.tileTopY(toElev) + PIECE_LIFT;
+    const toWZ = this.worldZ(to.y);
+
+    const srcPos = pv.group.position.clone();
+    pv.target.copy(srcPos); // freeze lerp at source
+
+    const flashMat = new THREE.SpriteMaterial({
+      map: this.glowTex, color: new THREE.Color(0xffffff),
+      transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    const flash = new THREE.Sprite(flashMat);
+    flash.scale.setScalar(0);
+    flash.position.copy(srcPos);
+    this.scene.add(flash);
+
+    const scene = this.scene;
+    const SHAKE_DUR = 0.35, FLASH_DUR = 0.18, HOLD_DUR = 0.85, ARRIVE_DUR = 0.45;
+    let phase: "shake" | "flash_out" | "hold" | "flash_in" | "arrive" = "shake";
+    let t = 0;
+
+    this.effects.push({
+      update(dt) {
+        t += dt;
+        if (phase === "shake") {
+          const p = Math.min(t / SHAKE_DUR, 1);
+          const amp = p * 0.065;
+          pv.group.position.set(
+            srcPos.x + (Math.random() - 0.5) * amp * 2,
+            srcPos.y + (Math.random() - 0.5) * amp,
+            srcPos.z + (Math.random() - 0.5) * amp * 2,
+          );
+          if (p >= 1) {
+            pv.group.position.copy(srcPos);
+            phase = "flash_out"; t = 0;
+            onAudio("teleport_out");
+          }
+          return true;
+        }
+        if (phase === "flash_out") {
+          const p = Math.min(t / FLASH_DUR, 1);
+          const fp = p < 0.35 ? p / 0.35 : 1 - (p - 0.35) / 0.65;
+          flash.position.copy(pv.group.position);
+          flash.scale.setScalar(fp * 3.5);
+          flashMat.opacity = fp;
+          if (p >= 1) {
+            phase = "hold"; t = 0;
+            pv.group.visible = false;
+            flash.scale.setScalar(0);
+          }
+          return true;
+        }
+        if (phase === "hold") {
+          if (t >= HOLD_DUR) {
+            phase = "flash_in"; t = 0;
+            pv.group.position.set(toWX, toWY, toWZ);
+            pv.target.set(toWX, toWY, toWZ);
+            pv.group.visible = true;
+            flash.position.set(toWX, toWY + 0.2, toWZ);
+            onAudio("teleport_in");
+          }
+          return true;
+        }
+        if (phase === "flash_in") {
+          const p = Math.min(t / FLASH_DUR, 1);
+          const fp = p < 0.35 ? p / 0.35 : 1 - (p - 0.35) / 0.65;
+          flash.scale.setScalar(fp * 3.5);
+          flashMat.opacity = fp;
+          if (p >= 1) { flash.scale.setScalar(0); phase = "arrive"; t = 0; }
+          return true;
+        }
+        // arrive: bounce-in scale
+        const p = Math.min(t / ARRIVE_DUR, 1);
+        const s = 1 + Math.sin(p * Math.PI * 3) * 0.09 * (1 - p);
+        pv.group.scale.setScalar(s);
+        if (p >= 1) { pv.group.scale.setScalar(1); setTimeout(onComplete, 50); return false; }
+        return true;
+      },
+      dispose() {
+        scene.remove(flash); flashMat.dispose();
+        pv.group.scale.setScalar(1);
+        pv.group.visible = true;
+      },
+    });
+  }
+
+  // --- Sniper Sight: scope emerges, spins, aims, fires projectile ------------
+
+  private startSniperEffect(
+    shooterId: string,
+    from: { x: number; y: number },
+    target: { id: string; x: number; y: number },
+    onComplete: () => void,
+    onAudio: (evt: string) => void,
+  ): void {
+    const fromElev = this.state?.tiles[from.y * this.w + from.x]?.elevation ?? 0;
+    const tgtElev  = this.state?.tiles[target.y * this.w + target.x]?.elevation ?? 0;
+    const fWX = this.worldX(from.x),   fWY = this.tileTopY(fromElev) + 0.3,  fWZ = this.worldZ(from.y);
+    const tWX = this.worldX(target.x), tWY = this.tileTopY(tgtElev)  + 0.15, tWZ = this.worldZ(target.y);
+
+    const scene = this.scene;
+    const pieceMeshes = this.pieceMeshes;
+
+    const metalMat = new THREE.MeshStandardMaterial({ color: 0x445566, metalness: 0.95, roughness: 0.15 });
+    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.048, 0.46, 8), metalMat);
+    body.position.y = 0.23;
+    const scopeBody = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.052, 0.26, 12), metalMat);
+    scopeBody.rotation.z = Math.PI / 2;
+    scopeBody.position.y = 0.39;
+    const muzzleGeo = new THREE.ConeGeometry(0.032, 0.09, 8);
+    const muzzleMat = new THREE.MeshBasicMaterial({ color: 0xff8800, blending: THREE.AdditiveBlending, transparent: true, opacity: 0, depthWrite: false });
+    const muzzle = new THREE.Mesh(muzzleGeo, muzzleMat);
+    muzzle.position.y = 0.5;
+
+    const sniperGroup = new THREE.Group();
+    sniperGroup.add(body, scopeBody, muzzle);
+    sniperGroup.position.set(fWX, fWY - 0.4, fWZ);
+    sniperGroup.scale.setScalar(0);
+    scene.add(sniperGroup);
+
+    // Red aim-line
+    const aimBuf = new Float32Array([fWX, fWY, fWZ, fWX, fWY, fWZ]);
+    const aimAttr = new THREE.BufferAttribute(aimBuf, 3);
+    aimAttr.setUsage(THREE.DynamicDrawUsage);
+    const aimGeo = new THREE.BufferGeometry();
+    aimGeo.setAttribute("position", aimAttr);
+    const aimMat = new THREE.LineBasicMaterial({ color: 0xff2200, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+    const aimLine = new THREE.Line(aimGeo, aimMat);
+    scene.add(aimLine);
+
+    // Projectile + impact
+    const projMat = new THREE.SpriteMaterial({ map: this.glowTex, color: new THREE.Color(0xffcc44), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+    const proj = new THREE.Sprite(projMat);
+    proj.scale.setScalar(0.4);
+    proj.position.set(fWX, fWY, fWZ);
+    scene.add(proj);
+
+    const impactMat = new THREE.SpriteMaterial({ map: this.glowTex, color: new THREE.Color(0xff5500), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+    const impactSprite = new THREE.Sprite(impactMat);
+    impactSprite.scale.setScalar(0.1);
+    impactSprite.position.set(tWX, tWY, tWZ);
+    scene.add(impactSprite);
+
+    const aimAngle = Math.atan2(tWX - fWX, tWZ - fWZ);
+    const EMERGE = 0.45, SPIN = 0.7, AIM = 0.35, FIRE = 0.22, IMPACT = 0.55;
+    let phase: "emerge" | "spin" | "aim" | "fire" | "impact" = "emerge";
+    let t = 0;
+
+    this.effects.push({
+      update(dt) {
+        t += dt;
+        if (phase === "emerge") {
+          const p = Math.min(t / EMERGE, 1);
+          const ep = 1 - Math.pow(1 - p, 2);
+          sniperGroup.scale.setScalar(ep);
+          sniperGroup.position.y = fWY - 0.4 + 0.4 * ep;
+          if (p >= 1) { phase = "spin"; t = 0; }
+          return true;
+        }
+        if (phase === "spin") {
+          const p = Math.min(t / SPIN, 1);
+          // Two full rotations ease-out, landing on aimAngle
+          sniperGroup.rotation.y = aimAngle + Math.PI * 4 * (1 - (1 - p) * (1 - p));
+          // Aim line appears in last 30%
+          const lp = Math.max(0, (p - 0.7) / 0.3);
+          aimBuf[3] = fWX + (tWX - fWX) * lp;
+          aimBuf[4] = fWY + (tWY - fWY) * lp;
+          aimBuf[5] = fWZ + (tWZ - fWZ) * lp;
+          aimAttr.needsUpdate = true;
+          aimMat.opacity = lp * 0.75;
+          if (p >= 1) { sniperGroup.rotation.y = aimAngle; phase = "aim"; t = 0; }
+          return true;
+        }
+        if (phase === "aim") {
+          aimMat.opacity = 0.4 + Math.sin(t * 28) * 0.35;
+          muzzleMat.opacity = Math.min(t / AIM, 1) * 0.7;
+          muzzle.scale.setScalar(1 + Math.min(t / AIM, 1) * 0.6);
+          if (t >= AIM) { phase = "fire"; t = 0; aimMat.opacity = 0; projMat.opacity = 1; onAudio("sniper_fire"); }
+          return true;
+        }
+        if (phase === "fire") {
+          const p = Math.min(t / FIRE, 1);
+          proj.position.set(fWX + (tWX - fWX) * p, fWY + (tWY - fWY) * p, fWZ + (tWZ - fWZ) * p);
+          muzzleMat.opacity = Math.max(0, 0.7 - p * 2);
+          if (p >= 1) {
+            projMat.opacity = 0;
+            const pv = pieceMeshes.get(target.id);
+            if (pv) pv.group.visible = false;
+            phase = "impact"; t = 0;
+            sniperGroup.scale.setScalar(0);
+            onAudio("sniper_hit");
+          }
+          return true;
+        }
+        // impact
+        const p = Math.min(t / IMPACT, 1);
+        const fp = p < 0.25 ? p / 0.25 : Math.max(0, 1 - (p - 0.25) / 0.75);
+        impactSprite.scale.setScalar(fp * 3.2);
+        impactMat.opacity = fp * 0.9;
+        if (p >= 1) { setTimeout(onComplete, 80); return false; }
+        return true;
+      },
+      dispose() {
+        [body, scopeBody, muzzle].forEach((m) => m.geometry.dispose());
+        metalMat.dispose(); muzzleMat.dispose();
+        scene.remove(sniperGroup);
+        aimGeo.dispose(); aimMat.dispose(); scene.remove(aimLine);
+        projMat.dispose(); scene.remove(proj);
+        impactMat.dispose(); scene.remove(impactSprite);
+      },
+    });
+  }
+
+  // --- Tectonic Shift: earthquake board shake --------------------------------
+
+  private startTectonicEffect(onComplete: () => void, onAudio: (evt: string) => void): void {
+    const SHAKE_DUR = 1.3;
+    const origPos = this.boardGroup.position.clone();
+    const boardGroup = this.boardGroup;
+    let t = 0;
+    onAudio("tectonic_shake");
+    this.effects.push({
+      update(dt) {
+        t += dt;
+        const p = Math.min(t / SHAKE_DUR, 1);
+        const amp = Math.sin(p * Math.PI) * 0.1; // ramp up then down
+        boardGroup.position.set(
+          origPos.x + (Math.random() - 0.5) * amp * 2,
+          origPos.y + (Math.random() - 0.5) * amp * 0.5,
+          origPos.z + (Math.random() - 0.5) * amp * 2,
+        );
+        if (p >= 1) { boardGroup.position.copy(origPos); setTimeout(onComplete, 100); return false; }
+        return true;
+      },
+      dispose() { boardGroup.position.copy(origPos); },
+    });
+  }
+
+  // --- Multiply: mitosis — piece pinches then a clone arcs to the new tile --
+
+  private startMultiplyEffect(
+    pieceId: string,
+    from: { x: number; y: number },
+    spawnTile: { x: number; y: number },
+    onComplete: () => void,
+    onAudio: (evt: string) => void,
+  ): void {
+    const pv = this.pieceMeshes.get(pieceId);
+    if (!pv) { onComplete(); return; }
+
+    const fromElev  = this.state?.tiles[from.y * this.w + from.x]?.elevation ?? 0;
+    const spawnElev = this.state?.tiles[spawnTile.y * this.w + spawnTile.x]?.elevation ?? 0;
+    const fWX = this.worldX(from.x),       fWY = this.tileTopY(fromElev) + PIECE_LIFT,  fWZ = this.worldZ(from.y);
+    const sWX = this.worldX(spawnTile.x),  sWY = this.tileTopY(spawnElev) + PIECE_LIFT, sWZ = this.worldZ(spawnTile.y);
+
+    // Clone the piece group for the "child" half that travels to the spawn tile.
+    const clone = pv.group.clone(true);
+    clone.position.set(fWX, fWY, fWZ);
+    this.scene.add(clone);
+
+    const scene = this.scene;
+    const PINCH = 0.28, MOVE = 0.45, SETTLE = 0.25;
+    let phase: "pinch" | "move" | "settle" = "pinch";
+    let t = 0;
+
+    this.effects.push({
+      update(dt) {
+        t += dt;
+        if (phase === "pinch") {
+          const p = Math.min(t / PINCH, 1);
+          // Squeeze laterally, stretch vertically
+          const px = 1 - p * 0.38;
+          const py = 1 + p * 0.22;
+          pv.group.scale.set(px, py, px);
+          clone.scale.copy(pv.group.scale);
+          if (p >= 1) {
+            phase = "move"; t = 0;
+            pv.group.scale.set(1, 1, 1); // parent snaps back
+            onAudio("multiply_split");
+          }
+          return true;
+        }
+        if (phase === "move") {
+          const p = Math.min(t / MOVE, 1);
+          const ep = 1 - Math.pow(1 - p, 2);
+          const arcY = Math.sin(p * Math.PI) * 0.5; // arc up then down
+          clone.position.set(fWX + (sWX - fWX) * ep, fWY + (sWY - fWY) * ep + arcY, fWZ + (sWZ - fWZ) * ep);
+          const s = p < 0.6 ? 0.55 + p / 0.6 * 0.55 : 1.1 - (p - 0.6) / 0.4 * 0.1;
+          clone.scale.setScalar(Math.max(0.1, s));
+          if (p >= 1) { phase = "settle"; t = 0; }
+          return true;
+        }
+        // settle: clone does a small bounce at landing
+        const p = Math.min(t / SETTLE, 1);
+        clone.scale.setScalar(1 + Math.sin(p * Math.PI * 2.5) * 0.07 * (1 - p));
+        if (p >= 1) { setTimeout(onComplete, 50); return false; }
+        return true;
+      },
+      dispose() {
+        scene.remove(clone);
+        pv.group.scale.set(1, 1, 1);
       },
     });
   }

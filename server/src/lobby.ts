@@ -59,6 +59,8 @@ export class Hub {
         return this.withRoom(ctx, (room) => room.handleIntent(ctx.playerId!, msg.intent));
       case "debugGivePowers":
         return this.withRoom(ctx, (room) => room.debugGivePowers(ctx.playerId!));
+      case "debugGivePower":
+        return this.withRoom(ctx, (room) => room.debugGivePower(ctx.playerId!, msg.powerId, msg.pieceId));
       case "ping":
         return send(ws, { type: "pong" });
       default:

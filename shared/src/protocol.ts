@@ -110,6 +110,7 @@ export type ClientMessage =
   | { type: "startGame" }
   | { type: "intent"; intent: Intent }
   | { type: "debugGivePowers" }
+  | { type: "debugGivePower"; powerId: string; pieceId?: string }
   | { type: "ping" };
 
 export type ServerMessage =

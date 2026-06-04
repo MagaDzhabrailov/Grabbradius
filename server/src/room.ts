@@ -153,6 +153,16 @@ export class Room {
     this.broadcastState([]);
   }
 
+  debugGivePower(playerId: string, powerId: string, pieceId?: string): void {
+    if (!this.game) return;
+    const pieces = piecesOf(this.game, playerId);
+    if (!pieces.length) return;
+    const target = pieceId ? pieces.find((p) => p.id === pieceId) : pieces[0];
+    if (!target) return;
+    applyPickup(target, powerId);
+    this.broadcastState([]);
+  }
+
   // --- connection lifecycle ----------------------------------------------
   reattach(member: Member, ws: WebSocket): void {
     member.ws = ws;

@@ -17,8 +17,8 @@ export const ORB_SPAWN_EVERY_ROUNDS = 3;
 export const ORB_SPAWN_DIVISOR = 40;
 export const ORB_MIN_PER_SPAWN = 2;
 
-/** Grow Quadradius stacks up to 3× (GDD §12.5). */
-export const MAX_GROW = 3;
+/** Grow Quadradius is a one-time permanent buff (growLevel 0 → 1). */
+export const MAX_GROW = 1;
 
 /** How many turns a Lava tile stays lethal before reverting to normal. */
 export const LAVA_TURNS = 3;

@@ -41,6 +41,7 @@ class App {
   private pending: { pieceId: string; power: PowerId; delta?: 1 | -1; mode: "tile" | "piece" } | null = null;
   private candidates = new Set<string>();
   private inGame = false;
+  private animNonce = 0; // incremented each onState call; stale animation callbacks check this
 
   constructor() {
     const appEl = document.getElementById("app")!;
@@ -85,6 +86,16 @@ class App {
 
   debugGivePowers(): void {
     this.conn.send({ type: "debugGivePowers" });
+  }
+
+  debugGivePower(powerId: string): void {
+    this.conn.send({ type: "debugGivePower", powerId });
+  }
+
+  /** Click a piece first, then call this to give the power to that specific piece. */
+  debugGivePowerToSelected(powerId: string): void {
+    if (!this.selectedId) { console.warn("No piece selected — click one first."); return; }
+    this.conn.send({ type: "debugGivePower", powerId, pieceId: this.selectedId });
   }
 
   // --- connection ---------------------------------------------------------
@@ -136,24 +147,44 @@ class App {
       this.audio.startIngameMusic();
       this.hud.show();
       this.panel.show();
-      // No animation on the first game state.
       this.state = state;
       this.applyViewUpdate(state, events, prevTurn);
       return;
     }
 
-    // Try to play a power cinematic BEFORE applying the new state so pieces
-    // remain visible in their old positions during the animation.
+    // Each call gets a unique nonce. If a newer onState call runs while an animation
+    // is in flight (e.g. a reconnect triggers broadcastState mid-animation), the old
+    // callback will see a stale nonce and bail instead of reverting the newer state.
+    const nonce = ++this.animNonce;
+
     const animated = this.view.triggerPowerEffect(
       events,
       prevState,
-      () => { this.state = state; this.applyViewUpdate(state, events, prevTurn); },
+      () => {
+        if (this.animNonce !== nonce) return; // superseded — a newer state already applied
+        this.state = state;
+        this.applyViewUpdate(state, events, prevTurn);
+      },
       (evt) => {
-        if (evt === "bomb_land" || evt === "acid_pop" || evt === "kamikaze_explode")
+        if (evt === "bomb_land" || evt === "acid_pop" || evt === "kamikaze_explode" ||
+            evt === "sniper_hit")
           this.audio.play("capture");
+        else if (evt === "teleport_out" || evt === "teleport_in")
+          this.audio.play("move");
+        else if (evt === "sniper_fire")
+          this.audio.play("select");
+        else if (evt === "tectonic_shake")
+          this.audio.play("power");
+        else if (evt === "multiply_split")
+          this.audio.play("orb");
       },
     );
-    if (!animated) { this.state = state; this.applyViewUpdate(state, events, prevTurn); }
+    if (!animated) {
+      // Apply immediately. animNonce was already incremented above, so any
+      // currently-running animation's callback will see a stale nonce and skip.
+      this.state = state;
+      this.applyViewUpdate(state, events, prevTurn);
+    }
   }
 
   private applyViewUpdate(state: ClientGameState, events: GameEvent[], prevTurn: string | undefined): void {
