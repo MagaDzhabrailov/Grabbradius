@@ -957,7 +957,9 @@ export class View {
       if (!caster) return false;
       const orientMatch = (pa.power as string).match(/_(row|column|radial)$/);
       const orient = orientMatch ? (orientMatch[1] as "row" | "column" | "radial") : "radial";
-      const area = this.affectedTileKeys(prevState, caster, orient);
+      // Recruit's server radius is 1 (3×3), not the generic RCR radius of 2 (5×5)
+      const recruitRadius = 1 + (caster.flags?.growLevel ?? 0);
+      const area = this.affectedTileKeys(prevState, caster, orient, recruitRadius);
       const recruited = prevState.pieces.filter((p) => p.owner !== pa.player && area.has(p.x + "," + p.y));
       if (!recruited.length) return false;
       const ownerColor = new THREE.Color(prevState.players.find((pl) => pl.id === pa.player)?.color ?? "#ffffff");
@@ -2196,10 +2198,9 @@ export class View {
     onComplete: () => void,
     onAudio: (evt: string) => void,
   ): void {
-    // Slow, deliberate sequence so the player can watch it form
-    const RISE_DUR = 1.3;  // orbs travel to board center high up
-    const HOLD_DUR = 0.75; // spirit bomb pulses and builds charge
-    const CRASH_DUR = 0.9; // massive orb descends onto caster
+    const RISE_DUR = 2.2;  // allies slowly spiral energy upward
+    const HOLD_DUR = 1.8;  // spirit bomb charges, pulses, builds menace
+    const CRASH_DUR = 1.6; // sun crashes with gravitational weight
     const scene = this.scene;
     const glowTex = this.glowTex;
 
@@ -2207,9 +2208,9 @@ export class View {
     const casterWX = this.worldX(caster.x), casterWZ = this.worldZ(caster.y);
     const casterY = this.tileTopY(casterElev) + 0.3;
 
-    // Pivot: exact center of the board, high in the air
-    const pivotX = 0, pivotZ = 0, pivotY = 5.8;
+    const pivotX = 0, pivotZ = 0, pivotY = 6.5;
 
+    // Ally energy orbs — larger, brighter sprites
     const orbs: THREE.Sprite[] = [];
     const orbMats: THREE.SpriteMaterial[] = [];
     const orbSrc: { wx: number; wy: number; wz: number }[] = [];
@@ -2217,72 +2218,128 @@ export class View {
     for (const p of allies) {
       const elev = this.state?.tiles[p.y * this.w + p.x]?.elevation ?? 0;
       const mat = new THREE.SpriteMaterial({
-        map: glowTex, color: new THREE.Color(0xaaeeff),
-        transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending,
+        map: glowTex, color: new THREE.Color(0x88ddff),
+        transparent: true, opacity: 0.95, depthWrite: false, blending: THREE.AdditiveBlending,
       });
       const sp = new THREE.Sprite(mat);
       const wx = this.worldX(p.x), wy = this.tileTopY(elev) + 0.3, wz = this.worldZ(p.y);
-      sp.scale.setScalar(0.55); sp.position.set(wx, wy, wz);
+      sp.scale.setScalar(0.9); sp.position.set(wx, wy, wz);
       scene.add(sp); orbs.push(sp); orbMats.push(mat); orbSrc.push({ wx, wy, wz });
     }
 
-    const crashMat = new THREE.SpriteMaterial({
-      map: glowTex, color: new THREE.Color(0x88ccff),
+    // Solid glowing sun mesh — the spirit bomb
+    const sunGeo = new THREE.SphereGeometry(0.5, 24, 16);
+    const sunMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(0xffee55),
+      emissive: new THREE.Color(0xffaa00),
+      emissiveIntensity: 3.0,
+      roughness: 0.25,
+      metalness: 0.1,
+      transparent: true,
+      opacity: 0,
+    });
+    const sunMesh = new THREE.Mesh(sunGeo, sunMat);
+    sunMesh.position.set(pivotX, pivotY, pivotZ);
+    scene.add(sunMesh);
+
+    // Outer corona glow aura
+    const coronaMat = new THREE.SpriteMaterial({
+      map: glowTex, color: new THREE.Color(0xff9900),
       transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
     });
-    const crash = new THREE.Sprite(crashMat);
-    crash.scale.setScalar(0.1); crash.position.set(pivotX, pivotY, pivotZ);
-    scene.add(crash);
+    const corona = new THREE.Sprite(coronaMat);
+    corona.scale.setScalar(0.1); corona.position.set(pivotX, pivotY, pivotZ);
+    scene.add(corona);
+
+    // Impact flash on landing
+    const flashMat = new THREE.SpriteMaterial({
+      map: glowTex, color: new THREE.Color(0xffffff),
+      transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    const flash = new THREE.Sprite(flashMat);
+    flash.scale.setScalar(0.1); flash.position.set(casterWX, casterY, casterWZ);
+    scene.add(flash);
 
     let t = 0; let phase: "rise" | "hold" | "crash" = "rise";
 
     this.effects.push({
       update(dt) {
         t += dt;
+
         if (phase === "rise") {
           const p = Math.min(t / RISE_DUR, 1);
-          const ep = 1 - Math.pow(1 - p, 2); // ease-out into center
+          const ep = 1 - Math.pow(1 - p, 3); // strong ease-out pull to center
           for (let i = 0; i < orbs.length; i++) {
             const s = orbSrc[i];
+            // Slight outward spiral before converging (adds drama)
+            const spiral = Math.sin(p * Math.PI) * 0.5;
+            const angle = (i / Math.max(orbs.length, 1)) * Math.PI * 2 + p * 2;
             orbs[i].position.set(
-              s.wx + (pivotX - s.wx) * ep,
+              s.wx + (pivotX - s.wx) * ep + Math.cos(angle) * spiral * (1 - ep),
               s.wy + (pivotY - s.wy) * ep,
-              s.wz + (pivotZ - s.wz) * ep,
+              s.wz + (pivotZ - s.wz) * ep + Math.sin(angle) * spiral * (1 - ep),
             );
-            orbMats[i].opacity = Math.max(0, 1 - p * 1.05);
-            orbs[i].scale.setScalar(0.55 * (1 - p * 0.7));
+            orbMats[i].opacity = Math.max(0, 1 - p * 1.1);
+            orbs[i].scale.setScalar(0.9 + p * 0.7); // swell as they travel
           }
-          // Crash orb grows as allies arrive
-          crashMat.opacity = p * 0.55;
-          crash.scale.setScalar(0.4 + p * 1.6);
-          if (p >= 1) { phase = "hold"; t = 0; }
+          // Sun solidifies as energy arrives
+          sunMat.opacity = p * 0.92;
+          sunMesh.scale.setScalar(0.15 + p * 1.3);
+          sunMat.emissiveIntensity = 1.5 + p * 4.0;
+          coronaMat.opacity = p * 0.65;
+          corona.scale.setScalar(0.5 + p * 4.5);
+          if (p >= 1) { phase = "hold"; t = 0; onAudio("power"); }
           return true;
         }
+
         if (phase === "hold") {
           const p = Math.min(t / HOLD_DUR, 1);
-          // Pulse and swell — building charge
-          crash.scale.setScalar(2.0 + Math.sin(p * Math.PI * 5) * 0.4);
-          crashMat.opacity = 0.75 + Math.sin(p * Math.PI * 4) * 0.2;
-          crash.position.set(pivotX, pivotY, pivotZ);
+          // Three slow pulses — like a heartbeat building power
+          const pulse = Math.sin(p * Math.PI * 6) * 0.5;
+          sunMesh.scale.setScalar(1.45 + pulse * 0.35);
+          sunMat.emissiveIntensity = 5.5 + pulse * 3.5;
+          coronaMat.opacity = 0.7 + pulse * 0.28;
+          corona.scale.setScalar(4.8 + pulse * 2.0);
+          // Gentle bob at the apex
+          sunMesh.position.set(pivotX, pivotY + Math.sin(p * Math.PI * 3) * 0.12, pivotZ);
+          corona.position.copy(sunMesh.position);
           if (p >= 1) { phase = "crash"; t = 0; onAudio("bomb_land"); }
           return true;
         }
-        // crash: travels directly down from board center to caster
+
+        // Crash: sun falls with gravity, grows as it builds momentum
         const p = Math.min(t / CRASH_DUR, 1);
-        const ep = p * p; // gravity acceleration
-        crash.position.set(
+        const ep = p * p * p; // cubic ease-in — feels heavy
+        sunMesh.position.set(
           pivotX + (casterWX - pivotX) * ep,
           pivotY + (casterY - pivotY) * ep,
           pivotZ + (casterWZ - pivotZ) * ep,
         );
-        crash.scale.setScalar(Math.max(0.15, 2.0 - p * 1.75));
-        crashMat.opacity = Math.max(0, 0.9 - p * 0.85);
-        if (p >= 1) { setTimeout(onComplete, 110); return false; }
+        corona.position.copy(sunMesh.position);
+
+        // Grows as it falls, collapses on impact
+        const grow = p < 0.8 ? 1.45 + p * 1.1 : Math.max(0.1, 2.33 - (p - 0.8) / 0.2 * 2.2);
+        sunMesh.scale.setScalar(grow);
+        corona.scale.setScalar(grow * 3.2);
+        sunMat.emissiveIntensity = 5.0 + p * 5.0;
+        sunMat.opacity = p < 0.88 ? 0.92 : 0.92 * (1 - (p - 0.88) / 0.12);
+        coronaMat.opacity = p < 0.8 ? 0.7 : 0.7 * (1 - (p - 0.8) / 0.2);
+
+        // Shockwave flash on impact
+        if (p > 0.85) {
+          const fp = (p - 0.85) / 0.15;
+          flashMat.opacity = Math.max(0, 1.0 - fp);
+          flash.scale.setScalar(fp * 6.5);
+        }
+
+        if (p >= 1) { setTimeout(onComplete, 130); return false; }
         return true;
       },
       dispose() {
         orbs.forEach((s) => scene.remove(s)); orbMats.forEach((m) => m.dispose());
-        scene.remove(crash); crashMat.dispose();
+        sunGeo.dispose(); sunMat.dispose(); scene.remove(sunMesh);
+        coronaMat.dispose(); scene.remove(corona);
+        flashMat.dispose(); scene.remove(flash);
       },
     });
   }
@@ -2729,7 +2786,7 @@ export class View {
     const tNewSurfY = this.tileTopY(this.state?.tiles[casterFrom.y * this.w + casterFrom.x]?.elevation ?? 0);
     const underY = -0.65;
 
-    // Purple shadow blobs — one per piece, repositioned on swap
+    // Purple ground shadows — flat glow blobs that follow the pieces
     const makeShadow = (wx: number, wy: number, wz: number) => {
       const mat = new THREE.SpriteMaterial({
         map: glowTex, color: new THREE.Color(0x6622aa),
@@ -2742,6 +2799,44 @@ export class View {
     };
     const cShadow = makeShadow(cWX, cSurfY, cWZ);
     const tShadow = makeShadow(tWX, tSurfY, tWZ);
+
+    // Black smoke puffs — pre-created with staggered start times for each phase
+    interface SmokePuff { sp: THREE.Sprite; mat: THREE.SpriteMaterial; startT: number; dur: number; vx: number; vy: number; vz: number; ox: number; oy: number; oz: number; }
+    const smoke: SmokePuff[] = [];
+
+    const addSmokeBurst = (wx: number, wy: number, wz: number, startT: number, count: number) => {
+      for (let k = 0; k < count; k++) {
+        const mat = new THREE.SpriteMaterial({
+          map: glowTex, color: new THREE.Color(0x080808),
+          transparent: true, opacity: 0,
+          depthWrite: false, blending: THREE.NormalBlending,
+        });
+        const sp = new THREE.Sprite(mat);
+        const ox = wx + (Math.random() - 0.5) * 0.45;
+        const oy = wy + Math.random() * 0.25;
+        const oz = wz + (Math.random() - 0.5) * 0.45;
+        sp.scale.setScalar(0.35 + Math.random() * 0.35);
+        sp.position.set(ox, oy, oz);
+        scene.add(sp);
+        smoke.push({
+          sp, mat,
+          startT: startT + k * 0.045,
+          dur: 0.65 + Math.random() * 0.5,
+          vx: (Math.random() - 0.5) * 0.35,
+          vy: 0.45 + Math.random() * 0.65,
+          vz: (Math.random() - 0.5) * 0.35,
+          ox, oy, oz,
+        });
+      }
+    };
+
+    // Dive smoke at caster's original tile
+    addSmokeBurst(cWX, cSurfY, cWZ, 0.1, 8);
+    // Drag smoke at target's tile
+    addSmokeBurst(tWX, tSurfY, tWZ, DIVE_DUR + 0.05, 8);
+    // Emergence smoke at both new tiles
+    addSmokeBurst(cNewWX, cNewSurfY, cNewWZ, DIVE_DUR + DRAG_DUR, 11);
+    addSmokeBurst(tNewWX, tNewSurfY, tNewWZ, DIVE_DUR + DRAG_DUR, 11);
 
     // Lock pieces to their start positions immediately to prevent lerp drift
     const cBaseY = casterPv.group.position.y;
@@ -2757,6 +2852,18 @@ export class View {
     this.effects.push({
       update(dt) {
         t += dt;
+
+        // Smoke puff animation (runs every frame regardless of phase)
+        for (const puff of smoke) {
+          if (t < puff.startT) continue;
+          const pt = t - puff.startT;
+          if (pt > puff.dur) { puff.sp.visible = false; continue; }
+          const p = pt / puff.dur;
+          puff.sp.visible = true;
+          puff.sp.position.set(puff.ox + puff.vx * pt, puff.oy + puff.vy * pt, puff.oz + puff.vz * pt);
+          puff.sp.scale.setScalar((0.35 + p * 0.7) * (1 + Math.random() * 0.05));
+          puff.mat.opacity = p < 0.25 ? (p / 0.25) * 0.55 : 0.55 * (1 - (p - 0.25) / 0.75);
+        }
 
         if (phase === "dive") {
           const p = Math.min(t / DIVE_DUR, 1);
@@ -2777,12 +2884,10 @@ export class View {
             targetPv.group.visible = false;
             if (!swapped) {
               swapped = true;
-              // Teleport both to new X/Z while underground
               casterPv.group.position.set(cNewWX, underY, cNewWZ);
               casterPv.target.set(cNewWX, underY, cNewWZ);
               targetPv.group.position.set(tNewWX, underY, tNewWZ);
               targetPv.target.set(tNewWX, underY, tNewWZ);
-              // Move shadow blobs to emergence tiles
               cShadow.sp.position.set(cNewWX, cNewSurfY + 0.06, cNewWZ);
               tShadow.sp.position.set(tNewWX, tNewSurfY + 0.06, tNewWZ);
             }
@@ -2818,6 +2923,7 @@ export class View {
         casterPv.group.visible = true; targetPv.group.visible = true;
         scene.remove(cShadow.sp); cShadow.mat.dispose();
         scene.remove(tShadow.sp); tShadow.mat.dispose();
+        smoke.forEach((puff) => { scene.remove(puff.sp); puff.mat.dispose(); });
       },
     });
   }
@@ -2828,9 +2934,10 @@ export class View {
     state: ClientGameState,
     caster: ClientPiece,
     orientation: "row" | "column" | "radial",
+    radiusOverride?: number,
   ): Set<string> {
     const set = new Set<string>();
-    const radius = 2 + (caster.flags?.growLevel ?? 0);
+    const radius = radiusOverride ?? (2 + (caster.flags?.growLevel ?? 0));
     for (let ty = 0; ty < state.height; ty++) {
       for (let tx = 0; tx < state.width; tx++) {
         if (orientation === "row" && ty === caster.y) set.add(tx + "," + ty);
