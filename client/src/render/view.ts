@@ -41,6 +41,9 @@ interface PieceView {
   sparks: THREE.LineSegments; // EMP: electrical "broken" sparks
   doubleTurnLabel: THREE.Sprite; // "2×" badge — visible while bonusMoves > 0
   disabled: boolean;       // EMP state (drives the spark animation)
+  perfectCell: boolean;    // all 4 permanent flags simultaneously → transform
+  perfectOverlay: THREE.Mesh | null;        // embossed Cell face tile
+  lightningLines: THREE.LineSegments | null; // crackling team-colored arcs
   target: THREE.Vector3;
 }
 
@@ -66,6 +69,7 @@ export class View {
   private hoverRing: THREE.Mesh;
   private effects: { update(dt: number): boolean; dispose(): void }[] = [];
   private doubleTurnPieceId: string | null = null; // which piece last activated Double Turn
+  private perfectCellTex: THREE.Texture | null = null;
 
   // Unit-height box with bottom anchored at y=0. Scale.y drives column height.
   private tileGeo = (() => {
@@ -167,6 +171,17 @@ export class View {
     new ResizeObserver(() => this.resize()).observe(container);
     this.resize();
     this.renderer.setAnimationLoop(() => this.frame());
+
+    // Perfect Piece texture — embossed displacement map for the Cell face tile.
+    // Place perfect_cell.png in client/public/ for this to load.
+    new THREE.TextureLoader().load("/perfect_cell.png", (tex) => {
+      tex.colorSpace = THREE.SRGBColorSpace;
+      this.perfectCellTex = tex;
+      // Retroactively apply overlay to any pieces already in perfect state
+      for (const [, pv] of this.pieceMeshes) {
+        if (pv.perfectCell && !pv.perfectOverlay) this.applyPerfectOverlay(pv, pv.glowMat.color);
+      }
+    });
   }
 
   // --- coordinate helpers ---------------------------------------------------
@@ -417,6 +432,7 @@ export class View {
     }
     for (const [id, pv] of this.pieceMeshes) {
       if (!seen.has(id)) {
+        if (pv.perfectCell) this.deactivatePerfectPiece(pv);
         this.scene.remove(pv.group);
         pv.glowMat.dispose();
         this.pieceMeshes.delete(id);
@@ -532,7 +548,7 @@ export class View {
     doubleTurnLabel.visible = false;
     group.add(doubleTurnLabel);
 
-    const pv: PieceView = { group, body, hitbox, core, ringIn, ringOut, halo, glowMat, outline, boosters, antenna, eyes, stars, sparks, doubleTurnLabel, disabled: false, target: new THREE.Vector3() };
+    const pv: PieceView = { group, body, hitbox, core, ringIn, ringOut, halo, glowMat, outline, boosters, antenna, eyes, stars, sparks, doubleTurnLabel, disabled: false, perfectCell: false, perfectOverlay: null, lightningLines: null, target: new THREE.Vector3() };
     group.position.set(this.worldX(p.x), this.pieceY(p), this.worldZ(p.y));
     pv.target.copy(group.position);
     this.scene.add(group);
@@ -567,13 +583,35 @@ export class View {
     pv.glowMat.transparent = invis;
     pv.glowMat.opacity = invis ? 0.5 : 1;
 
-    // Public power-up cues (visible to everyone, sent for all pieces by the server).
-    pv.outline.visible = !!p.cueJumpProof;
-    pv.boosters.visible = !!p.cueClimb;
-    pv.eyes.visible = !!p.cueDiagonal;
+    // Perfect Piece: all four permanent flags active simultaneously.
+    const isPerfect = !!p.cueJumpProof && !!p.cueClimb && !!p.cueDiagonal && (p.cueGrow ?? 0) > 0;
+    if (isPerfect !== pv.perfectCell) {
+      pv.perfectCell = isPerfect;
+      if (isPerfect) {
+        this.activatePerfectPiece(pv, color);
+      } else {
+        this.deactivatePerfectPiece(pv);
+      }
+    }
+    if (isPerfect) {
+      // Suppress the standard carries-power halo — Cell's glow is the lightning
+      pv.halo.visible = false;
+      // Keep lightning in team color each frame
+      const lm = pv.lightningLines?.material as THREE.LineBasicMaterial | undefined;
+      if (lm) lm.color.copy(color);
+    }
+
+    // Public power-up cues — hidden when in Perfect Piece state (Cell face replaces them).
+    if (!isPerfect) {
+      pv.outline.visible = !!p.cueJumpProof;
+      pv.boosters.visible = !!p.cueClimb;
+      pv.eyes.visible = !!p.cueDiagonal;
+    }
     const grow = p.cueGrow ?? 0;
-    pv.antenna.visible = grow > 0;
-    if (grow > 0) pv.antenna.scale.setScalar(1.2 + (grow - 1) * 0.5);
+    if (!isPerfect) {
+      pv.antenna.visible = grow > 0;
+      if (grow > 0) pv.antenna.scale.setScalar(1.2 + (grow - 1) * 0.5);
+    }
     this.syncStars(pv, p.bugged ?? [], state);
 
     // "2×" label: visible only on the exact piece that activated Double Turn.
@@ -721,6 +759,7 @@ export class View {
       pv.ringOut.rotation.z += dt * 0.5;
       pv.ringIn.rotation.z -= dt * 0.8;
       if (pv.disabled) this.animateSparks(pv);
+      if (pv.perfectCell) this.animatePerfectLightning(pv, t);
     }
     for (const s of this.orbMeshes.values()) s.scale.setScalar(0.62 + Math.sin(t * 4 + s.position.x) * 0.1);
     this.selectionRing.rotation.z += dt * 1.6;
@@ -738,6 +777,212 @@ export class View {
       .map((m) => ({ m, dist: m.position.distanceToSquared(camPos) }))
       .sort((a, b) => b.dist - a.dist); // descending: farthest first
     sorted.forEach(({ m }, order) => { m.renderOrder = order; });
+  }
+
+  // --- Perfect Piece: Cell-face embossed tile + crackling team-color lightning --
+
+  private activatePerfectPiece(pv: PieceView, color: THREE.Color): void {
+    // Hide standard reactor housing — Cell's face tile takes over visually.
+    pv.body.visible = false;
+    pv.core.visible = false;
+    pv.ringIn.visible = false;
+    pv.ringOut.visible = false;
+    pv.outline.visible = false;
+    pv.boosters.visible = false;
+    pv.eyes.visible = false;
+    pv.antenna.visible = false;
+    pv.halo.visible = false;
+
+    // Embossed face mesh (needs texture — deferred if still loading)
+    if (this.perfectCellTex) this.applyPerfectOverlay(pv, color);
+
+    // Crackling lightning arcs: 8 bolts × 5 segments × 2 endpoints
+    const NUM_BOLTS = 8, SEGS = 5;
+    const lightGeo = new THREE.BufferGeometry();
+    lightGeo.setAttribute(
+      "position",
+      new THREE.BufferAttribute(new Float32Array(NUM_BOLTS * SEGS * 2 * 3), 3),
+    );
+    const lightMat = new THREE.LineBasicMaterial({
+      color: color.clone(),
+      transparent: true, opacity: 0.92,
+      depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    const lines = new THREE.LineSegments(lightGeo, lightMat);
+    pv.group.add(lines);
+    pv.lightningLines = lines;
+  }
+
+  /** Build a SOLID, opaque tile: a dark team-tinted panel with Cell's line-art
+   *  rendered as bright glowing team-colored engraving. Solid backing is what makes
+   *  the portrait readable (transparent line-art just looks like floating scribbles). */
+  private makeCellColorTex(color: THREE.Color): THREE.CanvasTexture {
+    const src = this.perfectCellTex!;
+    const img = src.image as HTMLImageElement;
+    const W = img.naturalWidth || img.width || 512;
+    const H = img.naturalHeight || img.height || 512;
+    const cv = document.createElement("canvas");
+    cv.width = W; cv.height = H;
+    const ctx = cv.getContext("2d")!;
+    ctx.drawImage(img, 0, 0, W, H);
+
+    try {
+      const id = ctx.getImageData(0, 0, W, H);
+      const d = id.data;
+      const cr = color.r, cg = color.g, cb = color.b;
+      // Panel base: very dark, faintly team-tinted slate (the "tile" behind the ink).
+      const baseR = cr * 0.10 + 0.02, baseG = cg * 0.10 + 0.02, baseB = cb * 0.10 + 0.03;
+      for (let i = 0; i < d.length; i += 4) {
+        const lum = d[i] * 0.299 / 255 + d[i + 1] * 0.587 / 255 + d[i + 2] * 0.114 / 255;
+        const ink = Math.pow(1 - lum, 0.75); // 0 = panel, 1 = solid ink line
+        // Lerp dark panel → bright team color by ink amount. Fully opaque.
+        d[i]     = Math.round((baseR + (cr - baseR) * ink) * 255);
+        d[i + 1] = Math.round((baseG + (cg - baseG) * ink) * 255);
+        d[i + 2] = Math.round((baseB + (cb - baseB) * ink) * 255);
+        d[i + 3] = 255;
+      }
+      ctx.putImageData(id, 0, 0);
+    } catch {
+      // Cross-origin fallback — still shows the drawn image, just not re-colorised
+    }
+
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = 16;
+    tex.generateMipmaps = true;
+    return tex;
+  }
+
+  /** Smooth, blurred grayscale height map for the carved relief. Blurring merges
+   *  fine cross-hatching into smooth tone so the emboss reads as a bas-relief
+   *  instead of a field of jagged per-pixel spikes. */
+  private makeCellDispTex(): THREE.CanvasTexture {
+    const src = this.perfectCellTex!;
+    const img = src.image as HTMLImageElement;
+    const W = img.naturalWidth || img.width || 512;
+    const H = img.naturalHeight || img.height || 512;
+    const cv = document.createElement("canvas");
+    cv.width = W; cv.height = H;
+    const ctx = cv.getContext("2d")!;
+    ctx.filter = `blur(${Math.max(1, Math.round(W / 180))}px)`; // soften the line work
+    ctx.drawImage(img, 0, 0, W, H);
+    ctx.filter = "none";
+
+    const tex = new THREE.CanvasTexture(cv);
+    tex.colorSpace = THREE.LinearSRGBColorSpace; // height data is linear, not sRGB
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = true;
+    return tex;
+  }
+
+  private applyPerfectOverlay(pv: PieceView, color: THREE.Color): void {
+    if (!this.perfectCellTex || pv.perfectOverlay) return;
+
+    const colorTex = this.makeCellColorTex(color);
+    const dispTex = this.makeCellDispTex();
+
+    // Subdivided plane — enough verts for smooth relief without crushing perf.
+    const geo = new THREE.PlaneGeometry(0.9, 0.9, 160, 160);
+    const mat = new THREE.MeshStandardMaterial({
+      map: colorTex,            // solid dark panel + glowing team-colored engraving
+      color: new THREE.Color(0xffffff),
+      emissive: new THREE.Color(0xffffff),
+      emissiveMap: colorTex,    // ink lines glow → picked up by the bloom pass
+      emissiveIntensity: 0.9,
+      roughness: 0.4,
+      metalness: 0.3,
+      displacementMap: dispTex, // blurred height map → smooth carved bas-relief
+      displacementScale: 0.07,  // white(face)=raised, ink(lines)=engraved grooves
+      displacementBias: -0.035, // center the relief around the tile surface
+    });
+
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.rotation.x = -Math.PI / 2; // lay flat on top of piece
+    mesh.position.y = 0.2;
+    pv.group.add(mesh);
+    pv.perfectOverlay = mesh;
+  }
+
+  private deactivatePerfectPiece(pv: PieceView): void {
+    pv.body.visible = true;
+    pv.core.visible = true;
+    pv.ringIn.visible = true;
+    pv.ringOut.visible = true;
+
+    if (pv.perfectOverlay) {
+      const mat = pv.perfectOverlay.material as THREE.MeshStandardMaterial;
+      (mat.map as THREE.Texture | null)?.dispose();       // processed canvas tex
+      (mat.displacementMap as THREE.Texture | null)?.dispose();
+      mat.dispose();
+      pv.perfectOverlay.geometry.dispose();
+      pv.group.remove(pv.perfectOverlay);
+      pv.perfectOverlay = null;
+    }
+    if (pv.lightningLines) {
+      (pv.lightningLines.material as THREE.LineBasicMaterial).dispose();
+      pv.lightningLines.geometry.dispose();
+      pv.group.remove(pv.lightningLines);
+      pv.lightningLines = null;
+    }
+  }
+
+  /** Procedural crackling lightning arcs regenerated every frame. */
+  private animatePerfectLightning(pv: PieceView, t: number): void {
+    const lines = pv.lightningLines;
+    if (!lines) return;
+
+    // Flicker: hide entirely on some frames for electric crackle feel
+    if (Math.random() < 0.18) { lines.visible = false; return; }
+    lines.visible = true;
+
+    const pos = lines.geometry.attributes.position as THREE.BufferAttribute;
+    const arr = pos.array as Float32Array;
+    const NUM_BOLTS = 8, SEGS = 5;
+    let idx = 0;
+
+    for (let b = 0; b < NUM_BOLTS; b++) {
+      // Each bolt independently decides whether to crackle this frame
+      if (Math.random() < 0.3) {
+        for (let s = 0; s < SEGS; s++) {
+          // Write degenerate zero-length segment — invisible without changing array size
+          for (let k = 0; k < 6; k++) arr[idx++] = 0;
+        }
+        continue;
+      }
+
+      // Orbit slowly + randomised start angle per bolt
+      const baseAngle = (b / NUM_BOLTS) * Math.PI * 2 + t * 0.9 + Math.sin(t * 2.5 + b * 1.3) * 0.4;
+      const sweepAngle = 0.55 + Math.random() * 0.85; // arc length of this bolt
+
+      // Bolts arc around the tile perimeter so they frame Cell's face, not cover it
+      const startR = 0.46 + Math.random() * 0.06;
+      const endR = 0.6 + Math.random() * 0.2;
+      const startY = 0.04 + Math.random() * 0.18;
+
+      let prevX = Math.cos(baseAngle) * startR;
+      let prevY = startY;
+      let prevZ = Math.sin(baseAngle) * startR;
+
+      for (let s = 0; s < SEGS; s++) {
+        const frac = (s + 1) / SEGS;
+        const r = startR + (endR - startR) * frac;
+        const jitter = (1 - frac * 0.4) * 0.1;
+        const a = baseAngle + sweepAngle * frac + (Math.random() - 0.5) * 0.35;
+        const nx = Math.cos(a) * r + (Math.random() - 0.5) * jitter;
+        const ny = startY + (Math.random() - 0.5) * 0.22 * frac;
+        const nz = Math.sin(a) * r + (Math.random() - 0.5) * jitter;
+
+        arr[idx++] = prevX; arr[idx++] = prevY; arr[idx++] = prevZ;
+        arr[idx++] = nx;    arr[idx++] = ny;    arr[idx++] = nz;
+
+        prevX = nx; prevY = ny; prevZ = nz;
+      }
+    }
+
+    pos.needsUpdate = true;
   }
 
   /** Random flickering electric arcs around a powered-down (EMP'd) piece. */
