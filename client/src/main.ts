@@ -39,6 +39,7 @@ class App {
 
   private selectedId: string | null = null;
   private pending: { pieceId: string; power: PowerId; delta?: 1 | -1; mode: "tile" | "piece" } | null = null;
+  private perfectThemeActiveTurn: string | null = null;
   private candidates = new Set<string>();
   private inGame = false;
   private animNonce = 0; // incremented each onState call; stale animation callbacks check this
@@ -219,8 +220,16 @@ class App {
     this.view.setSharedSelection(spotlight);
     const sp = spotlight ? state.pieces.find((p) => p.id === spotlight) : undefined;
     const isPerfectPiece = !!sp && !!sp.cueJumpProof && !!sp.cueClimb && !!sp.cueDiagonal && (sp.cueGrow ?? 0) > 0;
-    if (isPerfectPiece) this.audio.startPieceTheme();
-    else this.audio.fadePieceTheme();
+    if (isPerfectPiece) {
+      this.perfectThemeActiveTurn = state.currentPlayerId;
+      this.audio.startPieceTheme();
+    } else if (this.perfectThemeActiveTurn !== null && this.perfectThemeActiveTurn !== state.currentPlayerId) {
+      // Turn actually changed — safe to fade now
+      this.perfectThemeActiveTurn = null;
+      this.audio.fadePieceTheme();
+    }
+    // If perfectThemeActiveTurn === currentPlayerId but piece was deselected mid-turn,
+    // do nothing — theme keeps playing until the turn ends.
 
     this.recomputeHighlights();
 

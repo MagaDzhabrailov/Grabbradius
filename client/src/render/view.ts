@@ -1555,47 +1555,48 @@ export class View {
     onComplete: () => void,
     onAudio: (evt: string) => void,
   ): void {
-    const BUBBLE_DUR = 1.1;
-    const POP_DUR = 0.5;
+    const BUBBLE_DUR = 2.8;
+    const POP_DUR    = 0.8;
 
     const toWorld = (p: { x: number; y: number }): THREE.Vector3 => {
       const elev = this.state?.tiles[p.y * this.w + p.x]?.elevation ?? 0;
       return new THREE.Vector3(this.worldX(p.x), this.tileTopY(elev) + 0.2, this.worldZ(p.y));
     };
 
-    const scene = this.scene;
+    const scene       = this.scene;
     const pieceMeshes = this.pieceMeshes;
+    const glowTex     = this.glowTex;
 
-    const bubbles: THREE.Mesh[] = [];
-    const bubbleMats: THREE.MeshStandardMaterial[] = [];
-    const pops: THREE.Sprite[] = [];
-    const popMats: THREE.SpriteMaterial[] = [];
+    // Capture each piece's group so we can shake it
+    const pvs     = pieces.map((p) => pieceMeshes.get(p.id) ?? null);
+    const basePos = pvs.map((pv, i) => pv ? pv.group.position.clone() : toWorld(pieces[i]));
 
+    // 3 orbiting bubbles per piece — each with independent speed / size
+    type BubbleDatum = { mesh: THREE.Mesh; mat: THREE.MeshStandardMaterial; pidx: number; ang: number; r: number; spd: number; bph: number };
+    const bubbles: BubbleDatum[] = [];
+    for (let pi = 0; pi < pieces.length; pi++) {
+      for (let bi = 0; bi < 3; bi++) {
+        const sz  = 0.10 + bi * 0.09;
+        const mat = new THREE.MeshStandardMaterial({
+          color: new THREE.Color(0x33ff66), emissive: new THREE.Color(0x11bb33),
+          emissiveIntensity: 1.0, transparent: true, opacity: 0, depthWrite: false,
+        });
+        const mesh = new THREE.Mesh(new THREE.SphereGeometry(sz, 8, 6), mat);
+        mesh.position.copy(basePos[pi]);
+        scene.add(mesh);
+        bubbles.push({ mesh, mat, pidx: pi, ang: (bi / 3) * Math.PI * 2 + pi * 1.05, r: 0.13 + bi * 0.09, spd: 2.8 + bi * 1.1, bph: bi * 0.9 + pi * 1.4 });
+      }
+    }
+
+    const pops: THREE.Sprite[] = [], popMats: THREE.SpriteMaterial[] = [];
     for (const piece of pieces) {
-      const pos = toWorld(piece);
-
-      const bMat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(0x44ff88), emissive: new THREE.Color(0x22cc55),
-        emissiveIntensity: 1.5, transparent: true, opacity: 0.45,
-        depthWrite: false, roughness: 0.55, metalness: 0,
-      });
-      const bubble = new THREE.Mesh(new THREE.SphereGeometry(0.32, 14, 12), bMat);
-      bubble.scale.setScalar(0.05);
-      bubble.position.copy(pos);
-      scene.add(bubble);
-      bubbles.push(bubble);
-      bubbleMats.push(bMat);
-
       const pMat = new THREE.SpriteMaterial({
-        map: this.glowTex, color: new THREE.Color(0x55ff99),
+        map: glowTex, color: new THREE.Color(0x77ff44),
         transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
       });
       const pop = new THREE.Sprite(pMat);
-      pop.scale.setScalar(0.1);
-      pop.position.copy(pos);
-      scene.add(pop);
-      pops.push(pop);
-      popMats.push(pMat);
+      pop.scale.setScalar(0.1); pop.position.copy(toWorld(piece));
+      scene.add(pop); pops.push(pop); popMats.push(pMat);
     }
 
     let phase: "bubble" | "pop" = "bubble";
@@ -1606,40 +1607,78 @@ export class View {
         t += dt;
 
         if (phase === "bubble") {
-          const p = Math.min(t / BUBBLE_DUR, 1);
-          for (let i = 0; i < bubbles.length; i++) {
-            // jittery microwave boil — faster and more violent near pop
-            const speed = 14 + p * 22;
-            const wobX = 1 + Math.sin(t * speed + i * 1.3) * (0.05 + p * 0.12);
-            const wobZ = 1 + Math.sin(t * (speed * 1.3) + i * 2.7) * (0.05 + p * 0.10);
-            const base = 0.05 + p * 0.95;
-            bubbles[i].scale.set(base * wobX, base, base * wobZ);
-            bubbleMats[i].emissiveIntensity = 0.8 + p * 2.0;
-            bubbleMats[i].opacity = 0.3 + p * 0.3;
+          const p      = Math.min(t / BUBBLE_DUR, 1);
+          const intens = p * p * (3 - 2 * p); // smoothstep — ramps hard at end
+
+          // Violent microwave shake on each piece
+          for (let i = 0; i < pvs.length; i++) {
+            const pv = pvs[i]; if (!pv) continue;
+            const freq = 18 + intens * 60;
+            const amp  = 0.007 + intens * 0.095;
+            pv.group.position.set(
+              basePos[i].x + Math.sin(t * freq        + i * 1.73) * amp,
+              basePos[i].y + Math.abs(Math.sin(t * freq * 0.88 + i * 2.41)) * amp * 0.5,
+              basePos[i].z + Math.sin(t * freq * 1.29  + i * 3.07) * amp,
+            );
+            pv.target.copy(basePos[i]); // keep lerp from fighting the shake
+            // Piece glows green as acid dissolves it
+            pv.glowMat.emissive.setRGB(0.04 + intens * 0.40, 0.5 + intens * 0.5, 0.04);
+            pv.glowMat.emissiveIntensity = 0.5 + intens * 5.0;
           }
+
+          // Orbiting bubbles — faster + bigger + wilder as intensity peaks
+          for (const bd of bubbles) {
+            const pivot = pvs[bd.pidx] ? pvs[bd.pidx]!.group.position : basePos[bd.pidx];
+            const spd2  = bd.spd * (1 + intens * 2.5);
+            const angle = bd.ang + t * spd2;
+            const r2    = bd.r   * (0.5 + intens * 0.75);
+            const bob   = Math.abs(Math.sin(t * spd2 * 0.5 + bd.bph)) * 0.22 * intens;
+            bd.mesh.position.set(pivot.x + Math.cos(angle) * r2, pivot.y + 0.07 + bob, pivot.z + Math.sin(angle) * r2);
+
+            // Surface-tension wobble — gets more chaotic at high intensity
+            const wf = spd2 * 1.2;
+            const wx = 1 + Math.sin(t * wf        + bd.bph) * (0.06 + intens * 0.26);
+            const wz = 1 + Math.sin(t * wf * 1.45 + bd.bph + 1.1) * (0.06 + intens * 0.21);
+            bd.mesh.scale.set(wx, 1 + intens * 0.18, wz);
+
+            bd.mat.opacity           = Math.min(0.80, t / 0.35) * (0.38 + intens * 0.57);
+            bd.mat.emissiveIntensity = 1.0 + intens * 6.5;
+            // Color shifts from deep green → hot acid-yellow at peak
+            bd.mat.emissive.setRGB(0.04 + intens * 0.62, 0.65 + intens * 0.35, 0.04 * (1 - intens));
+          }
+
           if (p >= 1) {
             phase = "pop"; t = 0;
-            for (const piece of pieces) { const pv = pieceMeshes.get(piece.id); if (pv) pv.group.visible = false; }
+            for (const pv of pvs) { if (pv) pv.group.visible = false; }
             onAudio("acid_pop");
           }
           return true;
         }
 
-        // pop phase
+        // Pop — big acidic dissolution burst
         const p = Math.min(t / POP_DUR, 1);
-        for (let i = 0; i < bubbles.length; i++) {
-          bubbles[i].scale.setScalar(1 + p * 3.5);
-          bubbleMats[i].opacity = Math.max(0, 0.6 * (1 - p * 1.4));
-          const fp = p < 0.35 ? p / 0.35 : Math.max(0, 1 - (p - 0.35) / 0.65);
-          pops[i].scale.setScalar(fp * 3.0);
-          popMats[i].opacity = fp * 0.85;
+        for (const bd of bubbles) {
+          bd.mesh.scale.setScalar(1 + p * 5.5);
+          bd.mat.opacity = Math.max(0, 0.62 * (1 - p * 1.35));
+        }
+        for (let i = 0; i < pieces.length; i++) {
+          const fp = p < 0.28 ? p / 0.28 : Math.max(0, 1 - (p - 0.28) / 0.72);
+          pops[i].scale.setScalar(fp * 5.2);
+          popMats[i].opacity = fp * 0.92;
         }
         if (p >= 1) { setTimeout(onComplete, 100); return false; }
         return true;
       },
       dispose() {
-        bubbles.forEach((b) => { b.geometry.dispose(); scene.remove(b); });
-        bubbleMats.forEach((m) => m.dispose());
+        for (let i = 0; i < pvs.length; i++) {
+          const pv = pvs[i]; if (!pv) continue;
+          pv.group.visible = true;
+          pv.group.position.copy(basePos[i]);
+          pv.target.copy(basePos[i]);
+          pv.glowMat.emissive.setHex(0x000000);
+          pv.glowMat.emissiveIntensity = 0;
+        }
+        bubbles.forEach((bd) => { bd.mesh.geometry.dispose(); scene.remove(bd.mesh); bd.mat.dispose(); });
         pops.forEach((s) => scene.remove(s));
         popMats.forEach((m) => m.dispose());
       },
@@ -1672,41 +1711,55 @@ export class View {
     onComplete: () => void,
     onAudio: (evt: string) => void,
   ): void {
-    // Three phases:
-    //  0  → SHAKE_DUR : affected tiles tremble (heating from underneath)
-    //  SHAKE_DUR → +HEAT_DUR : pieces glow orange → red
-    //  +HEAT_DUR → +OBSID_DUR : pieces turn solid black and vanish
-    const SHAKE_DUR = 0.85;
-    const HEAT_DUR  = 1.05;
-    const OBSID_DUR = 0.65;
+    // Phase 0 (SHAKE_DUR): tiles tremble — lava is breaking through.
+    // Phase 1 (CONSUME_DUR): tiles animate from their current color → lava orange;
+    //   affected pieces shrink and sink into the rising lava (no orange pieces).
+    const SHAKE_DUR   = 0.8;
+    const CONSUME_DUR = 1.35;
 
     const pieceMeshes = this.pieceMeshes;
-    const scene = this.scene;
+    const scene       = this.scene;
 
-    // Snapshot the tile meshes we need to shake
+    // Tile meshes to shake
     const shakeMeshes = lavaTiles
-      .map((lt) => this.tileMeshes.find((m) => {
-        const ud = m.userData as { x: number; y: number };
-        return ud.x === lt.x && ud.y === lt.y;
-      }))
+      .map((lt) => this.tileMeshes.find((m) => { const ud = m.userData as { x: number; y: number }; return ud.x === lt.x && ud.y === lt.y; }))
       .filter((m): m is THREE.Mesh => !!m);
     const origPos = shakeMeshes.map((m) => m.position.clone());
 
-    // Cap burst sprites (one per dying piece)
-    const capFlashes: THREE.Sprite[] = [];
-    const capFlashMats: THREE.SpriteMaterial[] = [];
+    // Capture current tile material state so we can lerp smoothly to lava colors
+    type TM = { topMat: THREE.MeshPhysicalMaterial; sideMat: THREE.MeshStandardMaterial };
+    const tmData         = shakeMeshes.map((m) => m.userData as TM);
+    const origTopCol     = tmData.map((d) => d.topMat.color.clone());
+    const origEmissive   = tmData.map((d) => d.topMat.emissive.clone());
+    const origEmissInt   = tmData.map((d) => d.topMat.emissiveIntensity);
+    const origRoughness  = tmData.map((d) => d.topMat.roughness);
+    const origOpacity    = tmData.map((d) => d.topMat.opacity);
+    const origSideCol    = tmData.map((d) => d.sideMat.color.clone());
+    const lavaTopCol     = new THREE.Color(0xff5a2a);
+    const lavaEmissive   = new THREE.Color(0xff2200);
+    const lavaSideCol    = new THREE.Color(0x3d1205);
+
+    // Cap pieces: record start positions so we can sink them
+    const capPVs      = lavaCaps.map((c) => pieceMeshes.get(c.id) ?? null);
+    const capInitPos  = capPVs.map((pv, i) => {
+      if (pv) return pv.group.position.clone();
+      const elev = this.state?.tiles[lavaCaps[i].y * this.w + lavaCaps[i].x]?.elevation ?? 0;
+      return new THREE.Vector3(this.worldX(lavaCaps[i].x), this.tileTopY(elev) + PIECE_LIFT, this.worldZ(lavaCaps[i].y));
+    });
+
+    // Flash sprites — one per dying piece (fires as they are consumed)
+    const capFlashes: THREE.Sprite[] = [], capFlashMats: THREE.SpriteMaterial[] = [];
     for (const c of lavaCaps) {
       const elev = this.state?.tiles[c.y * this.w + c.x]?.elevation ?? 0;
-      const fm = new THREE.SpriteMaterial({ map: this.glowTex, color: new THREE.Color(0xff5500), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+      const fm = new THREE.SpriteMaterial({ map: this.glowTex, color: new THREE.Color(0xff6600), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
       const fs = new THREE.Sprite(fm);
       fs.scale.setScalar(0.1);
-      fs.position.set(this.worldX(c.x), this.tileTopY(elev) + 0.45, this.worldZ(c.y));
-      scene.add(fs);
-      capFlashes.push(fs); capFlashMats.push(fm);
+      fs.position.set(this.worldX(c.x), this.tileTopY(elev) + 0.3, this.worldZ(c.y));
+      scene.add(fs); capFlashes.push(fs); capFlashMats.push(fm);
     }
 
     let t = 0;
-    let phase = 0; // 0 = shake, 1 = heat, 2 = obsidian
+    let phase = 0;
     onAudio("lava_bubble");
 
     this.effects.push({
@@ -1716,7 +1769,7 @@ export class View {
         // === Phase 0: tile shake ===
         if (phase === 0) {
           const sp = Math.min(t / SHAKE_DUR, 1);
-          const amp = sp * 0.055; // amplitude grows as it heats
+          const amp = sp * 0.055;
           for (let i = 0; i < shakeMeshes.length; i++) {
             const o = origPos[i];
             shakeMeshes[i].position.set(
@@ -1727,48 +1780,43 @@ export class View {
           }
           if (sp >= 1) {
             phase = 1;
-            // Restore positions before heating phase
             for (let i = 0; i < shakeMeshes.length; i++) shakeMeshes[i].position.copy(origPos[i]);
           }
           return true;
         }
 
-        // === Phase 1: piece heating (orange → red) ===
-        if (phase === 1) {
-          const hp = Math.min((t - SHAKE_DUR) / HEAT_DUR, 1);
-          for (const c of lavaCaps) {
-            const pv = pieceMeshes.get(c.id);
-            if (!pv) continue;
-            const heat = new THREE.Color(0xff8800).lerp(new THREE.Color(0xff1100), hp);
-            pv.glowMat.color.copy(heat);
-            pv.glowMat.emissive.copy(heat);
-            pv.glowMat.emissiveIntensity = 1.2 + hp * 4.5;
-            pv.group.scale.setScalar(1 + Math.sin(t * 28) * 0.035 * (1 - hp * 0.5));
-          }
-          if (hp >= 1) phase = 2;
-          return true;
+        // === Phase 1: tiles turn lava orange; pieces sink ===
+        const cp     = Math.min((t - SHAKE_DUR) / CONSUME_DUR, 1);
+        const cpEase = cp * cp * (3 - 2 * cp); // smoothstep
+
+        // Animate tile colors toward lava
+        for (let i = 0; i < shakeMeshes.length; i++) {
+          tmData[i].topMat.color.lerpColors(origTopCol[i], lavaTopCol, cpEase);
+          tmData[i].topMat.emissive.lerpColors(origEmissive[i], lavaEmissive, cpEase);
+          tmData[i].topMat.emissiveIntensity = origEmissInt[i]  + (1.3   - origEmissInt[i])  * cpEase;
+          tmData[i].topMat.roughness         = origRoughness[i] + (0.5   - origRoughness[i]) * cpEase;
+          tmData[i].topMat.opacity           = origOpacity[i]   + (0.92  - origOpacity[i])   * cpEase;
+          tmData[i].sideMat.color.lerpColors(origSideCol[i], lavaSideCol, cpEase);
         }
 
-        // === Phase 2: obsidianification (solid black → vanish) ===
-        const op = Math.min((t - SHAKE_DUR - HEAT_DUR) / OBSID_DUR, 1);
+        // Pieces sink into the rising lava (no orange — the TILE is what turns orange)
         for (let i = 0; i < lavaCaps.length; i++) {
-          const pv = pieceMeshes.get(lavaCaps[i].id);
-          if (!pv) continue;
-          // Rapid blackening
-          const blacken = new THREE.Color(0xff1100).lerp(new THREE.Color(0x060402), op);
-          pv.glowMat.color.copy(blacken);
-          pv.glowMat.emissive.copy(blacken);
-          pv.glowMat.emissiveIntensity = Math.max(0, 2.5 - op * 3.5);
-          pv.group.scale.setScalar(Math.max(0, 1 - op * 0.85));
-          // Burst flash on impact
-          const fp = op < 0.45 ? op / 0.45 : Math.max(0, 1 - (op - 0.45) / 0.55);
-          capFlashMats[i].opacity = fp * 0.9;
-          capFlashes[i].scale.setScalar(fp * 3.2);
-          if (op >= 1) pv.group.visible = false;
+          const pv = capPVs[i]; if (!pv) continue;
+          const sinkP  = Math.min(cpEase * 1.7, 1);
+          const scale  = Math.max(0, 1 - sinkP * 1.05);
+          const sinkY  = capInitPos[i].y - sinkP * 0.42;
+          pv.group.scale.setScalar(scale);
+          pv.group.position.set(capInitPos[i].x, sinkY, capInitPos[i].z);
+          pv.target.set(capInitPos[i].x, sinkY, capInitPos[i].z);
+          if (scale <= 0.01) pv.group.visible = false;
+          // Flash as piece is fully consumed
+          const fp = cp < 0.35 ? cp / 0.35 : Math.max(0, 1 - (cp - 0.35) / 0.65);
+          capFlashMats[i].opacity      = fp * 0.85;
+          capFlashes[i].scale.setScalar(0.1 + fp * 3.0);
         }
 
-        if (op >= 1 || (lavaCaps.length === 0 && t >= SHAKE_DUR + 0.3)) {
-          setTimeout(onComplete, 150);
+        if (cp >= 1 || (lavaCaps.length === 0 && t >= SHAKE_DUR + 0.25)) {
+          setTimeout(onComplete, 120);
           return false;
         }
         return true;
@@ -1777,7 +1825,13 @@ export class View {
         for (let i = 0; i < shakeMeshes.length; i++) shakeMeshes[i].position.copy(origPos[i]);
         capFlashes.forEach((s) => scene.remove(s));
         capFlashMats.forEach((m) => m.dispose());
-        for (const pv of pieceMeshes.values()) { pv.group.scale.setScalar(1); pv.group.visible = true; }
+        for (let i = 0; i < capPVs.length; i++) {
+          const pv = capPVs[i]; if (!pv) continue;
+          pv.group.scale.setScalar(1);
+          pv.group.visible = true;
+          pv.group.position.copy(capInitPos[i]);
+          pv.target.copy(capInitPos[i]);
+        }
       },
     });
   }
@@ -2634,88 +2688,74 @@ export class View {
     onComplete: () => void,
     onAudio: (evt: string) => void,
   ): void {
-    const WAVE_DUR = 0.85, TAIL_DUR = 0.45;
-    const scene = this.scene;
-    const glowTex = this.glowTex;
+    // A single flat glow strip covers the entire row or column (visible from
+    // the top-down camera), replacing the old two-blade approach that caused
+    // z-fighting and didn't span the full board. Shocked pieces flash in
+    // sequence based on their distance from the caster.
+    const FLASH = 0.12, HOLD = 0.72, FADE = 0.45;
+    const scene       = this.scene;
+    const glowTex     = this.glowTex;
     const pieceMeshes = this.pieceMeshes;
+    const boardW      = this.w, boardH = this.h;
 
+    const casterElev = this.state?.tiles[caster.y * this.w + caster.x]?.elevation ?? 0;
     const cx = this.worldX(caster.x), cz = this.worldZ(caster.y);
-    const cy = this.tileTopY(this.state?.tiles[caster.y * this.w + caster.x]?.elevation ?? 0) + 0.4;
-    const boardW = this.w, boardH = this.h;
+    const cy = this.tileTopY(casterElev);
 
+    // ---- shocked-piece flash sprites (timed by distance) --------------------
     const flashes: THREE.Sprite[] = [], flashMats: THREE.SpriteMaterial[] = [];
+    const hitTimes: number[] = [];
+    let maxDist = 0.5;
     for (const sp of shocked) {
-      const elev = this.state?.tiles[sp.y * this.w + sp.x]?.elevation ?? 0;
-      const fm = new THREE.SpriteMaterial({
-        map: glowTex, color: new THREE.Color(0x44ccff),
-        transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
-      });
+      let d = 0;
+      if      (orient === "row")    d = Math.abs(this.worldX(sp.x) - cx);
+      else if (orient === "column") d = Math.abs(this.worldZ(sp.y) - cz);
+      else { const dx = this.worldX(sp.x) - cx, dz = this.worldZ(sp.y) - cz; d = Math.sqrt(dx * dx + dz * dz); }
+      if (d > maxDist) maxDist = d;
+    }
+    for (const sp of shocked) {
+      const selev = this.state?.tiles[sp.y * this.w + sp.x]?.elevation ?? 0;
+      const fm = new THREE.SpriteMaterial({ map: glowTex, color: new THREE.Color(0x44ccff), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
       const fs = new THREE.Sprite(fm);
       fs.scale.setScalar(0.1);
-      fs.position.set(this.worldX(sp.x), this.tileTopY(elev) + 0.3, this.worldZ(sp.y));
+      fs.position.set(this.worldX(sp.x), this.tileTopY(selev) + 0.35, this.worldZ(sp.y));
       scene.add(fs); flashes.push(fs); flashMats.push(fm);
+      let d = 0;
+      if      (orient === "row")    d = Math.abs(this.worldX(sp.x) - cx);
+      else if (orient === "column") d = Math.abs(this.worldZ(sp.y) - cz);
+      else { const dx = this.worldX(sp.x) - cx, dz = this.worldZ(sp.y) - cz; d = Math.sqrt(dx * dx + dz * dz); }
+      hitTimes.push(FLASH + (d / maxDist) * HOLD * 0.55);
     }
 
+    // ---- main beam geometry -------------------------------------------------
     const geos: THREE.BufferGeometry[] = [];
     const waveMeshes: THREE.Mesh[] = [];
     const waveMats: THREE.MeshBasicMaterial[] = [];
-    const hitTimes: number[] = [];
-    let maxExtent: number;
 
     if (orient === "radial") {
-      maxExtent = Math.sqrt(boardW * boardW + boardH * boardH) * 0.6;
-      const mat = new THREE.MeshBasicMaterial({
-        color: 0x44ccff, transparent: true, opacity: 0.85,
-        depthWrite: false, blending: THREE.AdditiveBlending,
-      });
-      const geo = new THREE.TorusGeometry(0.3, 0.08, 8, 48);
+      const geo = new THREE.TorusGeometry(0.3, 0.1, 8, 48);
+      const mat = new THREE.MeshBasicMaterial({ color: 0x44ccff, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending });
       const ring = new THREE.Mesh(geo, mat);
       ring.rotation.x = Math.PI / 2;
-      ring.position.set(cx, cy, cz);
-      scene.add(ring);
-      waveMeshes.push(ring); waveMats.push(mat); geos.push(geo);
-      for (const sp of shocked) {
-        const dx = this.worldX(sp.x) - cx, dz = this.worldZ(sp.y) - cz;
-        hitTimes.push((Math.sqrt(dx * dx + dz * dz) / maxExtent) * WAVE_DUR);
-      }
+      ring.position.set(cx, cy + 0.4, cz);
+      scene.add(ring); waveMeshes.push(ring); waveMats.push(mat); geos.push(geo);
     } else if (orient === "row") {
-      // Two vertical blades sweeping ±X along the caster's row
-      maxExtent = boardW * 0.5 + 1.0;
-      for (let side = 0; side < 2; side++) {
-        const mat = new THREE.MeshBasicMaterial({
-          color: 0x44ccff, transparent: true, opacity: 0.8,
-          depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
-        });
-        const geo = new THREE.PlaneGeometry(1.2, 1.8);
-        const mesh = new THREE.Mesh(geo, mat);
-        mesh.rotation.y = Math.PI / 2; // face along X-axis
-        mesh.position.set(cx, cy + 0.5, cz);
-        scene.add(mesh);
-        waveMeshes.push(mesh); waveMats.push(mat); geos.push(geo);
-      }
-      for (const sp of shocked) {
-        const dx = Math.abs(this.worldX(sp.x) - cx);
-        hitTimes.push((dx / maxExtent) * WAVE_DUR);
-      }
+      // Flat strip lying on the ground, spanning the full row width.
+      // PlaneGeometry(W, H) + rotation.x=-PI/2 → W along world-X, H along world-Z.
+      const geo = new THREE.PlaneGeometry(boardW + 0.6, 0.88);
+      const mat = new THREE.MeshBasicMaterial({ color: 0x22aaee, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
+      const strip = new THREE.Mesh(geo, mat);
+      strip.rotation.x = -Math.PI / 2;
+      strip.position.set(0, cy + 0.18, cz); // board-centered X, caster's row Z
+      scene.add(strip); waveMeshes.push(strip); waveMats.push(mat); geos.push(geo);
     } else {
-      // Column: two vertical blades sweeping ±Z along the caster's column
-      maxExtent = boardH * 0.5 + 1.0;
-      for (let side = 0; side < 2; side++) {
-        const mat = new THREE.MeshBasicMaterial({
-          color: 0x44ccff, transparent: true, opacity: 0.8,
-          depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
-        });
-        const geo = new THREE.PlaneGeometry(1.2, 1.8);
-        const mesh = new THREE.Mesh(geo, mat);
-        // PlaneGeometry faces +Z by default — no extra rotation needed
-        mesh.position.set(cx, cy + 0.5, cz);
-        scene.add(mesh);
-        waveMeshes.push(mesh); waveMats.push(mat); geos.push(geo);
-      }
-      for (const sp of shocked) {
-        const dz = Math.abs(this.worldZ(sp.y) - cz);
-        hitTimes.push((dz / maxExtent) * WAVE_DUR);
-      }
+      // Column: flat strip, spanning the full column depth (world-Z direction).
+      const geo = new THREE.PlaneGeometry(0.88, boardH + 0.6);
+      const mat = new THREE.MeshBasicMaterial({ color: 0x22aaee, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
+      const strip = new THREE.Mesh(geo, mat);
+      strip.rotation.x = -Math.PI / 2;
+      strip.position.set(cx, cy + 0.18, 0); // caster's column X, board-centered Z
+      scene.add(strip); waveMeshes.push(strip); waveMats.push(mat); geos.push(geo);
     }
 
     const hitFired = shocked.map(() => false);
@@ -2725,37 +2765,42 @@ export class View {
     this.effects.push({
       update(dt) {
         t += dt;
-        const p = Math.min(t / WAVE_DUR, 1);
-        const ep = 1 - Math.pow(1 - p, 2);
 
         if (orient === "radial") {
-          waveMeshes[0].scale.setScalar(1 + ep * maxExtent * 2);
-          waveMats[0].opacity = 0.85 * (1 - p);
-        } else if (orient === "row") {
-          waveMeshes[0].position.x = cx + ep * maxExtent;
-          waveMeshes[1].position.x = cx - ep * maxExtent;
-          waveMats[0].opacity = waveMats[1].opacity = 0.8 * (1 - p * 0.6);
+          const rp = Math.min(t / (FLASH + HOLD), 1);
+          const ep = 1 - Math.pow(1 - rp, 2);
+          const maxExt = Math.sqrt(boardW * boardW + boardH * boardH) * 0.6;
+          waveMeshes[0].scale.setScalar(1 + ep * maxExt * 2);
+          waveMats[0].opacity = 0.9 * (1 - rp);
+        } else if (t < FLASH) {
+          // Quick flash-in
+          waveMats[0].opacity = (t / FLASH) * 1.05;
+        } else if (t < FLASH + HOLD) {
+          // Electric crackle — two sine waves of different frequencies
+          const hp      = (t - FLASH) / HOLD;
+          const flicker = 0.60 + Math.sin(t * 47) * 0.27 + Math.sin(t * 73 + 1.2) * 0.13;
+          waveMats[0].opacity = flicker * (1 - hp * 0.55);
         } else {
-          waveMeshes[0].position.z = cz + ep * maxExtent;
-          waveMeshes[1].position.z = cz - ep * maxExtent;
-          waveMats[0].opacity = waveMats[1].opacity = 0.8 * (1 - p * 0.6);
+          // Fade out
+          const fp = (t - FLASH - HOLD) / FADE;
+          waveMats[0].opacity = Math.max(0, 0.38 * (1 - fp));
         }
 
         for (let i = 0; i < shocked.length; i++) {
           if (!hitFired[i] && t >= hitTimes[i]) {
             hitFired[i] = true;
-            flashMats[i].opacity = 0.9; flashes[i].scale.setScalar(0.8);
+            flashMats[i].opacity = 0.95; flashes[i].scale.setScalar(0.95);
             const pv = pieceMeshes.get(shocked[i].id);
             if (pv) pv.sparks.visible = true;
           }
           if (hitFired[i]) {
-            const lp = Math.max(0, 1 - (t - hitTimes[i]) / TAIL_DUR);
-            flashMats[i].opacity = lp * 0.9;
-            flashes[i].scale.setScalar(lp * 0.8 + 0.05);
+            const lp = Math.max(0, 1 - (t - hitTimes[i]) / (FADE + 0.1));
+            flashMats[i].opacity = lp * 0.95;
+            flashes[i].scale.setScalar(lp * 0.95 + 0.05);
           }
         }
 
-        if (t >= WAVE_DUR + TAIL_DUR) { setTimeout(onComplete, 60); return false; }
+        if (t >= FLASH + HOLD + FADE) { setTimeout(onComplete, 60); return false; }
         return true;
       },
       dispose() {

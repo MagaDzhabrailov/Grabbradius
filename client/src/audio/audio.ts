@@ -35,7 +35,7 @@ export const SOUND_FILES: Partial<Record<Cue, string>> = {
   // move:      "/sfx/move.mp3",
   // capture:   "/sfx/capture.mp3",
   // orb:       "/sfx/orb.mp3",
-  // orbSpawn:  "/sfx/orb_spawn.mp3",
+  orbSpawn:  "/sfx/orb_spawn.wav",
   // power:     "/sfx/power.mp3",
   // turn:      "/sfx/turn.mp3",
   // error:     "/sfx/error.mp3",
@@ -135,7 +135,7 @@ export class AudioManager {
     if (!src) return;
     const a = new Audio(src);
     a.loop = true;
-    a.volume = 0.05;
+    a.volume = 0.03;
     this.lobbyAudio = a;
     void a.play().catch(() => {});
   }
