@@ -1238,9 +1238,7 @@ export class View {
       if (!caster) return false;
       const orientMatch = (pa.power as string).match(/_(row|column|radial)$/);
       const orient = orientMatch ? (orientMatch[1] as "row" | "column" | "radial") : "radial";
-      // Recruit's server radius is 1 (3×3), not the generic RCR radius of 2 (5×5)
-      const recruitRadius = 1 + (caster.flags?.growLevel ?? 0);
-      const area = this.affectedTileKeys(prevState, caster, orient, recruitRadius);
+      const area = this.affectedTileKeys(prevState, caster, orient);
       const recruited = prevState.pieces.filter((p) => p.owner !== pa.player && area.has(p.x + "," + p.y));
       if (!recruited.length) return false;
       const ownerColor = new THREE.Color(prevState.players.find((pl) => pl.id === pa.player)?.color ?? "#ffffff");
@@ -3260,15 +3258,19 @@ export class View {
     state: ClientGameState,
     caster: ClientPiece,
     orientation: "row" | "column" | "radial",
-    radiusOverride?: number,
   ): Set<string> {
+    // Mirrors shared/src/powers/aoe.ts rcrTiles exactly so animations cover the
+    // same tiles the server actually affected.
+    //   row:    all columns, caster's row ± grow rows on each side
+    //   column: all rows,    caster's column ± grow columns on each side
+    //   radial: Chebyshev radius 1 + grow (3×3 at grow=0, 5×5 at grow=1, …)
+    const grow = caster.flags?.growLevel ?? 0;
     const set = new Set<string>();
-    const radius = radiusOverride ?? (2 + (caster.flags?.growLevel ?? 0));
     for (let ty = 0; ty < state.height; ty++) {
       for (let tx = 0; tx < state.width; tx++) {
-        if (orientation === "row" && ty === caster.y) set.add(tx + "," + ty);
-        else if (orientation === "column" && tx === caster.x) set.add(tx + "," + ty);
-        else if (orientation === "radial" && Math.max(Math.abs(tx - caster.x), Math.abs(ty - caster.y)) <= radius)
+        if      (orientation === "row"    && Math.abs(ty - caster.y) <= grow) set.add(tx + "," + ty);
+        else if (orientation === "column" && Math.abs(tx - caster.x) <= grow) set.add(tx + "," + ty);
+        else if (orientation === "radial" && Math.max(Math.abs(tx - caster.x), Math.abs(ty - caster.y)) <= 1 + grow)
           set.add(tx + "," + ty);
       }
     }
