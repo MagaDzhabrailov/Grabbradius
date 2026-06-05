@@ -37,7 +37,7 @@ interface PieceView {
   halo: THREE.Sprite;
   glowMat: THREE.MeshStandardMaterial;
   // power-up visual cues
-  outline: THREE.Mesh;     // Jump Proof: dark rim
+  outline: THREE.Group;    // Jump Proof: dome cage of arcs
   boosters: THREE.Group;   // Climb Tile: side thrusters
   antenna: THREE.Group;    // Grow Quadradius: antenna
   eyes: THREE.Group;       // Diagonal movement: 4 lens bumps at 45° corners
@@ -112,7 +112,7 @@ export class View {
 
   // shared piece geometry (a tiered metallic "reactor" housing + glowing lens)
   private housingGeo = new THREE.CylinderGeometry(0.44, 0.44, 0.10, 48);
-  private coreGeo = new THREE.CylinderGeometry(0.18, 0.18, 0.005, 48);
+  private coreGeo = new THREE.CylinderGeometry(0.24, 0.24, 0.005, 48);
   private ringInGeo = new THREE.TorusGeometry(0.105, 0.016, 6, 48);
   private ringOutGeo = new THREE.TorusGeometry(0.15, 0.011, 6, 48);
 
@@ -178,7 +178,8 @@ export class View {
 
     this.makeParticles();
 
-    this.selectionRing = this.makeRing(0x6ff0ff, 0.5, 0.05);
+    this.selectionRing = this.makeRing(0x2a7080, 0.5, 0.05);
+    (this.selectionRing.material as THREE.MeshBasicMaterial).opacity = 0.45;
     this.selectionRing.visible = false;
     this.scene.add(this.selectionRing);
     this.hoverRing = this.makeRing(0xbfe6ff, 0.44, 0.03);
@@ -194,7 +195,7 @@ export class View {
         [-hh, 0, -hh, hh, 0, -hh, hh, 0, hh, -hh, 0, hh], 3,
       ));
       const m = new THREE.LineBasicMaterial({
-        color: 0xffffff, transparent: true, opacity: 0.95,
+        color: 0xaaaaaa, transparent: true, opacity: 0.5,
         depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending,
       });
       this.sharedSelectionOutline = new THREE.LineLoop(g, m);
@@ -584,26 +585,65 @@ export class View {
     group.add(halo);
 
     // --- power-up cues (hidden until the flag is set) ---
-    // Jump Proof: a dark rim peeking out around the disc.
-    const outline = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.5, 0.5, 0.06, 40),
-      new THREE.MeshStandardMaterial({ color: 0x05060a, metalness: 0.3, roughness: 0.7 }),
-    );
-    outline.position.y = 0.04;
+    // Jump Proof: dome cage — 8 metallic arc ribs + base & crown rings.
+    const outline = new THREE.Group();
+    {
+      const ribMat = new THREE.MeshStandardMaterial({ color: 0x080b0f, metalness: 0.96, roughness: 0.12 });
+      const DOME_R = 0.54;
+      const DOME_Y = 0.22;
+      const ARC_LEN = Math.hypot(DOME_R, DOME_Y);
+      const domeRibs: THREE.Mesh[] = [];
+      for (let k = 0; k < 8; k++) {
+        const theta = (k / 8) * Math.PI * 2;
+        const pts: THREE.Vector3[] = [];
+        for (let i = 0; i < 12; i++) {
+          const t = (i / 11) * (Math.PI / 2);
+          pts.push(new THREE.Vector3(
+            ARC_LEN * Math.cos(t) * Math.cos(theta),
+            ARC_LEN * Math.sin(t),
+            ARC_LEN * Math.cos(t) * Math.sin(theta),
+          ));
+        }
+        const rib = new THREE.Mesh(
+          new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 8, 0.021, 6, false),
+          ribMat,
+        );
+        rib.scale.setScalar(1);
+        outline.add(rib);
+        domeRibs.push(rib);
+      }
+      const domeBaseRing = new THREE.Mesh(new THREE.TorusGeometry(DOME_R, 0.021, 6, 48), ribMat);
+      domeBaseRing.rotation.x = Math.PI / 2;
+      domeBaseRing.position.y = 0.01;
+      outline.add(domeBaseRing);
+      const domeCrownRing = new THREE.Mesh(new THREE.TorusGeometry(0.10, 0.021, 6, 32), ribMat);
+      domeCrownRing.rotation.x = Math.PI / 2;
+      domeCrownRing.position.y = DOME_Y;
+      outline.add(domeCrownRing);
+      outline.userData = { ribs: domeRibs, baseRing: domeBaseRing, crownRing: domeCrownRing };
+    }
     outline.visible = false;
     group.add(outline);
 
-    // Climb Tile: two little booster cylinders, one on each side.
+    // Climb Tile: futuristic jet boosters with glowing arc reactor rings.
     const boosters = new THREE.Group();
-    const boosterMat = new THREE.MeshStandardMaterial({ color: 0x8a93a4, metalness: 0.8, roughness: 0.3 });
-    const flameMat = new THREE.MeshBasicMaterial({ color: 0x6fd0ff });
-    for (const sx of [-1, 1]) {
-      const b = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.07, 0.22, 12), boosterMat);
-      b.position.set(sx * 0.46, 0.05, 0);
-      const flame = new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.1, 10), flameMat);
-      flame.position.set(sx * 0.46, -0.09, 0);
-      flame.rotation.x = Math.PI;
-      boosters.add(b, flame);
+    {
+      const boosterMat = new THREE.MeshStandardMaterial({ color: 0x101520, metalness: 0.94, roughness: 0.12 });
+      const reactorMat = new THREE.MeshStandardMaterial({ color: 0xe8f4ff, emissive: 0xe8f4ff, emissiveIntensity: 3.2 });
+      const nozzleMat = new THREE.MeshBasicMaterial({ color: 0x55ccff, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending });
+      for (const sx of [-1, 1]) {
+        const b = new THREE.Mesh(new THREE.CylinderGeometry(0.062, 0.072, 0.26, 14), boosterMat);
+        b.position.set(sx * 0.47, 0.07, 0);
+        // Arc reactor ring — glowing white band wrapping the cylinder body
+        const reactor = new THREE.Mesh(new THREE.TorusGeometry(0.068, 0.012, 8, 32), reactorMat);
+        reactor.rotation.x = Math.PI / 2;
+        reactor.position.set(sx * 0.47, 0.09, 0);
+        // Glowing nozzle exhaust cone at the bottom
+        const nozzle = new THREE.Mesh(new THREE.ConeGeometry(0.046, 0.09, 12), nozzleMat);
+        nozzle.position.set(sx * 0.47, -0.10, 0);
+        nozzle.rotation.x = Math.PI;
+        boosters.add(b, reactor, nozzle);
+      }
     }
     boosters.visible = false;
     group.add(boosters);
@@ -1928,58 +1968,40 @@ export class View {
       kind === "eyes" ? "pickup_diagonal" : "pickup_grow",
     );
     if (kind === "outline") {
-      // 8 armor plates slam in clockwise one by one, then fade — outline spring-punches in.
-      const NUM = 8;
-      const plateMat = new THREE.MeshStandardMaterial({
-        color: 0x3366bb, metalness: 0.92, roughness: 0.18,
-        emissive: new THREE.Color(0x1144aa), emissiveIntensity: 0.9,
-        transparent: true, opacity: 1,
-      });
-      const plates: THREE.Mesh[] = [];
-      for (let k = 0; k < NUM; k++) {
-        const angle = (k / NUM) * Math.PI * 2;
-        const pl = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.07, 0.1), plateMat);
-        pl.position.set(Math.cos(angle) * 0.55, 0.07, Math.sin(angle) * 0.55);
-        pl.rotation.y = -angle;
-        pl.scale.setScalar(0);
-        pv.group.add(pl);
-        plates.push(pl);
-      }
-      pv.outline.scale.set(1.7, 1, 1.7);
-      const PLATE_IN = 0.1;   // time each plate takes to slam in
-      const DELAY    = 0.12;  // delay between consecutive plates
-      const TOTAL    = NUM * DELAY + PLATE_IN + 0.35;
-      const FADE_DUR = 0.5;
-      let t = 0; let phase: "arrive" | "fade" = "arrive";
+      // 8 metallic arc ribs snap in clockwise one by one, forming a dome cage over the piece.
+      const d = pv.outline.userData as { ribs: THREE.Mesh[]; baseRing: THREE.Mesh; crownRing: THREE.Mesh };
+      const { ribs, baseRing, crownRing } = d;
+      const NUM = ribs.length;
+      // Reset all to scale=0 so animation starts from nothing
+      ribs.forEach(r => r.scale.setScalar(0));
+      baseRing.scale.setScalar(0);
+      crownRing.scale.setScalar(0);
+
+      const RIB_IN  = 0.11;  // time each rib takes to snap to full size
+      const DELAY   = 0.09;  // stagger between consecutive ribs
+      const TOTAL   = NUM * DELAY + RIB_IN + 0.20;
+      let t = 0;
       this.effects.push({
         update(dt) {
           t += dt;
-          if (phase === "arrive") {
-            for (let k = 0; k < NUM; k++) {
-              const p = Math.max(0, Math.min(1, (t - k * DELAY) / PLATE_IN));
-              const s = p < 0.55 ? (p / 0.55) * 1.4 : 1.4 - ((p - 0.55) / 0.45) * 0.4;
-              plates[k].scale.setScalar(Math.max(0, s));
-            }
-            const op = Math.min(t / TOTAL, 1);
-            const s2 = 1 + 0.65 * Math.exp(-op * 10) * Math.cos(op * 24);
-            pv.outline.scale.set(Math.max(0.5, s2), 1, Math.max(0.5, s2));
-            if (t >= TOTAL) { pv.outline.scale.set(1, 1, 1); phase = "fade"; t = 0; }
-            return true;
+          // Base ring scales in first
+          baseRing.scale.setScalar(Math.min(t / 0.08, 1.0));
+          // Ribs snap in clockwise with spring overshoot
+          for (let k = 0; k < NUM; k++) {
+            const p = Math.max(0, Math.min(1, (t - k * DELAY) / RIB_IN));
+            const s = p < 0.65 ? (p / 0.65) * 1.22 : 1.22 - ((p - 0.65) / 0.35) * 0.22;
+            ribs[k].scale.setScalar(Math.max(0.001, s));
           }
-          // Fade plates out
-          const p = Math.min(t / FADE_DUR, 1);
-          plateMat.opacity = 1 - p;
-          if (p >= 1) {
-            plates.forEach((pl) => { pv.group.remove(pl); pl.geometry.dispose(); });
-            plateMat.dispose();
-            return false;
+          // Crown ring at very end
+          if (t > TOTAL - 0.14) {
+            crownRing.scale.setScalar(Math.min((t - (TOTAL - 0.14)) / 0.14, 1.0));
           }
-          return true;
+          return t < TOTAL;
         },
         dispose() {
-          pv.outline.scale.set(1, 1, 1);
-          plates.forEach((pl) => { if (pl.parent) pl.parent.remove(pl); pl.geometry.dispose(); });
-          plateMat.dispose();
+          ribs.forEach(r => r.scale.setScalar(1));
+          baseRing.scale.setScalar(1);
+          crownRing.scale.setScalar(1);
         },
       });
 
@@ -3139,7 +3161,7 @@ export class View {
             const fp = (pt - LIFT_DUR) / FLIP_DUR;
             if (pv) {
               pv.group.position.y = baseY + 1.8; pv.target.y = pv.group.position.y;
-              pv.group.rotation.z = fp * Math.PI * 2; // full 360 coin-flip, underside exposed at halfway
+              pv.group.rotation.x = fp * Math.PI * 2; // full 360 coin-flip, underside exposed at halfway
               if (fp > 0.4) {
                 const blend = Math.min((fp - 0.4) / 0.45, 1);
                 pv.glowMat.color.lerpColors(origColors[i], newOwnerColor, blend);
@@ -3151,14 +3173,14 @@ export class View {
             const lp = (pt - LIFT_DUR - FLIP_DUR) / LAND_DUR;
             const ep = lp * lp * (3 - 2 * lp); // smooth-step ease
             if (pv) {
-              pv.group.rotation.z = 0;
+              pv.group.rotation.x = 0;
               pv.group.position.y = baseY + 1.8 * (1 - ep);
               pv.target.y = pv.group.position.y;
             }
             allDone = false;
           } else {
             if (pv) {
-              pv.group.rotation.z = 0;
+              pv.group.rotation.x = 0;
               pv.group.position.y = baseY; pv.target.y = baseY;
             }
             flipDone[i] = true;

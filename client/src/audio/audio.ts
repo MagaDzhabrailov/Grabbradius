@@ -46,30 +46,30 @@ export type Cue =
 export const SOUND_FILES: Record<string, string> = {
   // ---- Game cues (always fire regardless of power) -------------------------
   // select:               "/sfx/select.wav",
-  // move:                 "/sfx/move.wav",
-  // capture:              "/sfx/capture.wav",
+  // move:                 "/sfx/move.ogg",
+  capture:              "/sfx/capture.ogg",
   // orb:                  "/sfx/orb.wav",
-  // orbSpawn:             "/sfx/orb_spawn.wav",
+  orbSpawn:             "/sfx/orb_spawn.wav",
   // turn:                 "/sfx/turn.wav",
-  // error:                "/sfx/error.wav",
+  error:                "/sfx/error.mp3",
   // win:                  "/sfx/win.wav",
   // lose:                 "/sfx/lose.wav",
 
   // ---- Permanent pickup sounds (fire when a power-up plate is collected) ---
-  // pickup_jumpproof:     "/sfx/pickup_jumpproof.wav",    // Jump-Proof armour slam
+  pickup_jumpproof:     "/sfx/jump_proof.wav",    // Jump-Proof armour slam
   // pickup_climb:         "/sfx/pickup_climb.wav",        // Climb Tile booster ignition
   // pickup_diagonal:      "/sfx/pickup_diagonal.wav",     // Diagonal Move lens arpeggio
   // pickup_grow:          "/sfx/pickup_grow.wav",         // Grow Quadradius swell
-  // perfect_form:         "/sfx/perfect_form.wav",        // piece becomes a Perfect Piece
+  perfect_form:         "/sfx/perfect_form.mp3",        // piece becomes a Perfect Piece
 
   // ---- Kamikaze (cinematic phases) -----------------------------------------
   // kamikaze_charge:      "/sfx/powers/kamikaze_charge.wav",   // seeking charge-up
   // kamikaze_connect:     "/sfx/powers/kamikaze_connect.wav",  // each arc locking on (adaptive pitch)
-  // kamikaze_explode:     "/sfx/powers/kamikaze_explode.wav",  // final detonation
+  kamikaze_explode:     "/sfx/powers/kamikaze_seppuku.mp3",  // final detonation
 
   // ---- Cluster Bomb (cinematic phases) -------------------------------------
-  // bomb_drop:            "/sfx/powers/bomb_drop.wav",         // each bomb whistling down
-  // bomb_land:            "/sfx/powers/bomb_land.wav",         // each bomb detonation
+  bomb_drop:            "/sfx/powers/bomb_drop.ogg",         // each bomb whistling down
+  bomb_land:            "/sfx/powers/bomb_land.ogg",         // each bomb detonation
 
   // ---- Acidic Blast (cinematic phases) -------------------------------------
   // acid_sizzle:          "/sfx/powers/acid_sizzle.wav",       // bubbling bath texture
@@ -111,8 +111,8 @@ export const SOUND_FILES: Record<string, string> = {
   // emp_hit:              "/sfx/powers/emp_hit.wav",           // per-target crackle (adaptive pan)
 
   // ---- Recruit (cinematic phases) ------------------------------------------
-  // recruit_cast:         "/sfx/powers/recruit_cast.wav",      // cha-ching register
-  // recruit_convert:      "/sfx/powers/recruit_convert.wav",   // per-piece coin convert
+  recruit_cast:         "/sfx/powers/recruit_cast.mp3",      // cha-ching register
+  recruit_convert:      "/sfx/powers/recruit_convert.mp3",   // per-piece coin convert
 
   // ---- Vortex (cast — non-cinematic) ----------------------------------------
   // vortex_cast:          "/sfx/powers/vortex.wav",            // air-suction collapse

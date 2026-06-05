@@ -47,13 +47,21 @@ export class PowerPanel {
 
   private lastState: ClientGameState | null = null;
   private lastSelected: string | null = null;
+  private pendingActivation = false;
 
   update(state: ClientGameState, selectedPieceId: string | null): void {
+    this.pendingActivation = false; // server confirmed — unlock buttons
     this.lastState = state;
     this.lastSelected = selectedPieceId;
     clear(this.bodyEl);
     if (this.tab === "pool") return this.renderPool();
     this.renderMy(state, selectedPieceId);
+  }
+
+  private activate(action: () => void): void {
+    if (this.pendingActivation) return;
+    this.pendingActivation = true;
+    action();
   }
 
   private renderMy(state: ClientGameState, selectedPieceId: string | null): void {
@@ -93,7 +101,7 @@ export class PowerPanel {
       const def = POWER_DEFS[id];
       const row = h("div", { class: "power" }, [
         h("div", { class: "phead" }, [
-          h("span", { class: "ptitle" }, [def.name + (count > 1 ? ` ×${count}` : "")]),
+          h("span", { class: "ptitle" }, [def.name + ` ×${count}`]),
           this.makeQ(def.description),
         ]),
       ]);
@@ -124,7 +132,7 @@ export class PowerPanel {
           h("button", {
             class: "btn small",
             disabled: disabled ? "disabled" : null,
-            onclick: () => !disabled && this.actions.beginPiecePower(piece.id, id),
+            onclick: () => !disabled && this.activate(() => this.actions.beginPiecePower(piece.id, id)),
           }, ["Pick target"]),
         );
       } else if (def.signed) {
@@ -133,7 +141,7 @@ export class PowerPanel {
           controls.append(h("button", {
             class: "btn small",
             disabled: disabled ? "disabled" : null,
-            onclick: () => !disabled && this.actions.activateDelta(piece.id, id, delta),
+            onclick: () => !disabled && this.activate(() => this.actions.activateDelta(piece.id, id, delta)),
           }, [label]));
         }
       } else {
@@ -145,7 +153,7 @@ export class PowerPanel {
             disabled: disabled ? "disabled" : null,
             onmouseenter: () => { if (!disabled && o) this.actions.previewOrientation(piece.id, id, o); },
             onmouseleave: () => { if (o) this.actions.clearPreview(); },
-            onclick: () => !disabled && this.actions.activateNone(piece.id, id),
+            onclick: () => !disabled && this.activate(() => this.actions.activateNone(piece.id, id)),
           }, ["Use"]),
         );
       }
@@ -176,7 +184,7 @@ export class PowerPanel {
       disabled: disabled ? "disabled" : null,
       onmouseenter: () => !disabled && this.actions.previewOrientation(pieceId, power, o),
       onmouseleave: () => this.actions.clearPreview(),
-      onclick: () => !disabled && this.actions.activateOrientation(pieceId, power, o, delta),
+      onclick: () => !disabled && this.activate(() => this.actions.activateOrientation(pieceId, power, o, delta)),
     }, [label]);
   }
 
@@ -184,7 +192,7 @@ export class PowerPanel {
     return h("button", {
       class: "btn small",
       disabled: disabled ? "disabled" : null,
-      onclick: () => !disabled && this.actions.beginTilePower(pieceId, power, delta),
+      onclick: () => !disabled && this.activate(() => this.actions.beginTilePower(pieceId, power, delta)),
     }, [label]);
   }
 
