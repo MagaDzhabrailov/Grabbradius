@@ -157,7 +157,7 @@ class App {
     if (!this.inGame) {
       this.inGame = true;
       this.lobby.hide();
-      this.audio.stopLobbyMusic();
+      this.audio.fadeLobbyMusic();
       this.audio.startIngameMusic();
       this.hud.show();
       this.panel.show();
@@ -203,12 +203,12 @@ class App {
     this.view.setState(state);
     this.hud.update(state);
     this.panel.update(state, this.selectedId);
-    this.view.setSelection(this.selectedId);
 
-    // Shared spotlight (white outline) shows for any selected piece, so everyone
-    // sees the active piece. The theme song, however, is reserved for a Perfect
-    // Piece — one carrying all four permanent powers (the Perfect Cell model).
+    // Shared spotlight: prefer the server-broadcast selection (visible to all players)
+    // so every observer sees the same spinning ring. Fall back to local selection when
+    // no server spotlight is active (e.g. non-turn local browsing).
     const spotlight = state.phase === "playing" ? state.selectedPieceId : null;
+    this.view.setSelection(spotlight ?? this.selectedId);
     this.view.setSharedSelection(spotlight);
     const sp = spotlight ? state.pieces.find((p) => p.id === spotlight) : undefined;
     const isPerfectPiece = !!sp && !!sp.cueJumpProof && !!sp.cueClimb && !!sp.cueDiagonal && (sp.cueGrow ?? 0) > 0;

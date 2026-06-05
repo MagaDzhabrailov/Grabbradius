@@ -405,9 +405,10 @@ export class View {
     }
 
     const span = Math.max(state.width, state.height);
-    // Pull camera back far enough that the near board-edge never clips the frustum.
-    // z * 0.68 (vs old 0.5) gives ~4° of margin on 16×16 boards with FOV 50.
-    this.camera.position.set(0, span * 1.15, span * 0.28);
+    // Camera must show the full board at FOV 44. With Y = span*1.35 the near edge
+    // (z = +span/2) sits ~20° from the view axis, giving ~2° of padding inside the
+    // 22° half-FOV for every supported board size (10×8 up to 16×16).
+    this.camera.position.set(0, span * 1.35, span * 0.28);
     this.camera.lookAt(0, 0, 0);
   }
 
@@ -1675,13 +1676,13 @@ export class View {
     }
 
     const pops: THREE.Sprite[] = [], popMats: THREE.SpriteMaterial[] = [];
-    for (const piece of pieces) {
+    for (let i = 0; i < pieces.length; i++) {
       const pMat = new THREE.SpriteMaterial({
         map: glowTex, color: new THREE.Color(0x77ff44),
         transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
       });
       const pop = new THREE.Sprite(pMat);
-      pop.scale.setScalar(0.1); pop.position.copy(toWorld(piece));
+      pop.scale.setScalar(0.1); pop.position.copy(basePos[i]); // exact piece centre, not tile origin
       scene.add(pop); pops.push(pop); popMats.push(pMat);
     }
 
@@ -2103,7 +2104,7 @@ export class View {
     this.scene.add(flash);
 
     const scene = this.scene;
-    const SHAKE_DUR = 0.35, FLASH_DUR = 0.18, HOLD_DUR = 0.85, ARRIVE_DUR = 0.45;
+    const SHAKE_DUR = 0.35, FLASH_DUR = 0.18, HOLD_DUR = 1.7, ARRIVE_DUR = 0.45;
     let phase: "shake" | "flash_out" | "hold" | "flash_in" | "arrive" = "shake";
     let t = 0;
     onAudio("teleport_charge");

@@ -206,6 +206,18 @@ export class AudioManager {
     this.lobbyAudio = null;
   }
 
+  fadeLobbyMusic(): void {
+    const a = this.lobbyAudio;
+    if (!a) return;
+    this.lobbyAudio = null; // detach so startLobbyMusic can restart cleanly
+    const startVol = a.volume || 0.03;
+    const iv = setInterval(() => {
+      const v = a.volume - startVol / 30; // ~1.5 s fade at 50 ms ticks
+      if (v <= 0.001) { a.pause(); clearInterval(iv); }
+      else a.volume = v;
+    }, 50);
+  }
+
   startIngameMusic(): void {
     this.stopIngameMusic();
     if (!INGAME_MUSIC_FILE) return;
