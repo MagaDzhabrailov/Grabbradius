@@ -82,6 +82,8 @@ export class View {
   private effects: { update(dt: number): boolean; dispose(): void }[] = [];
   private doubleTurnPieceId: string | null = null; // which piece last activated Double Turn
   private perfectCellTex: THREE.Texture | null = null;
+  private coinMatcap: THREE.MeshMatcapMaterial | null = null;
+  private tileMatcap: THREE.MeshMatcapMaterial | null = null;
 
   // Unit-height box with bottom anchored at y=0. Scale.y drives column height.
   private tileGeo = (() => {
@@ -109,24 +111,10 @@ export class View {
   private blockSignPool: THREE.Sprite[] = [];
 
   // shared piece geometry (a tiered metallic "reactor" housing + glowing lens)
-  private housingGeo = new THREE.LatheGeometry(
-    [
-      new THREE.Vector2(0.06, 0.0),
-      new THREE.Vector2(0.06, 0.13),
-      new THREE.Vector2(0.2, 0.13),
-      new THREE.Vector2(0.22, 0.17),
-      new THREE.Vector2(0.27, 0.17),
-      new THREE.Vector2(0.29, 0.12),
-      new THREE.Vector2(0.36, 0.12),
-      new THREE.Vector2(0.38, 0.07),
-      new THREE.Vector2(0.42, 0.07),
-      new THREE.Vector2(0.42, 0.0),
-    ],
-    56,
-  );
-  private coreGeo = new THREE.SphereGeometry(0.15, 28, 20);
-  private ringInGeo = new THREE.TorusGeometry(0.2, 0.028, 14, 56);
-  private ringOutGeo = new THREE.TorusGeometry(0.31, 0.02, 12, 64);
+  private housingGeo = new THREE.CylinderGeometry(0.44, 0.44, 0.10, 48);
+  private coreGeo = new THREE.CylinderGeometry(0.18, 0.18, 0.005, 48);
+  private ringInGeo = new THREE.TorusGeometry(0.105, 0.016, 6, 48);
+  private ringOutGeo = new THREE.TorusGeometry(0.15, 0.011, 6, 48);
 
   private w = 0;
   private h = 0;
@@ -285,6 +273,18 @@ export class View {
 
     // Adjust fog colour to match your skybox's horizon tone
     this.scene.fog = new THREE.Fog(new THREE.Color("#250b30"), 22, 64);
+
+    // Coin piece matcap — drop matcap-coin.png into client/public/ to use.
+    // Any 512×512 sphere-render PNG works; a neutral silver matcap is a good start.
+    new THREE.TextureLoader().load("/matcap-coin.png", (tex) => {
+      this.coinMatcap = new THREE.MeshMatcapMaterial({ matcap: tex });
+    });
+
+    // Tile matcap — drop matcap-tile.png into client/public/ to use.
+    // A clay/stone sphere-render PNG (512×512) gives the board a sculpted look.
+    new THREE.TextureLoader().load("/matcap-tile.png", (tex) => {
+      this.tileMatcap = new THREE.MeshMatcapMaterial({ matcap: tex });
+    });
   }
 
   private makeRing(color: number, radius: number, tube: number): THREE.Mesh {
@@ -372,24 +372,14 @@ export class View {
 
     for (let y = 0; y < state.height; y++) {
       for (let x = 0; x < state.width; x++) {
-        // Top face (index 2): soft, high-quality matte clay/silicone. Opaque
-        // MeshStandardMaterial — very rough, barely metallic — so it reads as a
-        // velvety solid that catches the studio light gently rather than reflecting it.
-        // Per-tile colour is finalised in syncTiles for each tile kind.
-        const topMat = new THREE.MeshStandardMaterial({
-          color: 0x9fb6cf,
-          metalness: 0.05,
-          roughness: 0.9,
-          envMapIntensity: 0.55,
-        });
-        // Side / bottom faces: the same matte material, just a darker shade of the
-        // top colour so the board unifies into one soft clay object (set in syncTiles).
-        const sideMat = new THREE.MeshStandardMaterial({
-          color: 0x5f7188,
-          metalness: 0.05,
-          roughness: 0.92,
-          envMapIntensity: 0.45,
-        });
+        // Top face (index 2): matcap if loaded, otherwise matte clay standard material.
+        const topMat = this.tileMatcap
+          ? this.tileMatcap.clone()
+          : new THREE.MeshStandardMaterial({ color: 0x9fb6cf, metalness: 0.05, roughness: 0.9, envMapIntensity: 0.55 });
+        // Side / bottom faces: same choice — matcap clone or darker standard clay.
+        const sideMat = this.tileMatcap
+          ? this.tileMatcap.clone()
+          : new THREE.MeshStandardMaterial({ color: 0x5f7188, metalness: 0.05, roughness: 0.92, envMapIntensity: 0.45 });
         // BoxGeometry group order: +x(0), -x(1), +y/top(2), -y/bottom(3), +z(4), -z(5)
         // — so the top face alone gets topMat, the rest get the darker sideMat.
         const mesh = new THREE.Mesh(this.tileGeo, [sideMat, sideMat, topMat, sideMat, sideMat, sideMat]);
@@ -436,37 +426,33 @@ export class View {
     for (const mesh of this.tileMeshes) {
       const { x, y } = mesh.userData as { x: number; y: number };
       const tile = state.tiles[y * state.width + x];
-      const { topMat, sideMat } = mesh.userData as { topMat: THREE.MeshStandardMaterial; sideMat: THREE.MeshStandardMaterial };
+      const { topMat, sideMat } = mesh.userData as { topMat: any; sideMat: any };
+      const topStd  = topMat  instanceof THREE.MeshStandardMaterial ? topMat  as THREE.MeshStandardMaterial : null;
+      const sideStd = sideMat instanceof THREE.MeshStandardMaterial ? sideMat as THREE.MeshStandardMaterial : null;
 
       if (tile.kind === TileKind.Hole) {
         topMat.color.set(0x0b1019);
-        topMat.emissive.set(0x000000);
-        topMat.emissiveIntensity = 0;
-        topMat.roughness = 0.95;
-        topMat.metalness = 0.05;
+        topStd?.emissive.set(0x000000);
+        if (topStd) { topStd.emissiveIntensity = 0; topStd.roughness = 0.95; topStd.metalness = 0.05; }
         sideMat.color.set(0x05080e);
-        sideMat.roughness = 0.97;
+        if (sideStd) sideStd.roughness = 0.97;
         // Sink the column so its top sits flush with the floor (y=0)
         mesh.scale.y = SLAB;
         mesh.position.y = -SLAB;
       } else if (tile.kind === TileKind.Scorched) {
         topMat.color.set(0x7a7060);   // ashy grey-brown — light enough to contrast with the obsidian rock
-        topMat.emissive.set(0x1a0800);
-        topMat.emissiveIntensity = 0.2;
-        topMat.roughness = 0.94;
-        topMat.metalness = 0.03;
+        topStd?.emissive.set(0x1a0800);
+        if (topStd) { topStd.emissiveIntensity = 0.2; topStd.roughness = 0.94; topStd.metalness = 0.03; }
         sideMat.color.set(0x3e3830);
-        sideMat.roughness = 0.96;
+        if (sideStd) sideStd.roughness = 0.96;
         mesh.scale.y = SLAB + tile.elevation * ELEV_STEP;
         mesh.position.y = 0;
       } else if (tile.kind === TileKind.Lava) {
         topMat.color.set(0xff5a2a);
-        topMat.emissive.set(0xff2200);
-        topMat.emissiveIntensity = 1.5;   // molten glow, still picked up by the bloom
-        topMat.roughness = 0.55;          // a touch glossier than the clay — wet magma
-        topMat.metalness = 0.0;
+        topStd?.emissive.set(0xff2200);
+        if (topStd) { topStd.emissiveIntensity = 1.5; topStd.roughness = 0.55; topStd.metalness = 0.0; }
         sideMat.color.set(0x2c0d03);
-        sideMat.roughness = 0.85;
+        if (sideStd) sideStd.roughness = 0.85;
         mesh.scale.y = SLAB + tile.elevation * ELEV_STEP;
         mesh.position.y = 0;
       } else {
@@ -474,10 +460,8 @@ export class View {
         // walls are simply scaled taller, trenches simply tinted a deep dark blue-grey.
         const elev = tile.elevation;
         const isTrench = elev <= ELEV_MIN;
-        topMat.emissive.set(0x000000);
-        topMat.emissiveIntensity = 0;
-        topMat.roughness = 0.9;
-        topMat.metalness = 0.05;
+        topStd?.emissive.set(0x000000);
+        if (topStd) { topStd.emissiveIntensity = 0; topStd.roughness = 0.9; topStd.metalness = 0.05; }
         if (isTrench) {
           topMat.color.set(0x222b3d); // deep dark blue-grey clay (recessed tiles)
         } else {
@@ -487,7 +471,7 @@ export class View {
         }
         // Unify the look: sides are the same hue as the top, just a darker shade.
         sideMat.color.copy(topMat.color).multiplyScalar(0.6);
-        sideMat.roughness = 0.92;
+        if (sideStd) sideStd.roughness = 0.92;
         mesh.scale.y = SLAB + elev * ELEV_STEP;
         mesh.position.y = 0;
       }
@@ -565,39 +549,38 @@ export class View {
   private createPiece(p: ClientPiece, color: THREE.Color): PieceView {
     const group = new THREE.Group();
 
-    // Anodized satin-metal housing — still metallic, but rougher than chrome so it
-    // gives a soft brushed sheen instead of a mirror ball, sitting harmoniously on the
-    // matte clay board. Lower env intensity keeps the reflections diffuse, not sharp.
-    const bodyMat = new THREE.MeshStandardMaterial({ color: 0x232a36, metalness: 0.85, roughness: 0.45, envMapIntensity: 1.1 });
+    // Coin body — matcap shading baked in, tinted via color below if matcap is loaded.
+    const bodyMat = this.coinMatcap
+      ? this.coinMatcap.clone()
+      : new THREE.MeshStandardMaterial({ color: 0x232a36, metalness: 0.85, roughness: 0.45, envMapIntensity: 1.1 });
     const body = new THREE.Mesh(this.housingGeo, bodyMat);
     body.receiveShadow = true;
     body.castShadow = true;
     group.add(body);
 
-    // Invisible flat disc that sits on top — the ACTUAL raycast target.
-    // LatheGeometry has no top cap so steep top-down rays miss it; this cap fixes it.
+    // Invisible flat disc — raycast target for the flat coin top.
     const hitbox = new THREE.Mesh(
       new THREE.CylinderGeometry(0.44, 0.44, 0.01, 16),
       new THREE.MeshBasicMaterial({ visible: false }),
     );
-    hitbox.position.y = 0.14;
+    hitbox.position.y = 0.055;
     group.add(hitbox);
 
-    // Glowing colored lens + concentric rings (the neon).
-    const glowMat = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: PIECE_GLOW, metalness: 0.3, roughness: 0.35 });
+    // Team-colored face disc + concentric rings (the neon).
+    const glowMat = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: PIECE_GLOW * 0.55, metalness: 0.3, roughness: 0.35 });
     const core = new THREE.Mesh(this.coreGeo, glowMat);
-    core.position.y = 0.12;
+    core.position.y = 0.053;
     const ringIn = new THREE.Mesh(this.ringInGeo, glowMat);
     ringIn.rotation.x = Math.PI / 2;
-    ringIn.position.y = 0.135;
+    ringIn.position.y = 0.056;
     const ringOut = new THREE.Mesh(this.ringOutGeo, glowMat);
     ringOut.rotation.x = Math.PI / 2;
-    ringOut.position.y = 0.115;
+    ringOut.position.y = 0.054;
     group.add(core, ringIn, ringOut);
 
-    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color, transparent: true, opacity: 0.28, depthWrite: false, blending: THREE.AdditiveBlending }));
-    halo.scale.setScalar(1.0);
-    halo.position.y = 0.14;
+    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color, transparent: true, opacity: 0.20, depthWrite: false, blending: THREE.AdditiveBlending }));
+    halo.scale.setScalar(0.9);
+    halo.position.y = 0.06;
     group.add(halo);
 
     // --- power-up cues (hidden until the flag is set) ---
@@ -1823,13 +1806,13 @@ export class View {
     const origPos = shakeMeshes.map((m) => m.position.clone());
 
     // Capture current tile material state so we can lerp smoothly to lava colors
-    type TM = { topMat: THREE.MeshStandardMaterial; sideMat: THREE.MeshStandardMaterial };
+    type TM = { topMat: any; sideMat: any };
     const tmData         = shakeMeshes.map((m) => m.userData as TM);
     const origTopCol     = tmData.map((d) => d.topMat.color.clone());
-    const origEmissive   = tmData.map((d) => d.topMat.emissive.clone());
-    const origEmissInt   = tmData.map((d) => d.topMat.emissiveIntensity);
-    const origRoughness  = tmData.map((d) => d.topMat.roughness);
-    const origOpacity    = tmData.map((d) => d.topMat.opacity);
+    const origEmissive   = tmData.map((d) => (d.topMat as THREE.MeshStandardMaterial).emissive?.clone() ?? new THREE.Color(0));
+    const origEmissInt   = tmData.map((d) => (d.topMat as THREE.MeshStandardMaterial).emissiveIntensity ?? 0);
+    const origRoughness  = tmData.map((d) => (d.topMat as THREE.MeshStandardMaterial).roughness ?? 0.9);
+    const origOpacity    = tmData.map((d) => d.topMat.opacity ?? 1);
     const origSideCol    = tmData.map((d) => d.sideMat.color.clone());
     const lavaTopCol     = new THREE.Color(0xff5a2a);
     const lavaEmissive   = new THREE.Color(0xff2200);
@@ -1889,10 +1872,13 @@ export class View {
         // Animate tile colors toward lava
         for (let i = 0; i < shakeMeshes.length; i++) {
           tmData[i].topMat.color.lerpColors(origTopCol[i], lavaTopCol, cpEase);
-          tmData[i].topMat.emissive.lerpColors(origEmissive[i], lavaEmissive, cpEase);
-          tmData[i].topMat.emissiveIntensity = origEmissInt[i]  + (1.3   - origEmissInt[i])  * cpEase;
-          tmData[i].topMat.roughness         = origRoughness[i] + (0.5   - origRoughness[i]) * cpEase;
-          tmData[i].topMat.opacity           = origOpacity[i]   + (0.92  - origOpacity[i])   * cpEase;
+          const topStd = tmData[i].topMat instanceof THREE.MeshStandardMaterial ? tmData[i].topMat as THREE.MeshStandardMaterial : null;
+          if (topStd) {
+            topStd.emissive.lerpColors(origEmissive[i], lavaEmissive, cpEase);
+            topStd.emissiveIntensity = origEmissInt[i]  + (1.3   - origEmissInt[i])  * cpEase;
+            topStd.roughness         = origRoughness[i] + (0.5   - origRoughness[i]) * cpEase;
+            topStd.opacity           = origOpacity[i]   + (0.92  - origOpacity[i])   * cpEase;
+          }
           tmData[i].sideMat.color.lerpColors(origSideCol[i], lavaSideCol, cpEase);
         }
 
