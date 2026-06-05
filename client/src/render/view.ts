@@ -3,13 +3,17 @@ import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
-import { TileKind, ELEV_MAX, ELEV_MIN } from "@quadradius/shared";
+import { TileKind, ELEV_MIN } from "@quadradius/shared";
 import type { ClientGameState, ClientPiece, GameEvent } from "@quadradius/shared";
 
-const TILE = 0.97;
+const TILE = 1.0; // tiles fill the whole cell so they sit flush/connected — clean grid
 const SLAB = 0.7;
 const ELEV_STEP = 0.25; // halved — walls/trenches stay visible from top-down angle
 const PIECE_LIFT = 0.02;
+// Emissive intensity for the team-coloured piece cores/rings. Kept deliberately low
+// so the bloom pass renders them as a faint coloured glow, never a blinding core that
+// clips to white. The bloom spreads this; it does not need a hot source to read.
+const PIECE_GLOW = 0.85;
 
 export interface Highlight {
   x: number;
@@ -74,13 +78,16 @@ export class View {
 
   // Unit-height box with bottom anchored at y=0. Scale.y drives column height.
   private tileGeo = (() => {
+    // Plain square box — clean flush tiles, no bevel. BoxGeometry's 6 face-groups let
+    // the top face and side walls take separate materials (top lighter, sides darker).
     const g = new THREE.BoxGeometry(TILE, 1, TILE);
-    g.translate(0, 0.5, 0);
+    g.translate(0, 0.5, 0); // anchor bottom at y=0 so scale.y drives column height
     return g;
   })();
   // Just the top-face square outline — placed at local y=1 (top of unit box) so it
   // tracks the column top correctly when the parent mesh is Y-scaled.
   private topEdgeGeo = (() => {
+    // Seam at the tile edge — defines the grid across the flush square tiles.
     const hh = TILE / 2;
     const yy = 1.001;
     const g = new THREE.BufferGeometry();
@@ -91,7 +98,6 @@ export class View {
   private starTex = makeStarTexture();
   private twoxTex = makeTwoxTexture();
   private blockSignTex = makeBlockSignTexture();
-  private wallScratchTex = makeWallScratchTexture();
 
   private blockSignPool: THREE.Sprite[] = [];
 
@@ -120,6 +126,11 @@ export class View {
   private state: ClientGameState | null = null;
   private clock = new THREE.Clock();
 
+  // Floating space-dust particle field (ambient depth around the board).
+  private dust: THREE.Points | null = null;
+  private dustVel = new Float32Array(0);
+  private dustBounds = new THREE.Vector3();
+
   constructor(private container: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -136,24 +147,41 @@ export class View {
 
     this.makeEnvironment();
 
-    this.scene.add(new THREE.AmbientLight(0x8099bb, 0.55));
-    const key = new THREE.DirectionalLight(0xffffff, 1.25);
-    key.position.set(5, 18, 7);
+    // Hemisphere fill tinted with nebula tones — cool blue "sky" from above, deep
+    // violet "ground" bounce from below — so shadow cores stay coloured, never black.
+    // (Most of the diffuse light is image-based via scene.environment.)
+    this.scene.add(new THREE.HemisphereLight(0x6a86b8, 0x1b1230, 0.85));
+
+    // Key light — softened for the matte aesthetic: low-intensity, warm, just enough
+    // to model the clay forms and lay a soft grounding shadow (the hemisphere fill does
+    // most of the lighting now).
+    const key = new THREE.DirectionalLight(0xfff1dd, 1.0);
+    key.position.set(6, 18, 7);
     key.castShadow = true;
-    key.shadow.mapSize.setScalar(1024);
+    key.shadow.mapSize.setScalar(2048);
     key.shadow.camera.near = 0.5;
     key.shadow.camera.far = 60;
-    key.shadow.camera.left = -14;
-    key.shadow.camera.right = 14;
-    key.shadow.camera.top = 14;
-    key.shadow.camera.bottom = -14;
-    key.shadow.bias = -0.001;
+    key.shadow.camera.left = -16;
+    key.shadow.camera.right = 16;
+    key.shadow.camera.top = 16;
+    key.shadow.camera.bottom = -16;
+    key.shadow.bias = -0.0006;
+    key.shadow.normalBias = 0.02;
+    key.shadow.radius = 4; // soft, slightly blurred penumbra that wraps the bevelled tiles
     this.scene.add(key);
-    const rim = new THREE.DirectionalLight(0x4a6cff, 0.5);
-    rim.position.set(-10, 6, -10);
-    this.scene.add(rim);
+
+    // Dual rim lights raking from behind: cyan on one flank, violet on the other,
+    // so the glass cube edges catch coloured highlights against the dark backdrop.
+    const rimCyan = new THREE.DirectionalLight(0x3fe6ff, 0.5);
+    rimCyan.position.set(-12, 5, -11);
+    this.scene.add(rimCyan);
+    const rimViolet = new THREE.DirectionalLight(0x9d6bff, 0.4);
+    rimViolet.position.set(12, 4, -12);
+    this.scene.add(rimViolet);
 
     this.scene.add(this.boardGroup);
+
+    this.makeParticles();
 
     this.selectionRing = this.makeRing(0x6ff0ff, 0.5, 0.05);
     this.selectionRing.visible = false;
@@ -180,9 +208,25 @@ export class View {
       this.scene.add(this.sharedSelectionOutline);
     }
 
-    this.composer = new EffectComposer(this.renderer);
+    // EffectComposer bypasses the canvas's built-in MSAA, so feed it a multisampled
+    // render target to bring smooth edges back. HalfFloat preserves the linear-HDR
+    // range the bloom + OutputPass pipeline relies on; samples:4 does the AA. The
+    // composer resizes (and keeps the sample count on) both its targets in resize().
+    const bufSize = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+    const renderTarget = new THREE.WebGLRenderTarget(bufSize.x, bufSize.y, {
+      type: THREE.HalfFloatType,
+      samples: 4,
+    });
+    this.composer = new EffectComposer(this.renderer, renderTarget);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.5, 0.5, 0.8);
+    // Cinematic bloom. RenderPass writes linear HDR into the composer target (tone
+    // mapping is deferred to OutputPass), so the threshold operates in linear space:
+    //  - threshold 0.5 sits above the nebula/horizon (~0.12 lin) but catches the
+    //    neon emitters (cores, halos, tile highlights) for a soft coloured bleed.
+    //  - moderate strength + wide radius spread that glow; because the emitters are
+    //    kept dim (PIECE_GLOW), it bleeds as colour rather than clipping to white —
+    //    a faint tangible glow, not a blinding blow-out.
+    this.bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.62, 0.85, 0.5);
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
 
@@ -217,11 +261,15 @@ export class View {
   // --- environment ----------------------------------------------------------
   private makeEnvironment(): void {
     const tex = makeSpaceCloudTexture();
+    // Same nebula drives BOTH the visible skybox and the IBL environment, so the
+    // glass refracts it and the chrome reflects it — they share one source of truth.
     this.scene.background = tex;
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromEquirectangular(tex).texture;
     pmrem.dispose();
-    this.scene.fog = new THREE.Fog(new THREE.Color("#16243e"), 26, 70);
+    // Deep-space fog tuned to the nebula's mid-blue so the far board edge dissolves
+    // into the backdrop instead of ending on a hard line.
+    this.scene.fog = new THREE.Fog(new THREE.Color("#0b1a30"), 22, 64);
   }
 
   private makeRing(color: number, radius: number, tube: number): THREE.Mesh {
@@ -231,6 +279,66 @@ export class View {
     );
     m.rotation.x = Math.PI / 2;
     return m;
+  }
+
+  // --- ambient particles ----------------------------------------------------
+  /** A slow drift of glowing space dust filling the volume around the board, to
+   *  give the deep-space backdrop parallax and life. Additive + soft sprite so the
+   *  motes read as light, not geometry; mostly cool with a few warm embers. */
+  private makeParticles(): void {
+    const COUNT = 460;
+    const HALF = 32, TOP = 24, BOT = -4;
+    const positions = new Float32Array(COUNT * 3);
+    const colors = new Float32Array(COUNT * 3);
+    this.dustVel = new Float32Array(COUNT * 3);
+    const cool = new THREE.Color(0x9fd4ff);
+    const warm = new THREE.Color(0xffcf9a);
+    const c = new THREE.Color();
+    for (let i = 0; i < COUNT; i++) {
+      positions[i * 3]     = (Math.random() * 2 - 1) * HALF;
+      positions[i * 3 + 1] = BOT + Math.random() * (TOP - BOT);
+      positions[i * 3 + 2] = (Math.random() * 2 - 1) * HALF;
+      this.dustVel[i * 3]     = (Math.random() - 0.5) * 0.28;
+      this.dustVel[i * 3 + 1] = 0.1 + Math.random() * 0.32; // gentle rise like embers
+      this.dustVel[i * 3 + 2] = (Math.random() - 0.5) * 0.28;
+      c.copy(Math.random() < 0.16 ? warm : cool).multiplyScalar(0.45 + Math.random() * 0.65);
+      colors[i * 3] = c.r; colors[i * 3 + 1] = c.g; colors[i * 3 + 2] = c.b;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+    const mat = new THREE.PointsMaterial({
+      size: 0.28,
+      map: this.glowTex,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.7,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      sizeAttenuation: true,
+    });
+    this.dust = new THREE.Points(geo, mat);
+    this.dust.renderOrder = -2; // additive, draw before the sorted glass tiles
+    this.dustBounds.set(HALF, TOP, HALF);
+    this.scene.add(this.dust);
+  }
+
+  /** Drift + wrap the dust motes inside their bounding volume. */
+  private updateDust(dt: number): void {
+    if (!this.dust) return;
+    const pos = this.dust.geometry.attributes.position as THREE.BufferAttribute;
+    const arr = pos.array as Float32Array;
+    const v = this.dustVel;
+    const { x: HX, y: TOP, z: HZ } = this.dustBounds;
+    for (let i = 0; i < arr.length; i += 3) {
+      arr[i]     += v[i] * dt;
+      arr[i + 1] += v[i + 1] * dt;
+      arr[i + 2] += v[i + 2] * dt;
+      if (arr[i + 1] > TOP) arr[i + 1] = -TOP * 0.2;            // rise then recycle low
+      if (arr[i] >  HX) arr[i] -= HX * 2; else if (arr[i] < -HX) arr[i] += HX * 2;
+      if (arr[i + 2] > HZ) arr[i + 2] -= HZ * 2; else if (arr[i + 2] < -HZ) arr[i + 2] += HZ * 2;
+    }
+    pos.needsUpdate = true;
   }
 
   // --- board build ----------------------------------------------------------
@@ -249,25 +357,26 @@ export class View {
 
     for (let y = 0; y < state.height; y++) {
       for (let x = 0; x < state.width; x++) {
-        // Top face (index 2): light glassy surface
-        const topMat = new THREE.MeshPhysicalMaterial({
-          color: 0x9fc4e8,
+        // Top face (index 2): soft, high-quality matte clay/silicone. Opaque
+        // MeshStandardMaterial — very rough, barely metallic — so it reads as a
+        // velvety solid that catches the studio light gently rather than reflecting it.
+        // Per-tile colour is finalised in syncTiles for each tile kind.
+        const topMat = new THREE.MeshStandardMaterial({
+          color: 0x9fb6cf,
           metalness: 0.05,
-          roughness: 0.12,
-          transparent: true,
-          opacity: 0.35,
-          envMapIntensity: 1.1,
-          depthWrite: false,
-          clearcoat: 0.7,
-          clearcoatRoughness: 0.1,
+          roughness: 0.9,
+          envMapIntensity: 0.55,
         });
-        // Side / bottom faces (indices 0,1,3,4,5): dark opaque column walls
+        // Side / bottom faces: the same matte material, just a darker shade of the
+        // top colour so the board unifies into one soft clay object (set in syncTiles).
         const sideMat = new THREE.MeshStandardMaterial({
-          color: 0x152235,
-          metalness: 0.18,
-          roughness: 0.88,
+          color: 0x5f7188,
+          metalness: 0.05,
+          roughness: 0.92,
+          envMapIntensity: 0.45,
         });
         // BoxGeometry group order: +x(0), -x(1), +y/top(2), -y/bottom(3), +z(4), -z(5)
+        // — so the top face alone gets topMat, the rest get the darker sideMat.
         const mesh = new THREE.Mesh(this.tileGeo, [sideMat, sideMat, topMat, sideMat, sideMat, sideMat]);
         mesh.position.set(this.worldX(x), 0, this.worldZ(y));
         mesh.scale.y = SLAB; // initial column height for elev=0
@@ -275,16 +384,12 @@ export class View {
         mesh.receiveShadow = true;
         mesh.castShadow = true;
 
-        // Invisible depth-mask (Z-Write fix): writes to the depth buffer before the
-        // transparent glass renders, so grid lines from tiles behind are occluded.
-        const depthMask = new THREE.Mesh(this.tileGeo, new THREE.MeshBasicMaterial({ colorWrite: false }));
-        depthMask.renderOrder = -1;
-        mesh.add(depthMask);
-
+        // Faint seam line on the tile edge — soft grid delineation that suits the matte
+        // board (subtler than the old bright neon grid line from the glass era).
         mesh.add(
           new THREE.LineLoop(
             this.topEdgeGeo,
-            new THREE.LineBasicMaterial({ color: 0xcfe6ff, transparent: true, opacity: 0.6, depthWrite: false }),
+            new THREE.LineBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.5, depthWrite: false }),
           ),
         );
         this.boardGroup.add(mesh);
@@ -315,15 +420,15 @@ export class View {
     for (const mesh of this.tileMeshes) {
       const { x, y } = mesh.userData as { x: number; y: number };
       const tile = state.tiles[y * state.width + x];
-      const { topMat, sideMat } = mesh.userData as { topMat: THREE.MeshPhysicalMaterial; sideMat: THREE.MeshStandardMaterial };
+      const { topMat, sideMat } = mesh.userData as { topMat: THREE.MeshStandardMaterial; sideMat: THREE.MeshStandardMaterial };
 
       if (tile.kind === TileKind.Hole) {
-        topMat.color.set(0x0a1420);
+        topMat.color.set(0x0b1019);
         topMat.emissive.set(0x000000);
         topMat.emissiveIntensity = 0;
-        topMat.roughness = 0.9;
-        topMat.opacity = 0.5;
-        sideMat.color.set(0x060c14);
+        topMat.roughness = 0.95;
+        topMat.metalness = 0.05;
+        sideMat.color.set(0x05080e);
         sideMat.roughness = 0.97;
         // Sink the column so its top sits flush with the floor (y=0)
         mesh.scale.y = SLAB;
@@ -331,60 +436,42 @@ export class View {
       } else if (tile.kind === TileKind.Scorched) {
         topMat.color.set(0x1a1008);
         topMat.emissive.set(0x220800);
-        topMat.emissiveIntensity = 0.4;
-        topMat.roughness = 0.85;
-        topMat.opacity = 0.75;
-        sideMat.color.set(0x100804);
-        sideMat.roughness = 0.97;
+        topMat.emissiveIntensity = 0.35;  // faint warm afterglow in the charred clay
+        topMat.roughness = 0.9;
+        topMat.metalness = 0.05;
+        sideMat.color.set(0x0c0703);
+        sideMat.roughness = 0.95;
         mesh.scale.y = SLAB + tile.elevation * ELEV_STEP;
         mesh.position.y = 0;
       } else if (tile.kind === TileKind.Lava) {
         topMat.color.set(0xff5a2a);
         topMat.emissive.set(0xff2200);
-        topMat.emissiveIntensity = 1.3;
-        topMat.roughness = 0.5;
-        topMat.opacity = 0.92;
-        sideMat.color.set(0x3d1205);
-        sideMat.roughness = 0.9;
+        topMat.emissiveIntensity = 1.5;   // molten glow, still picked up by the bloom
+        topMat.roughness = 0.55;          // a touch glossier than the clay — wet magma
+        topMat.metalness = 0.0;
+        sideMat.color.set(0x2c0d03);
+        sideMat.roughness = 0.85;
         mesh.scale.y = SLAB + tile.elevation * ELEV_STEP;
         mesh.position.y = 0;
       } else {
+        // Normal, wall (tallest) and trench (lowest) are ALL the same soft matte clay —
+        // walls are simply scaled taller, trenches simply tinted a deep dark blue-grey.
         const elev = tile.elevation;
-        const isWall = elev >= ELEV_MAX;
         const isTrench = elev <= ELEV_MIN;
-        // Wall tiles: dark scratched-glass top so their surface reads as thick barriers.
-        if (isWall) {
-          topMat.color.set(0x4a5f9a);
-          topMat.emissive.set(0x000000);
-          topMat.emissiveIntensity = 0;
-          topMat.roughness = 0.68;
-          topMat.metalness = 0.04;
-          topMat.opacity = 0.78;
-          sideMat.color.set(0x1e2840);
-          sideMat.roughness = 0.9;
-          if (topMat.map !== this.wallScratchTex) { topMat.map = this.wallScratchTex; topMat.needsUpdate = true; }
-        } else if (isTrench) {
-          topMat.color.set(0x182438);
-          topMat.emissive.set(0x000000);
-          topMat.emissiveIntensity = 0;
-          topMat.roughness = 0.45;
-          topMat.metalness = 0.1;
-          topMat.opacity = 0.55;
-          sideMat.color.set(0x0c1520);
-          sideMat.roughness = 0.95;
-          if (topMat.map) { topMat.map = null; topMat.needsUpdate = true; }
+        topMat.emissive.set(0x000000);
+        topMat.emissiveIntensity = 0;
+        topMat.roughness = 0.9;
+        topMat.metalness = 0.05;
+        if (isTrench) {
+          topMat.color.set(0x222b3d); // deep dark blue-grey clay (recessed tiles)
         } else {
+          // Tint brightens with elevation (elev -1..+2) so tall tiles read as light clay.
           const t = (elev + 2) / 4;
           topMat.color.copy(TINT_LOW).lerp(TINT_HIGH, 0.3 + t * 0.6);
-          topMat.emissive.set(0x000000);
-          topMat.emissiveIntensity = 0;
-          topMat.roughness = 0.12;
-          topMat.metalness = 0.05;
-          topMat.opacity = 0.35;
-          sideMat.color.set(0x152235);
-          sideMat.roughness = 0.88;
-          if (topMat.map) { topMat.map = null; topMat.needsUpdate = true; }
         }
+        // Unify the look: sides are the same hue as the top, just a darker shade.
+        sideMat.color.copy(topMat.color).multiplyScalar(0.6);
+        sideMat.roughness = 0.92;
         mesh.scale.y = SLAB + elev * ELEV_STEP;
         mesh.position.y = 0;
       }
@@ -462,8 +549,10 @@ export class View {
   private createPiece(p: ClientPiece, color: THREE.Color): PieceView {
     const group = new THREE.Group();
 
-    // Brushed-chrome housing — reflects the environment, no glow of its own.
-    const bodyMat = new THREE.MeshStandardMaterial({ color: 0xccd6e4, metalness: 0.95, roughness: 0.26, envMapIntensity: 1.5 });
+    // Anodized satin-metal housing — still metallic, but rougher than chrome so it
+    // gives a soft brushed sheen instead of a mirror ball, sitting harmoniously on the
+    // matte clay board. Lower env intensity keeps the reflections diffuse, not sharp.
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0x232a36, metalness: 0.85, roughness: 0.45, envMapIntensity: 1.1 });
     const body = new THREE.Mesh(this.housingGeo, bodyMat);
     body.receiveShadow = true;
     body.castShadow = true;
@@ -479,7 +568,7 @@ export class View {
     group.add(hitbox);
 
     // Glowing colored lens + concentric rings (the neon).
-    const glowMat = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 1.5, metalness: 0.3, roughness: 0.35 });
+    const glowMat = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: PIECE_GLOW, metalness: 0.3, roughness: 0.35 });
     const core = new THREE.Mesh(this.coreGeo, glowMat);
     core.position.y = 0.12;
     const ringIn = new THREE.Mesh(this.ringInGeo, glowMat);
@@ -490,8 +579,8 @@ export class View {
     ringOut.position.y = 0.115;
     group.add(core, ringIn, ringOut);
 
-    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color, transparent: true, opacity: 0.5, depthWrite: false, blending: THREE.AdditiveBlending }));
-    halo.scale.setScalar(1.2);
+    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color, transparent: true, opacity: 0.28, depthWrite: false, blending: THREE.AdditiveBlending }));
+    halo.scale.setScalar(1.0);
     halo.position.y = 0.14;
     group.add(halo);
 
@@ -524,7 +613,7 @@ export class View {
     const antenna = new THREE.Group();
     const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.013, 0.44, 8), new THREE.MeshStandardMaterial({ color: 0xb8c4d4, metalness: 0.9, roughness: 0.3 }));
     mast.position.y = 0.38;
-    const tip = new THREE.Mesh(new THREE.SphereGeometry(0.055, 12, 12), new THREE.MeshStandardMaterial({ color: 0x6fff9d, emissive: 0x3bff9d, emissiveIntensity: 3.5 }));
+    const tip = new THREE.Mesh(new THREE.SphereGeometry(0.055, 12, 12), new THREE.MeshStandardMaterial({ color: 0x6fff9d, emissive: 0x3bff9d, emissiveIntensity: 2.2 }));
     tip.position.y = 0.62;
     antenna.add(mast, tip);
     antenna.visible = false;
@@ -591,7 +680,7 @@ export class View {
     pv.disabled = !!p.disabled;
     pv.glowMat.color.copy(color);
     pv.glowMat.emissive.copy(color);
-    pv.glowMat.emissiveIntensity = p.disabled ? 0 : 1.5;
+    pv.glowMat.emissiveIntensity = p.disabled ? 0 : PIECE_GLOW;
     if (!p.disabled) pv.sparks.visible = false;
 
     // Own invisible pieces render translucent so you know they're hidden from foes.
@@ -787,6 +876,7 @@ export class View {
   private frame(): void {
     const dt = Math.min(this.clock.getDelta(), 0.05);
     const t = this.clock.elapsedTime;
+    this.updateDust(dt);
     for (const pv of this.pieceMeshes.values()) {
       pv.group.position.lerp(pv.target, 1 - Math.pow(0.0015, dt));
       pv.ringOut.rotation.z += dt * 0.5;
@@ -799,20 +889,9 @@ export class View {
     if (this.sharedSelectionOutline.visible) {
       (this.sharedSelectionOutline.material as THREE.LineBasicMaterial).opacity = 0.7 + Math.sin(t * 5) * 0.3;
     }
-    this.sortTransparentTiles();
     if (this.effects.length)
       this.effects = this.effects.filter((e) => { const a = e.update(dt); if (!a) e.dispose(); return a; });
     this.composer.render();
-  }
-
-  /** Assign renderOrder back-to-front each frame so transparent tile glass and grid
-   *  lines alpha-blend correctly when tiles are at different elevations. */
-  private sortTransparentTiles(): void {
-    const camPos = this.camera.position;
-    const sorted = this.tileMeshes
-      .map((m) => ({ m, dist: m.position.distanceToSquared(camPos) }))
-      .sort((a, b) => b.dist - a.dist); // descending: farthest first
-    sorted.forEach(({ m }, order) => { m.renderOrder = order; });
   }
 
   // --- Perfect Piece: Cell-face embossed tile + crackling team-color lightning --
@@ -1725,7 +1804,7 @@ export class View {
     const origPos = shakeMeshes.map((m) => m.position.clone());
 
     // Capture current tile material state so we can lerp smoothly to lava colors
-    type TM = { topMat: THREE.MeshPhysicalMaterial; sideMat: THREE.MeshStandardMaterial };
+    type TM = { topMat: THREE.MeshStandardMaterial; sideMat: THREE.MeshStandardMaterial };
     const tmData         = shakeMeshes.map((m) => m.userData as TM);
     const origTopCol     = tmData.map((d) => d.topMat.color.clone());
     const origEmissive   = tmData.map((d) => d.topMat.emissive.clone());
@@ -3377,32 +3456,63 @@ function makeSpaceCloudTexture(): THREE.Texture {
   canvas.height = ch;
   const ctx = canvas.getContext("2d")!;
 
+  // Deep-space vertical gradient: near-black zenith → cool blue horizon.
   const grad = ctx.createLinearGradient(0, 0, 0, ch);
-  grad.addColorStop(0, "#02030a");
-  grad.addColorStop(0.45, "#081428");
-  grad.addColorStop(0.65, "#13294a");
-  grad.addColorStop(0.82, "#274a6e");
-  grad.addColorStop(1, "#3f6485");
+  grad.addColorStop(0, "#01020a");
+  grad.addColorStop(0.4, "#070f24");
+  grad.addColorStop(0.62, "#102544");
+  grad.addColorStop(0.82, "#234360");
+  grad.addColorStop(1, "#3a607f");
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, cw, ch);
 
-  ctx.fillStyle = "#ffffff";
-  for (let i = 0; i < 600; i++) {
-    const y = Math.random() * ch * 0.5;
-    ctx.globalAlpha = 0.25 + Math.random() * 0.55;
+  // Coloured nebula clouds, screen-blended ("lighter") so they add glow without
+  // washing out the dark base. Gives the glass refraction and chrome reflections
+  // real colour variation to play with — violet, cyan-blue, a touch of magenta.
+  ctx.globalCompositeOperation = "lighter";
+  const nebula: { c: string; n: number }[] = [
+    { c: "120,90,210", n: 11 }, // violet
+    { c: "40,150,210", n: 11 }, // cyan-blue
+    { c: "200,70,150", n: 6 },  // magenta
+  ];
+  for (const { c, n } of nebula) {
+    for (let i = 0; i < n; i++) {
+      const x = Math.random() * cw;
+      const y = ch * 0.22 + Math.random() * ch * 0.72;
+      const r = 70 + Math.random() * 200;
+      const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+      g.addColorStop(0, `rgba(${c},${0.05 + Math.random() * 0.1})`);
+      g.addColorStop(1, `rgba(${c},0)`);
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.globalCompositeOperation = "source-over";
+
+  // Star field — most faint, a rare few bright hot stars the bloom will catch.
+  for (let i = 0; i < 900; i++) {
+    const x = Math.random() * cw;
+    const y = Math.random() * ch * 0.72;
+    const bright = Math.random();
+    const r = bright > 0.97 ? 1.3 + Math.random() * 1.1 : Math.random() * 0.9;
+    ctx.globalAlpha = 0.2 + bright * 0.7;
+    ctx.fillStyle = bright > 0.93 ? "#dbeeff" : "#ffffff";
     ctx.beginPath();
-    ctx.arc(Math.random() * cw, y, Math.random() * 1.0, 0, Math.PI * 2);
+    ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.globalAlpha = 1;
 
-  for (let i = 0; i < 45; i++) {
+  // Soft low-horizon haze for atmospheric depth.
+  for (let i = 0; i < 40; i++) {
     const x = Math.random() * cw;
-    const y = ch * 0.62 + Math.random() * ch * 0.38;
-    const r = 40 + Math.random() * 130;
+    const y = ch * 0.64 + Math.random() * ch * 0.36;
+    const r = 50 + Math.random() * 150;
     const g = ctx.createRadialGradient(x, y, 0, x, y, r);
-    g.addColorStop(0, "rgba(180,205,235,0.33)");
-    g.addColorStop(1, "rgba(180,205,235,0)");
+    g.addColorStop(0, "rgba(170,200,235,0.22)");
+    g.addColorStop(1, "rgba(170,200,235,0)");
     ctx.fillStyle = g;
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
@@ -3413,46 +3523,4 @@ function makeSpaceCloudTexture(): THREE.Texture {
   tex.mapping = THREE.EquirectangularReflectionMapping;
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
-}
-
-// Dark scratched-glass texture for wall tiles (applied as a colour map on elevated faces).
-function makeWallScratchTexture(): THREE.Texture {
-  const s = 256;
-  const c = document.createElement("canvas");
-  c.width = c.height = s;
-  const ctx = c.getContext("2d")!;
-
-  // Dark blue-grey base (the glass is tinted darker at ELEV_MAX)
-  ctx.fillStyle = "rgba(28, 40, 72, 1)";
-  ctx.fillRect(0, 0, s, s);
-
-  // Subtle internal imperfections (small bubbles / inclusions)
-  for (let i = 0; i < 55; i++) {
-    const x = Math.random() * s;
-    const y = Math.random() * s;
-    const r = 1 + Math.random() * 5;
-    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
-    g.addColorStop(0, `rgba(160, 190, 255, ${0.18 + Math.random() * 0.22})`);
-    g.addColorStop(1, "rgba(160, 190, 255, 0)");
-    ctx.fillStyle = g;
-    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
-  }
-
-  // Random surface scratches (thin lighter lines)
-  for (let i = 0; i < 30; i++) {
-    const x1 = Math.random() * s;
-    const y1 = Math.random() * s;
-    const len = 6 + Math.random() * 45;
-    const a = Math.random() * Math.PI * 2;
-    ctx.strokeStyle = `rgba(170, 200, 255, ${0.18 + Math.random() * 0.28})`;
-    ctx.lineWidth = 0.4 + Math.random() * 1.2;
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x1 + Math.cos(a) * len, y1 + Math.sin(a) * len);
-    ctx.stroke();
-  }
-
-  const wtex = new THREE.CanvasTexture(c);
-  wtex.colorSpace = THREE.SRGBColorSpace;
-  return wtex;
 }
