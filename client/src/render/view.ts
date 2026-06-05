@@ -267,16 +267,24 @@ export class View {
 
   // --- environment ----------------------------------------------------------
   private makeEnvironment(): void {
-    const tex = makeSpaceCloudTexture();
-    // Same nebula drives BOTH the visible skybox and the IBL environment, so the
-    // glass refracts it and the chrome reflects it — they share one source of truth.
-    this.scene.background = tex;
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromEquirectangular(tex).texture;
-    pmrem.dispose();
-    // Deep-space fog tuned to the nebula's mid-blue so the far board edge dissolves
-    // into the backdrop instead of ending on a hard line.
-    this.scene.fog = new THREE.Fog(new THREE.Color("#0b1a30"), 22, 64);
+    const cube = new THREE.CubeTextureLoader()
+      .setPath("/skybox/")
+      .load(["px.png", "nx.png", "py.png", "ny.png", "pz.png", "nz.png"]);
+
+    this.scene.background = cube;
+    this.scene.environment = cube; // drives reflections on metallic pieces
+
+    // Rotate the skybox — tweak these angles until it looks right.
+    // Y rotates left/right (spin), X tilts forward/back, Z rolls.
+    this.scene.backgroundRotation.set(
+      Math.PI / 2,  // X: +PI/2 tilts "up" into view — start here if it's looking down
+      Math.PI,            // Y: spin left/right
+      10             // Z: roll
+    );
+
+
+    // Adjust fog colour to match your skybox's horizon tone
+    this.scene.fog = new THREE.Fog(new THREE.Color("#250b30"), 22, 64);
   }
 
   private makeRing(color: number, radius: number, tube: number): THREE.Mesh {
