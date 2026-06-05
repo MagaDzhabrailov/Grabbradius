@@ -1,132 +1,193 @@
-// Lightweight WebAudio cue synth — no asset files required, so it works out of
-// the box. Set file paths below to override any cue with your own audio files.
+// Procedural Web Audio SFX engine + music playback.
+//
+// Sound effects are SYNTHESISED live (no asset files), which is what makes them
+// modular & adaptive: every power's cinematic drives a distinct, layered sound for
+// each phase (seek → lock → explode, deploy → aim → fire → hit, …), and adaptive
+// params (pitch rising per locked target, per-hit crackle, etc.) are computed at
+// play time. See `cue()` for the full taxonomy.
+//
+// You can still override ANY cue with your own audio file: add an entry to
+// SOUND_FILES (game cues) or POWER_SOUNDS (power casts) below and that file wins
+// over the synth. The custom files shipped in /public/sfx remain on disk for that.
+//
+// MUSIC (lobby loop + Perfect-Piece theme) is untouched — those are real files.
 
 // ---------------------------------------------------------------------------
-// MUSIC
-// Place files in client/public/ and reference them from the root, e.g.
-//   client/public/music/lobby.mp3  →  "/music/lobby.mp3"
+// MUSIC — themes. Place files in client/public/ (referenced from root).
 // ---------------------------------------------------------------------------
-export let LOBBY_MUSIC_FILE  = "/music/theme.mp3"; // lobby background loop
-export let INGAME_MUSIC_FILE = "";                  // in-game background loop
-export let PIECE_THEME_FILE  = "/music/perfect_theme.mp3"; // placeholder: plays while a Perfect Piece is selected
+export let LOBBY_MUSIC_FILE  = "/music/theme.mp3";          // lobby background loop
+export let INGAME_MUSIC_FILE = "";                          // in-game background loop
+export let PIECE_THEME_FILE  = "/music/perfect_theme.mp3";  // plays while a Perfect Piece is selected
 
 // ---------------------------------------------------------------------------
-// SOUND EFFECTS
-// Each key maps to a cue name. Set a path to override the built-in synth tone.
-// Leave a key commented out (or set to "") to use the synth fallback.
+// FILE OVERRIDES (optional). The engine synthesises every sound by default.
+// To use your OWN file instead: 1) drop it in client/public/sfx/  2) map the
+// sound's NAME to its path here. The file then wins over the synth for that name.
+//
+// The name is the same string the engine plays. Every key in the SYNTH table at
+// the bottom of this file is a valid name. The three groups:
+//
+//   • Game cues:    select, move, capture, orb, orbSpawn, turn, error, win, lose
+//   • Power phases: kamikaze_explode, kamikaze_connect, sniper_fire, bomb_land,
+//                   acid_pop, teleport_out, emp_discharge, lava_erupt, … (this is
+//                   where a cinematic power's real sounds live — override HERE,
+//                   one entry per phase, NOT via POWER_SOUNDS).
+//   • Pickups:      pickup_jumpproof, pickup_climb, pickup_diagonal, pickup_grow,
+//                   perfect_form
+//
+// A static file can't react to adaptive params (per-arc pitch, per-hit pan); it
+// just plays as-is each time its phase fires. That's fine — it's the trade-off.
 // ---------------------------------------------------------------------------
+/** The core, non-power game cues (kept as a type for call-site safety in main.ts). */
 export type Cue =
-  | "select"    // piece selected
-  | "move"      // piece moved
-  | "capture"   // piece captured / killed
-  | "orb"       // orb collected
-  | "orbSpawn"  // orbs appear on the board
-  | "power"     // generic power activation (fallback)
-  | "turn"      // your turn starts
-  | "error"     // illegal action / server error
-  | "win"       // game won
-  | "raiseTile" // Raise / Lower Tile (raise)
-  | "lowerTile" // Raise / Lower Tile (lower)
-  | "wall"      // Wall power
-  | "trench";   // Trench power
+  | "select" | "move" | "capture" | "orb" | "orbSpawn"
+  | "power" | "turn" | "error" | "win" | "lose";
 
-export const SOUND_FILES: Partial<Record<Cue, string>> = {
-  // select:    "/sfx/select.mp3",
-  // move:      "/sfx/move.mp3",
-  capture:   "/sfx/capture.wav",
-  orb:       "/sfx/orb.wav",
-  orbSpawn:  "/sfx/orb_spawn.wav",
-  // power:     "/sfx/power.mp3",
-  // turn:      "/sfx/turn.mp3",
-  error:     "/sfx/error.mp3",
-  // win:       "/sfx/win.mp3",
-  // raiseTile: "/sfx/raise.mp3",
-  // lowerTile: "/sfx/lower.mp3",
-  wall:      "/sfx/wall.mp3",
-  // trench:    "/sfx/trench.mp3",
+export const SOUND_FILES: Record<string, string> = {
+  // ---- Game cues (always fire regardless of power) -------------------------
+  // select:               "/sfx/select.wav",
+  // move:                 "/sfx/move.wav",
+  // capture:              "/sfx/capture.wav",
+  // orb:                  "/sfx/orb.wav",
+  // orbSpawn:             "/sfx/orb_spawn.wav",
+  // turn:                 "/sfx/turn.wav",
+  // error:                "/sfx/error.wav",
+  // win:                  "/sfx/win.wav",
+  // lose:                 "/sfx/lose.wav",
+
+  // ---- Permanent pickup sounds (fire when a power-up plate is collected) ---
+  // pickup_jumpproof:     "/sfx/pickup_jumpproof.wav",    // Jump-Proof armour slam
+  // pickup_climb:         "/sfx/pickup_climb.wav",        // Climb Tile booster ignition
+  // pickup_diagonal:      "/sfx/pickup_diagonal.wav",     // Diagonal Move lens arpeggio
+  // pickup_grow:          "/sfx/pickup_grow.wav",         // Grow Quadradius swell
+  // perfect_form:         "/sfx/perfect_form.wav",        // piece becomes a Perfect Piece
+
+  // ---- Kamikaze (cinematic phases) -----------------------------------------
+  // kamikaze_charge:      "/sfx/powers/kamikaze_charge.wav",   // seeking charge-up
+  // kamikaze_connect:     "/sfx/powers/kamikaze_connect.wav",  // each arc locking on (adaptive pitch)
+  // kamikaze_explode:     "/sfx/powers/kamikaze_explode.wav",  // final detonation
+
+  // ---- Cluster Bomb (cinematic phases) -------------------------------------
+  // bomb_drop:            "/sfx/powers/bomb_drop.wav",         // each bomb whistling down
+  // bomb_land:            "/sfx/powers/bomb_land.wav",         // each bomb detonation
+
+  // ---- Acidic Blast (cinematic phases) -------------------------------------
+  // acid_sizzle:          "/sfx/powers/acid_sizzle.wav",       // bubbling bath texture
+  // acid_pop:             "/sfx/powers/acid_pop.wav",          // final gooey pop
+
+  // ---- Lava (cinematic phases) ---------------------------------------------
+  // lava_erupt:           "/sfx/powers/lava_erupt.wav",        // magma eruption texture
+  // lava_consume:         "/sfx/powers/lava_consume.wav",      // piece sinking in
+  // lava_burn:            "/sfx/powers/lava_burn.wav",         // walk-in death on turn start
+
+  // ---- Teleport (cinematic phases) -----------------------------------------
+  // teleport_charge:      "/sfx/powers/teleport_charge.wav",   // warp windup warble
+  // teleport_out:         "/sfx/powers/teleport_out.wav",      // vanish sweep up
+  // teleport_in:          "/sfx/powers/teleport_in.wav",       // materialise sweep down
+
+  // ---- Sniper Sight (cinematic phases) -------------------------------------
+  // sniper_deploy:        "/sfx/powers/sniper_deploy.wav",     // scope servo deploy
+  // sniper_lock:          "/sfx/powers/sniper_lock.wav",       // target lock double-beep
+  // sniper_fire:          "/sfx/powers/sniper_fire.wav",       // rifle crack
+  // sniper_hit:           "/sfx/powers/sniper_hit.wav",        // impact thud + ricochet
+
+  // ---- Tectonic Shift (cinematic) ------------------------------------------
+  // tectonic_rumble:      "/sfx/powers/tectonic_rumble.wav",   // seismic rumble
+
+  // ---- Multiply (cinematic phases) -----------------------------------------
+  // multiply_split:       "/sfx/powers/multiply_split.wav",    // mitosis split ping
+  // multiply_land:        "/sfx/powers/multiply_land.wav",     // clone landing plop
+
+  // ---- Refurb (cinematic) --------------------------------------------------
+  // refurb_clean:         "/sfx/powers/refurb_clean.wav",      // cleanse sweep + shimmer chord
+
+  // ---- Beneficiary (cinematic phases) --------------------------------------
+  // beneficiary_gather:   "/sfx/powers/beneficiary_gather.wav", // gathering hum
+  // beneficiary_charge:   "/sfx/powers/beneficiary_charge.wav", // charging throb
+  // beneficiary_crash:    "/sfx/powers/beneficiary_crash.wav",  // spirit-bomb impact
+
+  // ---- EMP Shock (cinematic phases) ----------------------------------------
+  // emp_discharge:        "/sfx/powers/emp_discharge.wav",     // initial discharge zap
+  // emp_hit:              "/sfx/powers/emp_hit.wav",           // per-target crackle (adaptive pan)
+
+  // ---- Recruit (cinematic phases) ------------------------------------------
+  // recruit_cast:         "/sfx/powers/recruit_cast.wav",      // cha-ching register
+  // recruit_convert:      "/sfx/powers/recruit_convert.wav",   // per-piece coin convert
+
+  // ---- Vortex (cast — non-cinematic) ----------------------------------------
+  // vortex_cast:          "/sfx/powers/vortex.wav",            // air-suction collapse
+
+  // ---- Shadow Step (cinematic phases) --------------------------------------
+  // shadow_dive:          "/sfx/powers/shadow_dive.wav",       // diving into shadow
+  // shadow_emerge:        "/sfx/powers/shadow_emerge.wav",     // emerging from shadow
+
+  // ---- Double Turn (cinematic) ---------------------------------------------
+  // double_turn:          "/sfx/powers/double_turn.wav",       // bright "again!" double-blip
+
+  // ---- Pilfer / Learn (cinematic phases) -----------------------------------
+  // drain_start:          "/sfx/powers/drain_start.wav",       // vacuum drain texture
+  // drain_absorb:         "/sfx/powers/drain_absorb.wav",      // absorb confirm sting
+
+  // ---- Orbic Rehash (cinematic phases) -------------------------------------
+  // orbic_gather:         "/sfx/powers/orbic_gather.wav",      // swirl gather
+  // orbic_scatter:        "/sfx/powers/orbic_scatter.wav",     // sparkle scatter arpeggio
 };
 
-// ---------------------------------------------------------------------------
-// POWER-SPECIFIC SOUNDS
-// Keys are power IDs (see shared/src/powers/types.ts).
-// Both exact IDs ("lava_row") and base IDs ("lava") are supported —
-// a base ID matches all orientations ("lava" → lava_row, lava_column, etc.).
-// Falls back to the "power" cue if not set.
-// ---------------------------------------------------------------------------
+// Overrides the one-shot "cast" stinger of a non-cinematic power, keyed by its
+// base id. These powers have NO cinematic — their entire sound is this single
+// cast stinger. Cinematic powers are voiced by their phase names above.
+// Non-cinematic powers: Wall, Trench, Moat, Spire, Collapse Zone, Fault Line,
+// Raise/Lower Tile, Scramble, Vortex, Switcheroo, Spyware, and any cinematic
+// power that fires with no valid target.
 export const POWER_SOUNDS: Partial<Record<string, string>> = {
-  "teleport":        "/sfx/powers/teleport.wav",
-  // "lava":            "/sfx/powers/lava.mp3",        // matches lava_row + lava_column
-  "emp_shock":       "/sfx/powers/emp_shock.wav",
-  "acidic_blast":    "/sfx/powers/acid.mp3",
-  "kamikaze":        "/sfx/powers/kamikaze.mp3",
-  // "climb_tile":      "/sfx/powers/climb.mp3",
-  // "diagonal_move":   "/sfx/powers/diagonal.mp3",
-  "jump_proof":      "/sfx/powers/jump_proof.wav",
-  // "grow_quadradius": "/sfx/powers/grow.mp3",
-  // "refurb":          "/sfx/powers/refurb.mp3",
-  // "fault_line":      "/sfx/powers/fault_line.mp3",
-  // "scramble":        "/sfx/powers/scramble.mp3",
-  // "spire":           "/sfx/powers/spire.mp3",
-  "moat":            "/sfx/powers/moat.wav",
-  // "tectonic_shift":  "/sfx/powers/tectonic.mp3",
-  // "collapse_zone":   "/sfx/powers/collapse.mp3",
-  // "sniper_sight":    "/sfx/powers/sniper.mp3",
-  "cluster_bomb":    "/sfx/powers/bomb.wav",
-  "shadow_step":     "/sfx/powers/shadow.mp3",
-  // "switcheroo":      "/sfx/powers/switcheroo.mp3",
-  // "vortex":          "/sfx/powers/vortex.mp3",
-  // "multiply":        "/sfx/powers/multiply.mp3",
-  // "spyware":         "/sfx/powers/spyware.mp3",
-  "recruit":         "/sfx/powers/recruit.mp3",
-  // "learn":           "/sfx/powers/learn.mp3",
-  // "pilfer":          "/sfx/powers/pilfer.mp3",
-  // "beneficiary":     "/sfx/powers/beneficiary.mp3",
-  // "double_turn":     "/sfx/powers/double_turn.mp3",
-  // "orbic_rehash":    "/sfx/powers/rehash.mp3",
+  // wall:             "/sfx/powers/wall.wav",
+  // trench:           "/sfx/powers/trench.wav",
+  // moat:             "/sfx/powers/moat.wav",
+  // spire:            "/sfx/powers/spire.wav",
+  // collapse_zone:    "/sfx/powers/collapse.wav",
+  // fault_line:       "/sfx/powers/fault_line.wav",
+  // raise_lower_tile: "/sfx/powers/raise_lower.wav",
+  // scramble:         "/sfx/powers/scramble.wav",
+  // vortex:           "/sfx/powers/vortex.wav",
+  // switcheroo:       "/sfx/powers/switcheroo.wav",
+  // spyware:          "/sfx/powers/spyware.wav",
 };
 
-// ---------------------------------------------------------------------------
-
-interface Tone {
-  freq: number;
-  type: OscillatorType;
-  dur: number;
-  to?: number;
+// Adaptive parameters passed alongside a cue so a single sound can react to
+// context (which target index of how many, intensity, duration of a phase, …).
+export interface CueInfo {
+  i?: number;          // index within a sequence (0-based) — drives pitch/pan
+  n?: number;          // total count in the sequence
+  dur?: number;        // intended duration for sustained textures (seconds)
+  intensity?: number;  // 0..1 generic magnitude
+  delta?: number;      // +1 / -1 directional flag (raise/lower, wall/trench)
 }
 
-const CUES: Record<Cue, Tone> = {
-  select:    { freq: 520,  type: "sine",     dur: 0.07 },
-  move:      { freq: 330,  type: "triangle", dur: 0.12, to: 440 },
-  capture:   { freq: 180,  type: "sawtooth", dur: 0.2,  to: 70 },
-  orb:       { freq: 660,  type: "sine",     dur: 0.18, to: 990 },
-  orbSpawn:  { freq: 523,  type: "triangle", dur: 0.5  }, // handled separately
-  power:     { freq: 240,  type: "square",   dur: 0.22, to: 520 },
-  turn:      { freq: 420,  type: "sine",     dur: 0.1  },
-  error:     { freq: 150,  type: "square",   dur: 0.16, to: 110 },
-  win:       { freq: 523,  type: "triangle", dur: 0.5,  to: 1046 },
-  raiseTile: { freq: 300,  type: "sine",     dur: 0.14, to: 520 },
-  lowerTile: { freq: 400,  type: "sine",     dur: 0.14, to: 220 },
-  wall:      { freq: 120,  type: "sawtooth", dur: 0.22, to: 80 },
-  trench:    { freq: 200,  type: "sawtooth", dur: 0.2,  to: 60 },
-};
+// ===========================================================================
 
 export class AudioManager {
   private ctx: AudioContext | null = null;
-  private files: Partial<Record<Cue, HTMLAudioElement>> = {};
+  private bus: GainNode | null = null;       // SFX master bus (pre-limiter)
+  private limiter: DynamicsCompressorNode | null = null;
+  private noiseBuf: AudioBuffer | null = null;
+  private files: Partial<Record<string, HTMLAudioElement>> = {};
+
+  // music
   private lobbyAudio:  HTMLAudioElement | null = null;
   private ingameAudio: HTMLAudioElement | null = null;
   private themeAudio:  HTMLAudioElement | null = null;
   private themeFade:   ReturnType<typeof setInterval> | null = null;
   private readonly themeVolume = 0.4;
+
   muted = false;
+  private readonly sfxVolume = 0.5;
 
   constructor() {
-    for (const [cue, url] of Object.entries(SOUND_FILES) as [Cue, string][]) {
-      if (url) this.setSoundFile(cue, url);
-    }
+    for (const [cue, url] of Object.entries(SOUND_FILES)) if (url) this.setSoundFile(cue, url);
+    for (const [id, url] of Object.entries(POWER_SOUNDS)) if (url) this.setSoundFile("power:" + id, url);
   }
 
-  // --- music ----------------------------------------------------------------
+  // --- music (UNCHANGED) ----------------------------------------------------
 
   startLobbyMusic(url?: string): void {
     if (this.lobbyAudio && !this.lobbyAudio.paused) return;
@@ -160,23 +221,19 @@ export class AudioManager {
     this.ingameAudio = null;
   }
 
-  // --- piece theme (plays while a piece is selected) ------------------------
-
-  /** Start the selected-piece theme, fading in from silence. No-op if already playing. */
   startPieceTheme(url?: string): void {
     if (this.muted) return;
     const src = url ?? PIECE_THEME_FILE;
     if (!src) return;
-    if (this.themeAudio && !this.themeAudio.paused) return; // already going
+    if (this.themeAudio && !this.themeAudio.paused) return;
     if (this.themeFade) { clearInterval(this.themeFade); this.themeFade = null; }
 
     const a = this.themeAudio ?? new Audio(src);
     a.loop = true;
     a.volume = 0;
     this.themeAudio = a;
-    void a.play().catch(() => {}); // opponent's autoplay may be blocked until they interact
+    void a.play().catch(() => {});
 
-    // Fade in to target volume over ~0.7s.
     const target = this.themeVolume;
     this.themeFade = setInterval(() => {
       if (!this.themeAudio) { this.clearThemeFade(); return; }
@@ -186,7 +243,6 @@ export class AudioManager {
     }, 50);
   }
 
-  /** Fade the piece theme out over ~1.2s, then stop it. */
   fadePieceTheme(): void {
     if (!this.themeAudio) return;
     if (this.themeFade) { clearInterval(this.themeFade); this.themeFade = null; }
@@ -210,19 +266,19 @@ export class AudioManager {
     if (this.themeFade) { clearInterval(this.themeFade); this.themeFade = null; }
   }
 
-  // --- sfx ------------------------------------------------------------------
+  // --- engine lifecycle -----------------------------------------------------
 
-  /** Override any cue with your own audio file (also see SOUND_FILES). */
-  setSoundFile(cue: Cue, url: string): void {
+  /** Override a cue with a file. Internal keys: a Cue name, or "power:<baseId>". */
+  setSoundFile(key: string, url: string): void {
     const a = new Audio(url);
     a.preload = "auto";
-    this.files[cue] = a;
+    this.files[key] = a;
   }
 
-  /** Must be called from a user gesture (browsers block audio otherwise). */
+  /** Must run from a user gesture so the AudioContext is allowed to start. */
   resume(): void {
-    if (!this.ctx) this.ctx = new AudioContext();
-    if (this.ctx.state === "suspended") void this.ctx.resume();
+    this.ensureCtx();
+    if (this.ctx && this.ctx.state === "suspended") void this.ctx.resume();
   }
 
   toggleMute(): boolean {
@@ -230,84 +286,465 @@ export class AudioManager {
     return this.muted;
   }
 
-  play(cue: Cue): void {
-    if (this.muted) return;
-    const file = this.files[cue];
-    if (file) {
-      const node = file.cloneNode() as HTMLAudioElement;
-      node.volume = 0.55;
-      void node.play().catch(() => {});
-      return;
+  private ensureCtx(): AudioContext | null {
+    if (this.ctx) return this.ctx;
+    try {
+      const ctx = new AudioContext();
+      const bus = ctx.createGain();
+      bus.gain.value = this.sfxVolume;
+      // Brick-wall-ish limiter so stacked phase layers never clip harshly.
+      const lim = ctx.createDynamicsCompressor();
+      lim.threshold.value = -8;
+      lim.knee.value = 6;
+      lim.ratio.value = 12;
+      lim.attack.value = 0.003;
+      lim.release.value = 0.12;
+      bus.connect(lim).connect(ctx.destination);
+      // One shared white-noise buffer (1s) reused by every noise-based voice.
+      const buf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+      this.ctx = ctx; this.bus = bus; this.limiter = lim; this.noiseBuf = buf;
+    } catch {
+      this.ctx = null;
     }
-    if (!this.ctx) return;
-    if (cue === "orbSpawn") { this.playOrbSpawn(); return; }
-    this.playSynth(CUES[cue]);
+    return this.ctx;
   }
 
-  /** Play a power sound by its ID, falling back to the generic "power" cue. */
+  // --- public play surface --------------------------------------------------
+
+  /** Back-compat shim — play a named game cue. */
+  play(cue: Cue): void { this.cue(cue); }
+
+  /**
+   * Play any sound by name. Game cues (select/move/…), power-phase events fired
+   * from the view's cinematics (kamikaze_connect, sniper_fire, …) and pickup
+   * stingers all route through here. `info` carries adaptive params.
+   */
+  cue(name: string, info: CueInfo = {}): void {
+    if (this.muted) return;
+    // File override (game cue name)?
+    const f = this.files[name];
+    if (f) { this.playFile(f); return; }
+    if (!this.ensureCtx()) return;
+    void this.ctx!.resume?.();
+    const fn = SYNTH[name];
+    if (fn) fn(this, info);
+    else if (name !== "") SYNTH["power"]?.(this, info); // safe fallback
+  }
+
+  /** Immediate "cast" feedback the instant a power is activated. */
   playPower(powerId: string): void {
     if (this.muted) return;
-    // Check exact match first, then base ID (strip _row / _column / _radial).
     const base = powerId.replace(/_(row|column|radial)$/, "");
-    const url = POWER_SOUNDS[powerId] ?? POWER_SOUNDS[base];
-    if (url) {
-      const a = new Audio(url);
-      a.volume = 0.55;
-      void a.play().catch(() => {});
-      return;
-    }
-    // Specific synth tones for terrain powers.
-    if (base === "wall")              { this.play("wall");      return; }
-    if (base === "trench")            { this.play("trench");    return; }
-    if (base === "raise_lower_tile")  { this.play("raiseTile"); return; }
-    this.play("power");
+    const file = this.files["power:" + powerId] ?? this.files["power:" + base];
+    if (file) { this.playFile(file); return; }
+    if (!this.ensureCtx()) return;
+    void this.ctx!.resume?.();
+    const cast = POWER_CAST[base] ?? POWER_CAST[powerId] ?? "powerCast";
+    SYNTH[cast]?.(this, {});
   }
 
-  // --- internals ------------------------------------------------------------
+  private playFile(template: HTMLAudioElement): void {
+    const node = template.cloneNode() as HTMLAudioElement;
+    node.volume = 0.55;
+    void node.play().catch(() => {});
+  }
 
-  private playSynth(t: Tone): void {
+  // --- synthesis primitives (used by the SYNTH table below) -----------------
+
+  private get t(): number { return this.ctx!.currentTime; }
+
+  /** A pitched voice with an exp attack/decay envelope; optional glide f→f2. */
+  tone(o: {
+    f: number; f2?: number; type?: OscillatorType; at?: number; dur: number;
+    gain?: number; attack?: number; hold?: number; curve?: "exp" | "lin"; detune?: number; pan?: number;
+  }): void {
     const ctx = this.ctx!;
-    const now = ctx.currentTime;
+    const t0 = this.t + (o.at ?? 0);
     const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = t.type;
-    osc.frequency.setValueAtTime(t.freq, now);
-    if (t.to) osc.frequency.exponentialRampToValueAtTime(t.to, now + t.dur);
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.exponentialRampToValueAtTime(0.18, now + 0.01);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + t.dur);
-    osc.connect(gain).connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + t.dur + 0.02);
+    osc.type = o.type ?? "sine";
+    if (o.detune) osc.detune.value = o.detune;
+    osc.frequency.setValueAtTime(Math.max(1, o.f), t0);
+    if (o.f2 !== undefined) {
+      if (o.curve === "lin") osc.frequency.linearRampToValueAtTime(o.f2, t0 + o.dur);
+      else osc.frequency.exponentialRampToValueAtTime(Math.max(1, o.f2), t0 + o.dur);
+    }
+    const g = ctx.createGain();
+    const peak = o.gain ?? 0.25;
+    const a = o.attack ?? 0.006;
+    const hold = o.hold ?? 0;
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(peak, t0 + a);
+    if (hold > 0) g.gain.setValueAtTime(peak, t0 + a + hold);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + o.dur);
+    this.connect(osc, g, o.pan);
+    osc.start(t0); osc.stop(t0 + o.dur + 0.03);
   }
 
-  private playOrbSpawn(): void {
+  /** A filtered-noise voice (impacts, whooshes, sizzles, rumbles). */
+  noise(o: {
+    dur: number; at?: number; type?: BiquadFilterType; f?: number; f2?: number; q?: number;
+    gain?: number; attack?: number; hold?: number; curve?: "exp" | "lin"; pan?: number;
+  }): void {
     const ctx = this.ctx!;
-    const now = ctx.currentTime;
-    const notes = [523, 659, 784, 1047, 1319];
-    notes.forEach((f, i) => {
-      const t0 = now + i * 0.07;
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = "triangle";
-      osc.frequency.setValueAtTime(f, t0);
-      g.gain.setValueAtTime(0.0001, t0);
-      g.gain.exponentialRampToValueAtTime(0.16, t0 + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.4);
-      osc.connect(g).connect(ctx.destination);
-      osc.start(t0);
-      osc.stop(t0 + 0.45);
-    });
-    const sweep = ctx.createOscillator();
-    const sg = ctx.createGain();
-    sweep.type = "sine";
-    sweep.frequency.setValueAtTime(900, now);
-    sweep.frequency.exponentialRampToValueAtTime(2400, now + 0.55);
-    sg.gain.setValueAtTime(0.0001, now);
-    sg.gain.exponentialRampToValueAtTime(0.09, now + 0.05);
-    sg.gain.exponentialRampToValueAtTime(0.0001, now + 0.65);
-    sweep.connect(sg).connect(ctx.destination);
-    sweep.start(now);
-    sweep.stop(now + 0.7);
+    const t0 = this.t + (o.at ?? 0);
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuf;
+    src.loop = true;
+    const filt = ctx.createBiquadFilter();
+    filt.type = o.type ?? "bandpass";
+    filt.frequency.setValueAtTime(Math.max(20, o.f ?? 1200), t0);
+    if (o.f2 !== undefined) {
+      if (o.curve === "lin") filt.frequency.linearRampToValueAtTime(o.f2, t0 + o.dur);
+      else filt.frequency.exponentialRampToValueAtTime(Math.max(20, o.f2), t0 + o.dur);
+    }
+    filt.Q.value = o.q ?? 1;
+    const g = ctx.createGain();
+    const peak = o.gain ?? 0.2;
+    const a = o.attack ?? 0.004;
+    const hold = o.hold ?? 0;
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(peak, t0 + a);
+    if (hold > 0) g.gain.setValueAtTime(peak, t0 + a + hold);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + o.dur);
+    src.connect(filt).connect(g);
+    this.connect(null, g, o.pan);
+    src.start(t0); src.stop(t0 + o.dur + 0.03);
+  }
+
+  /** Low body "thump" for impacts/explosions — a fast pitch-drop sine. */
+  thump(o: { f?: number; f2?: number; dur?: number; gain?: number; at?: number }): void {
+    this.tone({ f: o.f ?? 150, f2: o.f2 ?? 42, type: "sine", dur: o.dur ?? 0.5, gain: o.gain ?? 0.5, at: o.at, attack: 0.004 });
+  }
+
+  /** A short noise burst with a sub thump — generic explosion building block. */
+  boom(o: { at?: number; size?: number; color?: number } = {}): void {
+    const s = o.size ?? 1;
+    const c = o.color ?? 1; // >1 brighter
+    this.thump({ f: 170 * (1 / s) + 40, f2: 36, dur: 0.45 * s + 0.2, gain: 0.55, at: o.at });
+    this.noise({ at: o.at, dur: 0.5 * s + 0.15, type: "lowpass", f: 1800 * c, f2: 120, q: 0.7, gain: 0.4, attack: 0.002 });
+    this.noise({ at: (o.at ?? 0) + 0.01, dur: 0.18 * s, type: "highpass", f: 2600, gain: 0.18 }); // crack transient
+  }
+
+  /** Connect a voice (osc or pre-built node chain via `g`) to the bus, opt. panned. */
+  private connect(src: AudioNode | null, g: GainNode, pan?: number): void {
+    let tail: AudioNode = g;
+    if (src) src.connect(g);
+    if (pan !== undefined) {
+      const p = this.ctx!.createStereoPanner();
+      p.pan.value = Math.max(-1, Math.min(1, pan));
+      g.connect(p); tail = p;
+    }
+    tail.connect(this.bus!);
   }
 }
+
+// ===========================================================================
+// SOUND DESIGN — one entry per cue. `a` is the AudioManager (primitive access),
+// `info` carries adaptive params. Kept declarative so each sound reads as a recipe.
+// ===========================================================================
+
+type Synth = (a: AudioManager, info: CueInfo) => void;
+
+const SYNTH: Record<string, Synth> = {
+  // ---- core game cues ----------------------------------------------------
+  select: (a) => { a.tone({ f: 540, f2: 660, type: "sine", dur: 0.09, gain: 0.18, attack: 0.004 }); },
+  move:   (a) => {
+    a.tone({ f: 300, f2: 430, type: "triangle", dur: 0.11, gain: 0.16 });
+    a.noise({ dur: 0.06, type: "highpass", f: 3000, gain: 0.05 });
+  },
+  capture: (a) => { // a crunchy kill
+    a.thump({ f: 200, f2: 60, dur: 0.22, gain: 0.4 });
+    a.noise({ dur: 0.22, type: "lowpass", f: 2200, f2: 300, q: 0.8, gain: 0.3 });
+  },
+  orb: (a) => { // bright collected bell
+    a.tone({ f: 880, type: "sine", dur: 0.28, gain: 0.16 });
+    a.tone({ f: 1320, type: "sine", dur: 0.22, gain: 0.09 });
+    a.tone({ f: 1760, f2: 2400, type: "sine", dur: 0.16, gain: 0.05, at: 0.02 });
+  },
+  orbSpawn: (a) => { // ascending shimmer arpeggio + sweep
+    const notes = [523, 659, 784, 1047, 1319];
+    notes.forEach((f, i) => a.tone({ f, type: "triangle", dur: 0.42, gain: 0.1, at: i * 0.07 }));
+    a.tone({ f: 900, f2: 2400, type: "sine", dur: 0.6, gain: 0.06, at: 0.02 });
+  },
+  turn: (a) => { // soft "you're up" perfect-fifth chime
+    a.tone({ f: 440, type: "sine", dur: 0.14, gain: 0.14 });
+    a.tone({ f: 660, type: "sine", dur: 0.22, gain: 0.12, at: 0.08 });
+  },
+  error: (a) => {
+    a.tone({ f: 180, f2: 90, type: "square", dur: 0.18, gain: 0.16 });
+    a.tone({ f: 174, f2: 92, type: "sawtooth", dur: 0.18, gain: 0.08, detune: 30 });
+  },
+  win: (a) => { [523, 659, 784, 1047].forEach((f, i) => a.tone({ f, type: "triangle", dur: 0.5, gain: 0.16, at: i * 0.12 })); },
+  lose: (a) => { [392, 330, 262, 196].forEach((f, i) => a.tone({ f, type: "sawtooth", dur: 0.5, gain: 0.12, at: i * 0.14 })); },
+
+  // ---- generic power cast (fallback) -------------------------------------
+  power:     (a) => { a.tone({ f: 240, f2: 520, type: "square", dur: 0.22, gain: 0.14 }); },
+  powerCast: (a) => { // tasteful default "activate" — quick energise chirp
+    a.tone({ f: 320, f2: 720, type: "triangle", dur: 0.16, gain: 0.13 });
+    a.noise({ dur: 0.14, type: "highpass", f: 2000, f2: 5000, gain: 0.05, curve: "lin" });
+  },
+
+  // ---- Kamikaze: charge → seek (per arc, rising) → explode ----------------
+  kamikaze_charge: (a) => {
+    a.tone({ f: 90, f2: 240, type: "sawtooth", dur: 0.9, gain: 0.12, attack: 0.2 });
+    a.noise({ dur: 0.9, type: "bandpass", f: 400, f2: 1400, q: 6, gain: 0.06, curve: "lin" });
+  },
+  kamikaze_connect: (a, info) => { // each plasma arc locking on — pitch climbs with index
+    const i = info.i ?? 0, n = Math.max(1, info.n ?? 1);
+    const f = 620 + i * 130;
+    a.tone({ f, f2: f * 1.5, type: "square", dur: 0.13, gain: 0.12, attack: 0.002 });
+    a.tone({ f: f * 2, type: "sine", dur: 0.08, gain: 0.06 });
+    a.noise({ dur: 0.07, type: "highpass", f: 4000, gain: 0.04, pan: (i / n) * 1.4 - 0.7 });
+  },
+  kamikaze_explode: (a) => {
+    a.boom({ size: 1.5, color: 1.2 });
+    a.tone({ f: 1200, f2: 200, type: "sawtooth", dur: 0.5, gain: 0.12 }); // metallic shrapnel ring
+    a.noise({ at: 0.04, dur: 0.7, type: "lowpass", f: 900, f2: 80, q: 0.6, gain: 0.22 });
+  },
+
+  // ---- Cluster Bomb: arming cast → drop whistle → boom (×3) ---------------
+  bomb_drop: (a, info) => {
+    const i = info.i ?? 0;
+    a.tone({ f: 1700 - i * 120, f2: 260, type: "sine", dur: 0.95, gain: 0.07, attack: 0.05, pan: (i - 1) * 0.5 });
+  },
+  bomb_land: (a, info) => {
+    const i = info.i ?? 0;
+    a.boom({ size: 1.1 + i * 0.08, color: 1, at: 0 });
+  },
+
+  // ---- Acidic Blast: cast splorch → sizzle bath → gooey pop ---------------
+  acid_sizzle: (a, info) => { // sustained boiling texture for the bubble phase
+    const dur = Math.min(3.2, info.dur ?? 2.4);
+    a.noise({ dur, type: "bandpass", f: 1600, f2: 3200, q: 3, gain: 0.1, attack: 0.4, hold: dur * 0.4, curve: "lin" });
+    a.tone({ f: 70, f2: 130, type: "sawtooth", dur, gain: 0.05, attack: 0.5, hold: dur * 0.3 });
+  },
+  acid_pop: (a) => {
+    a.tone({ f: 520, f2: 120, type: "sine", dur: 0.3, gain: 0.2 }); // squelch down
+    a.noise({ dur: 0.35, type: "lowpass", f: 2600, f2: 500, q: 1.2, gain: 0.22 });
+  },
+
+  // ---- Lava ---------------------------------------------------------------
+  lava_erupt: (a, info) => {
+    const dur = Math.min(2.6, info.dur ?? 2.1);
+    a.noise({ dur, type: "lowpass", f: 220, f2: 90, q: 1, gain: 0.22, attack: 0.25, hold: dur * 0.4 }); // magma rumble
+    a.tone({ f: 46, type: "sine", dur, gain: 0.18, attack: 0.3, hold: dur * 0.4 });
+    a.noise({ dur: dur * 0.8, type: "bandpass", f: 600, f2: 1500, q: 4, gain: 0.05, curve: "lin" }); // bubbling
+  },
+  lava_consume: (a) => { // a piece sinking into the magma — hot hiss
+    a.noise({ dur: 0.6, type: "highpass", f: 1800, f2: 600, q: 0.7, gain: 0.14 });
+    a.tone({ f: 300, f2: 70, type: "sine", dur: 0.5, gain: 0.12 });
+  },
+  lava_burn: (a) => { // walk-in death (turn start)
+    a.noise({ dur: 0.7, type: "lowpass", f: 700, f2: 120, q: 0.8, gain: 0.18 });
+    a.tone({ f: 260, f2: 60, type: "sine", dur: 0.55, gain: 0.14 });
+  },
+
+  // ---- Teleport: charge warble → out (up) → in (down) --------------------
+  teleport_charge: (a) => { a.tone({ f: 300, f2: 760, type: "sine", dur: 0.34, gain: 0.1, attack: 0.05 }); },
+  teleport_out: (a) => {
+    a.tone({ f: 400, f2: 2400, type: "sine", dur: 0.2, gain: 0.16 });
+    a.noise({ dur: 0.18, type: "bandpass", f: 1000, f2: 5000, q: 2, gain: 0.08, curve: "lin" });
+  },
+  teleport_in: (a) => {
+    a.tone({ f: 2200, f2: 360, type: "sine", dur: 0.24, gain: 0.16 });
+    a.tone({ f: 660, type: "triangle", dur: 0.18, gain: 0.08, at: 0.14 }); // materialise blip
+  },
+
+  // ---- Sniper: deploy servo → lock beeps → crack → impact ----------------
+  sniper_deploy: (a) => {
+    a.tone({ f: 120, f2: 520, type: "sawtooth", dur: 0.5, gain: 0.08 }); // servo whir up
+    a.noise({ dur: 0.5, type: "bandpass", f: 800, f2: 2000, q: 8, gain: 0.05, curve: "lin" });
+  },
+  sniper_lock: (a) => { [0, 0.13].forEach((dt) => a.tone({ f: 1500, type: "square", dur: 0.06, gain: 0.1, at: dt })); },
+  sniper_fire: (a) => { // sharp crack
+    a.noise({ dur: 0.09, type: "highpass", f: 3000, gain: 0.45, attack: 0.001 });
+    a.tone({ f: 320, f2: 80, type: "square", dur: 0.12, gain: 0.22 });
+  },
+  sniper_hit: (a) => {
+    a.thump({ f: 240, f2: 70, dur: 0.22, gain: 0.34 });
+    a.tone({ f: 1800, f2: 600, type: "sine", dur: 0.18, gain: 0.06 }); // ricochet ping
+  },
+
+  // ---- Tectonic Shift: long seismic rumble + final crash oomph ----------------
+  tectonic_rumble: (a) => {
+    a.noise({ dur: 1.4, type: "lowpass", f: 120, f2: 60, q: 1, gain: 0.26, attack: 0.3, hold: 0.5 });
+    a.tone({ f: 40, f2: 28, type: "sine", dur: 1.4, gain: 0.2, attack: 0.3, hold: 0.5 });
+    a.noise({ at: 0.5, dur: 0.2, type: "bandpass", f: 500, q: 3, gain: 0.08 }); // a rock crack mid-quake
+    a.thump({ f: 115, f2: 38, dur: 0.6, gain: 0.38, at: 1.25 }); // pieces landing after the shake
+    a.noise({ at: 1.2, dur: 0.45, type: "lowpass", f: 360, f2: 55, q: 0.8, gain: 0.16 }); // debris settling
+  },
+
+  // ---- Multiply: mitosis split → land plop --------------------------------
+  multiply_split: (a) => {
+    a.tone({ f: 700, f2: 1200, type: "sine", dur: 0.16, gain: 0.12 });
+    a.tone({ f: 600, f2: 360, type: "sine", dur: 0.2, gain: 0.1, at: 0.1 });
+  },
+  multiply_land: (a) => { a.tone({ f: 420, f2: 240, type: "triangle", dur: 0.14, gain: 0.12 }); },
+
+  // ---- Refurb: cleansing sweep + shimmer chord ----------------------------
+  refurb_clean: (a) => {
+    a.noise({ dur: 0.6, type: "highpass", f: 400, f2: 6000, q: 0.7, gain: 0.12, curve: "lin" });
+    [523, 784, 1047].forEach((f, i) => a.tone({ f, type: "sine", dur: 0.5, gain: 0.07, at: 0.05 + i * 0.04 }));
+  },
+
+  // ---- Beneficiary: ominous Spirit Bomb — energy pulled from the atmosphere ----
+  beneficiary_gather: (a) => {
+    // Deep, oppressive sub-bass thrum — raw energy slowly condensing
+    a.tone({ f: 32, type: "sine", dur: 2.5, gain: 0.3, attack: 0.8, hold: 1.0 });          // sub-bass fundamental
+    a.tone({ f: 48, f2: 36, type: "sine", dur: 2.5, gain: 0.14, attack: 0.9, hold: 0.8, detune: -14 }); // detuned lower layer
+    a.noise({ dur: 2.5, type: "lowpass", f: 90, f2: 45, q: 2, gain: 0.2, attack: 0.6, hold: 1.0 });   // atmospheric low rumble
+    a.tone({ f: 96, f2: 72, type: "sawtooth", dur: 2.0, gain: 0.07, attack: 0.7, hold: 0.5 });         // gritty harmonic presence
+  },
+  beneficiary_charge: (a) => {
+    // Rising pressure — energy compressing toward a single crushing point
+    a.tone({ f: 38, f2: 110, type: "sine", dur: 1.8, gain: 0.28, attack: 0.25, hold: 0.7 });
+    a.noise({ dur: 1.6, type: "lowpass", f: 110, f2: 220, q: 1.5, gain: 0.2, attack: 0.15, hold: 0.9, curve: "lin" });
+    a.tone({ f: 55, f2: 170, type: "square", dur: 0.9, gain: 0.1, attack: 0.35, hold: 0.3 }); // deep electrical pressure
+  },
+  beneficiary_crash: (a) => {
+    // Spirit Bomb lands — massive, bone-rattling, no brightness
+    a.boom({ size: 2.6, color: 0.25 });                                                          // huge dark explosion
+    a.noise({ dur: 1.3, type: "lowpass", f: 150, f2: 35, q: 1, gain: 0.3, attack: 0.0, hold: 0.4 }); // deep shockwave
+    a.tone({ f: 26, f2: 12, type: "sine", dur: 1.6, gain: 0.32, attack: 0.01, hold: 0.5 });     // bone-rattling sub-bass
+    a.tone({ f: 75, f2: 28, type: "sawtooth", dur: 0.9, gain: 0.14 });                          // crushing mass
+  },
+
+  // ---- EMP Shock: power-outage electrical surge + hard cut -------------------
+  emp_discharge: (a) => {
+    // Sharp zap burst → mains-frequency buzz → power cuts dead
+    a.noise({ dur: 0.05, type: "highpass", f: 7000, gain: 0.55, attack: 0.001 });           // initial crackle zap
+    a.noise({ at: 0.03, dur: 0.32, type: "bandpass", f: 2200, f2: 380, q: 8, gain: 0.24 }); // arcing electrical hiss
+    a.tone({ f: 120, type: "square", dur: 0.28, gain: 0.24, at: 0.04 });                    // 120 Hz mains hum
+    a.tone({ f: 240, type: "square", dur: 0.26, gain: 0.15, at: 0.04 });                    // 2nd harmonic
+    a.tone({ f: 360, type: "square", dur: 0.22, gain: 0.09, at: 0.04 });                    // 3rd harmonic
+    a.thump({ f: 95, f2: 22, dur: 0.5, gain: 0.32, at: 0.3 });                              // power cut thud
+  },
+  emp_hit: (a, info) => {
+    const i = info.i ?? 0, n = Math.max(1, info.n ?? 1);
+    a.noise({ dur: 0.12, type: "highpass", f: 4000, gain: 0.1, pan: (i / n) * 1.6 - 0.8 });
+    a.tone({ f: 900 + i * 60, f2: 1800, type: "square", dur: 0.07, gain: 0.06 });
+  },
+
+  // ---- Recruit: cash register cast → coin convert (per piece) -------------
+  recruit_cast: (a) => {
+    a.tone({ f: 988, type: "square", dur: 0.09, gain: 0.1 });
+    a.tone({ f: 1319, type: "square", dur: 0.16, gain: 0.1, at: 0.07 }); // cha-ching
+  },
+  recruit_convert: (a, info) => {
+    const i = info.i ?? 0;
+    a.tone({ f: 784 + i * 40, type: "sine", dur: 0.12, gain: 0.1 });
+    a.tone({ f: 1175 + i * 40, type: "sine", dur: 0.2, gain: 0.09, at: 0.06 });
+  },
+
+  // ---- Vortex: violent inward air suction ------------------------------------
+  vortex_cast: (a) => {
+    a.noise({ dur: 1.0, type: "highpass", f: 4000, f2: 160, q: 0.6, gain: 0.22, attack: 0.02, curve: "lin" }); // wind rushing inward — high to low
+    a.noise({ dur: 0.8, type: "bandpass", f: 1100, f2: 80, q: 1.3, gain: 0.16, attack: 0.06, curve: "lin" }); // lower suction layer
+    a.tone({ f: 300, f2: 50, type: "sawtooth", dur: 0.75, gain: 0.09 }); // turbulence pitch drop
+    a.thump({ f: 95, f2: 28, dur: 0.4, gain: 0.26, at: 0.7 }); // vacuum collapse at the end
+  },
+
+  // ---- Shadow Step: dive into shadow → emerge ----------------------------
+  shadow_dive: (a) => {
+    a.tone({ f: 420, f2: 70, type: "sine", dur: 0.4, gain: 0.16 });
+    a.noise({ dur: 0.4, type: "lowpass", f: 1400, f2: 200, q: 0.8, gain: 0.12 });
+  },
+  shadow_emerge: (a) => {
+    a.tone({ f: 90, f2: 360, type: "sine", dur: 0.4, gain: 0.14 });
+    a.noise({ dur: 0.4, type: "bandpass", f: 300, f2: 1600, q: 1.5, gain: 0.1, curve: "lin" });
+  },
+
+  // ---- Double Turn: bright "again!" double-blip --------------------------
+  double_turn: (a) => { a.tone({ f: 784, type: "triangle", dur: 0.1, gain: 0.14 }); a.tone({ f: 1175, type: "triangle", dur: 0.16, gain: 0.13, at: 0.09 }); },
+
+  // ---- Pilfer / Learn: vacuum drain → absorb confirm (was SILENT) ---------
+  drain_start: (a, info) => {
+    const dur = Math.min(2.2, info.dur ?? 1.7);
+    a.tone({ f: 760, f2: 180, type: "sawtooth", dur, gain: 0.09, attack: 0.1, hold: dur * 0.4 });
+    a.noise({ dur, type: "bandpass", f: 1800, f2: 400, q: 3, gain: 0.07, curve: "lin" });
+  },
+  drain_absorb: (a) => {
+    a.tone({ f: 300, f2: 720, type: "sine", dur: 0.22, gain: 0.14 });
+    a.tone({ f: 900, type: "sine", dur: 0.16, gain: 0.07, at: 0.05 });
+  },
+
+  // ---- Orbic Rehash: swirl gather → sparkle scatter (was SILENT) ----------
+  orbic_gather: (a) => {
+    a.tone({ f: 400, f2: 1100, type: "sine", dur: 0.9, gain: 0.09, attack: 0.1 });
+    a.noise({ dur: 0.9, type: "bandpass", f: 1200, f2: 3000, q: 4, gain: 0.05, curve: "lin" });
+  },
+  orbic_scatter: (a) => { [1319, 1047, 880, 659, 523].forEach((f, i) => a.tone({ f, type: "triangle", dur: 0.3, gain: 0.08, at: i * 0.05 })); },
+
+  // ---- Permanent power-up pickups (plate slam / booster / lens / antenna) -
+  pickup_jumpproof: (a) => { // armored slam
+    a.thump({ f: 200, f2: 80, dur: 0.3, gain: 0.3 });
+    a.tone({ f: 300, f2: 520, type: "square", dur: 0.2, gain: 0.1, at: 0.05 });
+  },
+  pickup_climb: (a) => { // booster ignition whoosh
+    a.noise({ dur: 0.4, type: "lowpass", f: 600, f2: 2400, q: 0.8, gain: 0.14, curve: "lin" });
+    a.tone({ f: 160, f2: 420, type: "sawtooth", dur: 0.35, gain: 0.1 });
+  },
+  pickup_diagonal: (a) => { [660, 880, 1100, 1320].forEach((f, i) => a.tone({ f, type: "sine", dur: 0.12, gain: 0.09, at: i * 0.05 })); },
+  pickup_grow: (a) => { a.tone({ f: 300, f2: 900, type: "triangle", dur: 0.45, gain: 0.13, attack: 0.02 }); },
+  perfect_form: (a) => { // becoming a Perfect Piece — a rising power chord
+    [262, 330, 392, 523].forEach((f, i) => a.tone({ f, type: "sawtooth", dur: 0.8, gain: 0.09, at: i * 0.06 }));
+    a.tone({ f: 80, f2: 160, type: "sine", dur: 0.8, gain: 0.16, attack: 0.05 });
+    a.noise({ dur: 0.7, type: "highpass", f: 1000, f2: 6000, gain: 0.07, curve: "lin" });
+  },
+};
+
+// Per-power "cast" stinger fired the instant a power is activated (base id → SYNTH key).
+// Cinematic powers get a light confirmation here; the detailed action lives in their phases.
+const POWER_CAST: Record<string, string> = {
+  // combat
+  kamikaze: "kamikaze_charge",
+  acidic_blast: "powerCast",
+  cluster_bomb: "powerCast",
+  sniper_sight: "sniper_deploy",
+  lava: "powerCast",
+  // mobility
+  teleport: "teleport_charge",
+  shadow_step: "powerCast",
+  switcheroo: "teleport_charge",
+  vortex: "vortex_cast",
+  scramble: "powerCast",
+  double_turn: "double_turn",
+  diagonal_move: "pickup_diagonal",
+  climb_tile: "pickup_climb",
+  // terrain
+  raise_lower_tile: "raise_lower",
+  wall: "wall_cast",
+  trench: "trench_cast",
+  moat: "moat_cast",
+  spire: "spire_cast",
+  fault_line: "trench_cast",
+  tectonic_shift: "tectonic_rumble",
+  collapse_zone: "collapse_cast",
+  // utility / network / synergy
+  emp_shock: "emp_discharge",
+  refurb: "refurb_clean",
+  spyware: "spyware_cast",
+  recruit: "recruit_cast",
+  multiply: "multiply_split",
+  orbic_rehash: "orbic_gather",
+  grow_quadradius: "pickup_grow",
+  jump_proof: "pickup_jumpproof",
+  beneficiary: "beneficiary_gather",
+  learn: "drain_start",
+  pilfer: "drain_start",
+};
+
+// Casts for the no-cinematic terrain powers (their whole sound is the cast).
+SYNTH["raise_lower"] = (a, info) => {
+  const up = (info.delta ?? 1) >= 0;
+  a.tone({ f: up ? 220 : 360, f2: up ? 440 : 160, type: "square", dur: 0.18, gain: 0.14 });
+  a.noise({ dur: 0.12, type: "lowpass", f: 1200, gain: 0.08 });
+};
+SYNTH["wall_cast"] = (a) => { a.thump({ f: 240, f2: 120, dur: 0.35, gain: 0.3 }); a.noise({ dur: 0.3, type: "lowpass", f: 900, f2: 200, gain: 0.16 }); };
+SYNTH["trench_cast"] = (a) => { a.tone({ f: 220, f2: 50, type: "sawtooth", dur: 0.4, gain: 0.18 }); a.noise({ dur: 0.4, type: "lowpass", f: 700, f2: 120, q: 0.8, gain: 0.16 }); };
+SYNTH["moat_cast"] = (a) => { a.noise({ dur: 0.45, type: "lowpass", f: 500, f2: 160, q: 0.9, gain: 0.18 }); a.tone({ f: 140, f2: 70, type: "sine", dur: 0.35, gain: 0.14 }); };
+SYNTH["spire_cast"] = (a) => { a.tone({ f: 200, f2: 1400, type: "sawtooth", dur: 0.3, gain: 0.12 }); a.noise({ dur: 0.18, type: "highpass", f: 2000, gain: 0.08 }); };
+SYNTH["collapse_cast"] = (a) => { a.boom({ size: 0.8, color: 0.6 }); a.tone({ f: 300, f2: 60, type: "sawtooth", dur: 0.4, gain: 0.12 }); };
+SYNTH["spyware_cast"] = (a) => { [1200, 1500, 1800].forEach((f, i) => a.tone({ f, type: "square", dur: 0.05, gain: 0.07, at: i * 0.06 })); };

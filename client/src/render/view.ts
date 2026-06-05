@@ -54,8 +54,15 @@ interface PieceView {
 const TINT_LOW = new THREE.Color("#3a5f8a");
 const TINT_HIGH = new THREE.Color("#dbeeff");
 
+/** Adaptive params handed to the audio layer alongside a phase-sound name. */
+export interface SfxInfo { i?: number; n?: number; dur?: number; intensity?: number; delta?: number }
+/** Phase-sound callback: a cue name plus optional adaptive params. */
+export type AudioCb = (evt: string, info?: SfxInfo) => void;
+
 export class View {
   readonly renderer: THREE.WebGLRenderer;
+  /** Set by the app: plays a one-shot sound for non-cinematic moments (pickups, perfect form). */
+  onCue?: AudioCb;
   private scene = new THREE.Scene();
   private camera: THREE.PerspectiveCamera;
   private composer: EffectComposer;
@@ -434,13 +441,13 @@ export class View {
         mesh.scale.y = SLAB;
         mesh.position.y = -SLAB;
       } else if (tile.kind === TileKind.Scorched) {
-        topMat.color.set(0x1a1008);
-        topMat.emissive.set(0x220800);
-        topMat.emissiveIntensity = 0.35;  // faint warm afterglow in the charred clay
-        topMat.roughness = 0.9;
-        topMat.metalness = 0.05;
-        sideMat.color.set(0x0c0703);
-        sideMat.roughness = 0.95;
+        topMat.color.set(0x7a7060);   // ashy grey-brown — light enough to contrast with the obsidian rock
+        topMat.emissive.set(0x1a0800);
+        topMat.emissiveIntensity = 0.2;
+        topMat.roughness = 0.94;
+        topMat.metalness = 0.03;
+        sideMat.color.set(0x3e3830);
+        sideMat.roughness = 0.96;
         mesh.scale.y = SLAB + tile.elevation * ELEV_STEP;
         mesh.position.y = 0;
       } else if (tile.kind === TileKind.Lava) {
@@ -500,8 +507,8 @@ export class View {
         seenObsidian.add(key);
         if (!this.obsidianPool.has(key)) {
           const mat2 = new THREE.MeshStandardMaterial({
-            color: 0x080604, metalness: 0.15, roughness: 0.95,
-            emissive: new THREE.Color(0x1a0500), emissiveIntensity: 0.5,
+            color: 0x100c1a, metalness: 0.55, roughness: 0.35, // glossy obsidian — reflects scene light against the ash tile
+            emissive: new THREE.Color(0x06000e), emissiveIntensity: 0.65,
           });
           const m = new THREE.Mesh(this.makeObsidianGeo(), mat2);
           m.rotation.set(
@@ -897,6 +904,7 @@ export class View {
   // --- Perfect Piece: Cell-face embossed tile + crackling team-color lightning --
 
   private activatePerfectPiece(pv: PieceView, color: THREE.Color): void {
+    this.onCue?.("perfect_form");
     // Hide standard reactor housing — Cell's face tile takes over visually.
     pv.body.visible = false;
     pv.core.visible = false;
@@ -1138,7 +1146,7 @@ export class View {
     events: GameEvent[],
     prevState: ClientGameState | null,
     onComplete: () => void,
-    onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): boolean {
     if (!prevState || this.effects.length > 0) return false;
     const pa = events.find((e) => e.type === "powerActivated");
@@ -1334,7 +1342,7 @@ export class View {
     tiles: { x: number; y: number }[],
     bombMap: Map<string, string>,
     onComplete: () => void,
-    onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): void {
     const FALL_DUR = 1.15;
     const INTERVAL = 0.95;
@@ -1417,7 +1425,7 @@ export class View {
         update(dt) {
           t += dt;
           if (phase === "wait") {
-            if (t >= delay) { phase = "fall"; t = 0; bomb.visible = true; }
+            if (t >= delay) { phase = "fall"; t = 0; bomb.visible = true; onAudio("bomb_drop", { i }); }
             return true;
           }
           if (phase === "fall") {
@@ -1434,7 +1442,7 @@ export class View {
               bomb.visible = false; trail.scale.setScalar(0);
               ring.visible = true;
               if (killedId) { const pv = pieceMeshes.get(killedId); if (pv) pv.group.visible = false; }
-              onAudio("bomb_land");
+              onAudio("bomb_land", { i });
             }
             return true;
           }
@@ -1467,7 +1475,7 @@ export class View {
     targets: { id: string; x: number; y: number }[],
     all: { id: string; x: number; y: number }[],
     onComplete: () => void,
-    onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): void {
     const CONNECT_DUR = 0.35;  // time to grow each plasma arc
     const HOLD_DUR    = 1.1;   // hold all connected, building charge
@@ -1532,6 +1540,7 @@ export class View {
     const totalConnectT = targets.length * CONNECT_DUR;
     let phase: "connect" | "hold" | "explode" = "connect";
     let t = 0;
+    onAudio("kamikaze_charge");
 
     this.effects.push({
       update(dt) {
@@ -1566,7 +1575,7 @@ export class View {
             // Fire "connection" sound once when this arc fully reaches its target
             if (p >= 1 && !lineConnected[i]) {
               lineConnected[i] = true;
-              onAudio("kamikaze_connect");
+              onAudio("kamikaze_connect", { i, n: lines.length });
             }
           }
           const cp = Math.min(t / Math.max(totalConnectT, 0.01), 1);
@@ -1630,7 +1639,7 @@ export class View {
   private startAcidEffect(
     pieces: { id: string; x: number; y: number }[],
     onComplete: () => void,
-    onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): void {
     const BUBBLE_DUR = 2.8;
     const POP_DUR    = 0.8;
@@ -1678,6 +1687,7 @@ export class View {
 
     let phase: "bubble" | "pop" = "bubble";
     let t = 0;
+    onAudio("acid_sizzle", { dur: BUBBLE_DUR });
 
     this.effects.push({
       update(dt) {
@@ -1786,7 +1796,7 @@ export class View {
     lavaTiles: { x: number; y: number }[],
     lavaCaps: { id: string; x: number; y: number }[],
     onComplete: () => void,
-    onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): void {
     // Phase 0 (SHAKE_DUR): tiles tremble — lava is breaking through.
     // Phase 1 (CONSUME_DUR): tiles animate from their current color → lava orange;
@@ -1837,7 +1847,7 @@ export class View {
 
     let t = 0;
     let phase = 0;
-    onAudio("lava_bubble");
+    onAudio("lava_erupt", { dur: SHAKE_DUR + CONSUME_DUR });
 
     this.effects.push({
       update(dt) {
@@ -1858,6 +1868,7 @@ export class View {
           if (sp >= 1) {
             phase = 1;
             for (let i = 0; i < shakeMeshes.length; i++) shakeMeshes[i].position.copy(origPos[i]);
+            if (lavaCaps.length) onAudio("lava_consume");
           }
           return true;
         }
@@ -1916,6 +1927,11 @@ export class View {
   // --- Permanent power-up acquisition animations (heavy / mechanical) --------
 
   private playPickupAnim(pv: PieceView, kind: "outline" | "boosters" | "eyes" | "antenna"): void {
+    this.onCue?.(
+      kind === "outline" ? "pickup_jumpproof" :
+      kind === "boosters" ? "pickup_climb" :
+      kind === "eyes" ? "pickup_diagonal" : "pickup_grow",
+    );
     if (kind === "outline") {
       // 8 armor plates slam in clockwise one by one, then fade — outline spring-punches in.
       const NUM = 8;
@@ -2064,7 +2080,7 @@ export class View {
     from: { x: number; y: number },
     to: { x: number; y: number },
     onComplete: () => void,
-    onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): void {
     const pv = this.pieceMeshes.get(pieceId);
     if (!pv) { onComplete(); return; }
@@ -2090,6 +2106,7 @@ export class View {
     const SHAKE_DUR = 0.35, FLASH_DUR = 0.18, HOLD_DUR = 0.85, ARRIVE_DUR = 0.45;
     let phase: "shake" | "flash_out" | "hold" | "flash_in" | "arrive" = "shake";
     let t = 0;
+    onAudio("teleport_charge");
 
     this.effects.push({
       update(dt) {
@@ -2163,7 +2180,7 @@ export class View {
     from: { x: number; y: number },
     target: { id: string; x: number; y: number },
     onComplete: () => void,
-    onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): void {
     const fromElev = this.state?.tiles[from.y * this.w + from.x]?.elevation ?? 0;
     const tgtElev  = this.state?.tiles[target.y * this.w + target.x]?.elevation ?? 0;
@@ -2217,6 +2234,7 @@ export class View {
     const EMERGE = 0.45, SPIN = 0.7, AIM = 0.35, FIRE = 0.22, IMPACT = 0.55;
     let phase: "emerge" | "spin" | "aim" | "fire" | "impact" = "emerge";
     let t = 0;
+    onAudio("sniper_deploy");
 
     this.effects.push({
       update(dt) {
@@ -2240,7 +2258,7 @@ export class View {
           aimBuf[5] = fWZ + (tWZ - fWZ) * lp;
           aimAttr.needsUpdate = true;
           aimMat.opacity = lp * 0.75;
-          if (p >= 1) { sniperGroup.rotation.y = aimAngle; phase = "aim"; t = 0; }
+          if (p >= 1) { sniperGroup.rotation.y = aimAngle; phase = "aim"; t = 0; onAudio("sniper_lock"); }
           return true;
         }
         if (phase === "aim") {
@@ -2290,7 +2308,7 @@ export class View {
     const origPos = this.boardGroup.position.clone();
     const boardGroup = this.boardGroup;
     let t = 0;
-    onAudio("tectonic_shake");
+    onAudio("tectonic_rumble");
     this.effects.push({
       update(dt) {
         t += dt;
@@ -2315,7 +2333,7 @@ export class View {
     from: { x: number; y: number },
     spawnTile: { x: number; y: number },
     onComplete: () => void,
-    onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): void {
     const pv = this.pieceMeshes.get(pieceId);
     if (!pv) { onComplete(); return; }
@@ -2359,7 +2377,7 @@ export class View {
           clone.position.set(fWX + (sWX - fWX) * ep, fWY + (sWY - fWY) * ep + arcY, fWZ + (sWZ - fWZ) * ep);
           const s = p < 0.6 ? 0.55 + p / 0.6 * 0.55 : 1.1 - (p - 0.6) / 0.4 * 0.1;
           clone.scale.setScalar(Math.max(0.1, s));
-          if (p >= 1) { phase = "settle"; t = 0; }
+          if (p >= 1) { phase = "settle"; t = 0; onAudio("multiply_land"); }
           return true;
         }
         // settle: clone does a small bounce at landing
@@ -2380,7 +2398,7 @@ export class View {
   private startLavaDeathEffect(
     caps: { id: string; x: number; y: number }[],
     onComplete: () => void,
-    onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): void {
     // Shorter version of the lava effect — lava is already established,
     // just show the piece heating up and obsidianifying.
@@ -2401,7 +2419,7 @@ export class View {
     }
 
     let t = 0; let phase = 0;
-    onAudio("lava_bubble");
+    onAudio("lava_burn");
 
     this.effects.push({
       update(dt) {
@@ -2448,7 +2466,7 @@ export class View {
     obsidianTiles: { x: number; y: number }[],
     acidTiles: { x: number; y: number }[],
     onComplete: () => void,
-    onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): void {
     const DUR = 0.75;
     const scene = this.scene;
@@ -2531,7 +2549,7 @@ export class View {
     caster: ClientPiece,
     sources: ClientPiece[],
     onComplete: () => void,
-    _onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): void {
     const FLY_DUR = 1.8; // slow "suck-out" extraction feel
     const scene = this.scene;
@@ -2565,10 +2583,13 @@ export class View {
 
     const dirVec = new THREE.Vector3();
     let t = 0;
+    let absorbed = false;
+    onAudio("drain_start", { dur: FLY_DUR });
     this.effects.push({
       update(dt) {
         t += dt;
         const p = Math.min(t / FLY_DUR, 1);
+        if (!absorbed && p >= 0.9) { absorbed = true; onAudio("drain_absorb"); }
         // Strong ease-in: slow pull at start, accelerating rush to caster
         const ep = p * p * p;
         for (let i = 0; i < orbs.length; i++) {
@@ -2608,7 +2629,7 @@ export class View {
     caster: ClientPiece,
     allies: ClientPiece[],
     onComplete: () => void,
-    onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): void {
     const RISE_DUR = 2.2;  // allies slowly spiral energy upward
     const HOLD_DUR = 1.8;  // spirit bomb charges, pulses, builds menace
@@ -2673,6 +2694,7 @@ export class View {
     scene.add(flash);
 
     let t = 0; let phase: "rise" | "hold" | "crash" = "rise";
+    onAudio("beneficiary_gather");
 
     this.effects.push({
       update(dt) {
@@ -2700,7 +2722,7 @@ export class View {
           sunMat.emissiveIntensity = 1.5 + p * 4.0;
           coronaMat.opacity = p * 0.65;
           corona.scale.setScalar(0.5 + p * 4.5);
-          if (p >= 1) { phase = "hold"; t = 0; onAudio("power"); }
+          if (p >= 1) { phase = "hold"; t = 0; onAudio("beneficiary_charge"); }
           return true;
         }
 
@@ -2715,7 +2737,7 @@ export class View {
           // Gentle bob at the apex
           sunMesh.position.set(pivotX, pivotY + Math.sin(p * Math.PI * 3) * 0.12, pivotZ);
           corona.position.copy(sunMesh.position);
-          if (p >= 1) { phase = "crash"; t = 0; onAudio("bomb_land"); }
+          if (p >= 1) { phase = "crash"; t = 0; onAudio("beneficiary_crash"); }
           return true;
         }
 
@@ -2763,7 +2785,7 @@ export class View {
     shocked: ClientPiece[],
     orient: "row" | "column" | "radial",
     onComplete: () => void,
-    onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): void {
     // A single flat glow strip covers the entire row or column (visible from
     // the top-down camera), replacing the old two-blade approach that caused
@@ -2836,7 +2858,7 @@ export class View {
     }
 
     const hitFired = shocked.map(() => false);
-    onAudio("power");
+    onAudio("emp_discharge");
     let t = 0;
 
     this.effects.push({
@@ -2869,6 +2891,7 @@ export class View {
             flashMats[i].opacity = 0.95; flashes[i].scale.setScalar(0.95);
             const pv = pieceMeshes.get(shocked[i].id);
             if (pv) pv.sparks.visible = true;
+            onAudio("emp_hit", { i, n: shocked.length });
           }
           if (hitFired[i]) {
             const lp = Math.max(0, 1 - (t - hitTimes[i]) / (FADE + 0.1));
@@ -2895,7 +2918,7 @@ export class View {
   private startOrbicRehashEffect(
     prevState: ClientGameState,
     onComplete: () => void,
-    _onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): void {
     const LIFT_DUR = 0.4, CONVERGE_DUR = 0.5, SCATTER_DUR = 0.5;
     const scene = this.scene;
@@ -2924,6 +2947,7 @@ export class View {
     let t = 0;
     let phase: "lift" | "converge" | "scatter" = "lift";
     const scatterAngles = srcOrbs.map((_, i) => (i / Math.max(srcOrbs.length, 1)) * Math.PI * 2 + Math.random() * 0.5);
+    onAudio("orbic_gather");
 
     this.effects.push({
       update(dt) {
@@ -2948,7 +2972,7 @@ export class View {
             sprites[i].position.set(Math.cos(angle) * radius, liftedY + (pivotY - liftedY) * ep, Math.sin(angle) * radius);
             spriteMats[i].opacity = 0.9; sprites[i].scale.setScalar(0.9 - p * 0.5);
           }
-          if (p >= 1) { phase = "scatter"; t = 0; }
+          if (p >= 1) { phase = "scatter"; t = 0; onAudio("orbic_scatter"); }
           return true;
         }
         const p = Math.min(t / SCATTER_DUR, 1);
@@ -2999,7 +3023,7 @@ export class View {
     flash.position.copy(ring.position); flash.position.y += 0.2;
     scene.add(flash);
 
-    onAudio("orb");
+    onAudio("double_turn");
     let t = 0;
 
     this.effects.push({
@@ -3028,7 +3052,7 @@ export class View {
     recruited: ClientPiece[],
     newOwnerColor: THREE.Color,
     onComplete: () => void,
-    onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): void {
     const FLY_DUR = 1.55, LIFT_DUR = 0.38, FLIP_DUR = 0.65, LAND_DUR = 0.32;
     const scene = this.scene;
@@ -3066,7 +3090,7 @@ export class View {
     const flipDone = recruited.map(() => false);
 
     let t = 0;
-    onAudio("power");
+    onAudio("recruit_cast");
 
     this.effects.push({
       update(dt) {
@@ -3096,7 +3120,7 @@ export class View {
               flyDone[i] = true;
               cashMeshes[i].visible = false;
               pieceBaseY[i] = pv ? pv.group.position.y : (d.wy - 0.28 + PIECE_LIFT);
-              onAudio("orb");
+              onAudio("recruit_convert", { i });
             } else {
               allDone = false;
             }
@@ -3114,13 +3138,13 @@ export class View {
           if (pt < LIFT_END) {
             const lp = pt / LIFT_DUR;
             const ep = 1 - Math.pow(1 - lp, 2);
-            if (pv) { pv.group.position.y = baseY + ep * 0.72; pv.target.y = pv.group.position.y; }
+            if (pv) { pv.group.position.y = baseY + ep * 1.8; pv.target.y = pv.group.position.y; }
             allDone = false;
           } else if (pt < FLIP_END) {
             const fp = (pt - LIFT_DUR) / FLIP_DUR;
             if (pv) {
-              pv.group.position.y = baseY + 0.72; pv.target.y = pv.group.position.y;
-              pv.group.rotation.x = fp * Math.PI * 2;
+              pv.group.position.y = baseY + 1.8; pv.target.y = pv.group.position.y;
+              pv.group.rotation.z = fp * Math.PI * 2; // full 360 coin-flip, underside exposed at halfway
               if (fp > 0.4) {
                 const blend = Math.min((fp - 0.4) / 0.45, 1);
                 pv.glowMat.color.lerpColors(origColors[i], newOwnerColor, blend);
@@ -3132,14 +3156,14 @@ export class View {
             const lp = (pt - LIFT_DUR - FLIP_DUR) / LAND_DUR;
             const ep = lp * lp * (3 - 2 * lp); // smooth-step ease
             if (pv) {
-              pv.group.rotation.x = 0;
-              pv.group.position.y = baseY + 0.72 * (1 - ep);
+              pv.group.rotation.z = 0;
+              pv.group.position.y = baseY + 1.8 * (1 - ep);
               pv.target.y = pv.group.position.y;
             }
             allDone = false;
           } else {
             if (pv) {
-              pv.group.rotation.x = 0;
+              pv.group.rotation.z = 0;
               pv.group.position.y = baseY; pv.target.y = baseY;
             }
             flipDone[i] = true;
@@ -3165,7 +3189,7 @@ export class View {
     casterFrom: { x: number; y: number },
     targetFrom: { x: number; y: number },
     onComplete: () => void,
-    onAudio: (evt: string) => void,
+    onAudio: AudioCb,
   ): void {
     const DIVE_DUR = 0.45, DRAG_DUR = 0.3, EMERGE_DUR = 0.6;
     const scene = this.scene;
@@ -3249,7 +3273,7 @@ export class View {
 
     let swapped = false;
     let phase: "dive" | "drag" | "emerge" = "dive";
-    onAudio("power");
+    onAudio("shadow_dive");
     let t = 0;
 
     this.effects.push({
@@ -3295,6 +3319,7 @@ export class View {
               tShadow.sp.position.set(tNewWX, tNewSurfY + 0.06, tNewWZ);
             }
             phase = "emerge";
+            onAudio("shadow_emerge");
           }
 
         } else {

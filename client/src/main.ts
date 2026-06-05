@@ -60,6 +60,8 @@ class App {
     document.body.append(ui);
 
     this.view = new View(appEl);
+    // Pickup / perfect-form stingers fired from inside the renderer's animations.
+    this.view.onCue = (evt, info) => this.audio.cue(evt, info);
     this.lobby = new LobbyUI(ui, {
       onCreate: (name, count) => this.conn.send({ type: "createRoom", name, playerCount: count }),
       onJoin: (code, name) => this.conn.send({ type: "joinRoom", code, name }),
@@ -150,6 +152,7 @@ class App {
   private onState(state: ClientGameState, events: GameEvent[]): void {
     const prevTurn = this.state?.currentPlayerId;
     const prevState = this.state; // snapshot before update (needed for animations)
+    const pa = events.find((e) => e.type === "powerActivated");
 
     if (!this.inGame) {
       this.inGame = true;
@@ -159,7 +162,7 @@ class App {
       this.hud.show();
       this.panel.show();
       this.state = state;
-      this.applyViewUpdate(state, events, prevTurn);
+      this.applyViewUpdate(state, events, prevTurn, false);
       return;
     }
 
@@ -168,40 +171,29 @@ class App {
     // callback will see a stale nonce and bail instead of reverting the newer state.
     const nonce = ++this.animNonce;
 
+    // A cinematic owns ALL audio for the power it visualises: its phase hooks
+    // (onAudio) drive dedicated, layered, adaptive sounds. When one runs we suppress
+    // the generic per-event sfx (move/capture) so nothing double-fires.
     const animated = this.view.triggerPowerEffect(
       events,
       prevState,
       () => {
         if (this.animNonce !== nonce) return; // superseded — a newer state already applied
         this.state = state;
-        this.applyViewUpdate(state, events, prevTurn);
+        this.applyViewUpdate(state, events, prevTurn, true);
       },
-      (evt) => {
-        if (evt === "bomb_land" || evt === "acid_pop" || evt === "kamikaze_explode" ||
-            evt === "sniper_hit")
-          this.audio.play("capture");
-        else if (evt === "kamikaze_connect") this.audio.play("select");
-        else if (evt === "lava_bubble")   this.audio.play("power");
-        else if (evt === "refurb_clean") this.audio.play("move");
-        else if (evt === "teleport_out" || evt === "teleport_in")
-          this.audio.play("move");
-        else if (evt === "sniper_fire")
-          this.audio.play("select");
-        else if (evt === "tectonic_shake")
-          this.audio.play("power");
-        else if (evt === "multiply_split")
-          this.audio.play("orb");
-      },
+      (evt, info) => this.audio.cue(evt, info),
     );
     if (!animated) {
-      // Apply immediately. animNonce was already incremented above, so any
-      // currently-running animation's callback will see a stale nonce and skip.
+      // No cinematic — give immediate "cast" feedback for any activated power, then
+      // apply state + play per-event sfx normally.
+      if (pa && pa.type === "powerActivated") this.audio.playPower(pa.power);
       this.state = state;
-      this.applyViewUpdate(state, events, prevTurn);
+      this.applyViewUpdate(state, events, prevTurn, false);
     }
   }
 
-  private applyViewUpdate(state: ClientGameState, events: GameEvent[], prevTurn: string | undefined): void {
+  private applyViewUpdate(state: ClientGameState, events: GameEvent[], prevTurn: string | undefined, cinematic: boolean): void {
     // Drop a stale selection (piece captured, or no longer ours).
     if (this.selectedId && !state.pieces.some((p) => p.id === this.selectedId && p.owner === this.youId)) {
       this.selectedId = null;
@@ -233,7 +225,7 @@ class App {
 
     this.recomputeHighlights();
 
-    this.playEvents(events, prevTurn);
+    this.playEvents(events, prevTurn, cinematic);
 
     if (state.phase === "ended") {
       const winner = state.players.find((p) => p.id === state.winner);
@@ -243,15 +235,17 @@ class App {
     }
   }
 
-  private playEvents(events: GameEvent[], prevTurn?: string): void {
+  private playEvents(events: GameEvent[], prevTurn?: string, cinematic = false): void {
     for (const e of events) {
       switch (e.type) {
-        case "moved":         this.audio.play("move"); break;
-        case "captured":      this.audio.play("capture"); break;
+        // move/capture are visualised (and voiced) by a running cinematic — skip them
+        // there so the dedicated phase sounds aren't doubled by generic beeps.
+        case "moved":         if (!cinematic) this.audio.play("move"); break;
+        case "captured":      if (!cinematic) this.audio.play("capture"); break;
         case "orbCollected":  this.audio.play("orb"); break;
         case "orbsSpawned":   this.audio.play("orbSpawn"); break;
-        case "powerActivated": this.audio.playPower(e.power); break;
-        case "gameOver":      this.audio.play(e.winner === this.youId ? "win" : "error"); break;
+        // powerActivated cast is handled in onState (immediate feedback / cinematic-owned).
+        case "gameOver":      this.audio.play(e.winner === this.youId ? "win" : "lose"); break;
         default: break;
       }
     }
