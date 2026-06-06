@@ -49,7 +49,7 @@ export class LobbyUI {
 
     this.root.append(
       h("h1", { class: "logo" }, ["GRABBRADIUS"]),
-      h("p", { class: "tagline" }, ["Turn-based glass-and-neon strategy"]),
+      h("p", { class: "tagline" }, ["It's finally here."]),
       h("div", { class: "form" }, [
         h("label", {}, ["Name", name]),
         h("div", { class: "row2" }, [
