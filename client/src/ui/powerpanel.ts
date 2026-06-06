@@ -1,6 +1,13 @@
 import { POWER_DEFS, POWER_LIST, PowerId } from "@quadradius/shared";
 import type { ClientGameState, ClientPiece, Orientation } from "@quadradius/shared";
 import { clear, h } from "./dom";
+import { attachPanelChrome } from "./panelchrome";
+
+const CAT_ICON: Record<string, string> = {
+  Mobility: "🏃", Terrain: "⛰️", Combat: "⚔️", Defense: "🛡️",
+  Utility: "🔧", Synergy: "✨", Network: "📡",
+};
+const iconFor = (cat: string): string => CAT_ICON[cat] ?? "◆";
 
 export interface PowerActions {
   isMyTurn: () => boolean;
@@ -31,8 +38,18 @@ export class PowerPanel {
       h("button", { class: "tab", onclick: () => this.setTab("pool") }, ["Power Pool"]),
     ]);
     this.bodyEl = h("div", { class: "panel-body" });
-    this.root = h("div", { class: "panel hud-right", style: "display:none" }, [this.tabsEl, this.bodyEl]);
+    const head = h("div", { class: "panel-head" }, [h("span", { class: "ph-title" }, ["POWERS"])]);
+    this.root = h("div", { class: "panel hud-right", style: "display:none" }, [head, this.tabsEl, this.bodyEl]);
+    head.append(attachPanelChrome(this.root, head, "qr.hud.right"));
     parent.append(this.root);
+  }
+
+  /** Render a consumable's charge count as a row of pips (with overflow). */
+  private pips(n: number): HTMLElement {
+    const wrap = h("div", { class: "pips", title: `${n} charge${n === 1 ? "" : "s"}` });
+    for (let i = 0; i < Math.min(n, 5); i++) wrap.append(h("span", { class: "pip" }));
+    if (n > 5) wrap.append(h("span", { class: "pipmore" }, [`+${n - 5}`]));
+    return wrap;
   }
 
   show(): void {
@@ -99,9 +116,11 @@ export class PowerPanel {
 
     for (const [id, count] of counts) {
       const def = POWER_DEFS[id];
-      const row = h("div", { class: "power" }, [
+      const row = h("div", { class: "power rar-" + def.rarity }, [
         h("div", { class: "phead" }, [
-          h("span", { class: "ptitle" }, [def.name + ` ×${count}`]),
+          h("span", { class: "picon", title: def.category }, [iconFor(def.category)]),
+          h("span", { class: "ptitle" }, [def.name]),
+          this.pips(count),
           this.makeQ(def.description),
         ]),
       ]);
@@ -206,10 +225,11 @@ export class PowerPanel {
       this.bodyEl.append(h("div", { class: "cathead" }, [cat]));
       for (const d of defs) {
         this.bodyEl.append(
-          h("div", { class: "pooldef" + (d.implemented ? "" : " soon") }, [
+          h("div", { class: "pooldef rar-" + d.rarity + (d.implemented ? "" : " soon") }, [
             h("div", { class: "phead" }, [
+              h("span", { class: "picon", title: d.category }, [iconFor(d.category)]),
               h("span", { class: "ptitle" }, [d.name]),
-              h("span", { class: "meta" }, [`${d.trigger} · ${d.rarity}`]),
+              h("span", { class: "meta" }, [d.trigger]),
               d.implemented ? document.createTextNode("") : h("span", { class: "tag wait" }, ["soon"]),
             ]),
             h("div", { class: "pdesc" }, [d.description]),

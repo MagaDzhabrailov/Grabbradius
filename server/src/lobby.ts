@@ -55,6 +55,17 @@ export class Hub {
           const err = room.start(ctx.playerId!);
           if (err) send(ws, { type: "error", message: err });
         });
+      case "kickPlayer":
+        return this.withRoom(ctx, (room) => {
+          const kicked = room.kick(ctx.playerId!, msg.playerId);
+          if (kicked) {
+            send(kicked, { type: "kicked" });
+            const kctx = this.clients.get(kicked); // detach them from the room server-side
+            if (kctx) { kctx.roomCode = null; kctx.playerId = null; }
+          }
+        });
+      case "rematch":
+        return this.withRoom(ctx, (room) => room.setRematch(ctx.playerId!, msg.vote));
       case "intent":
         return this.withRoom(ctx, (room) => room.handleIntent(ctx.playerId!, msg.intent));
       case "debugGivePowers":

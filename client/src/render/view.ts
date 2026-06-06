@@ -828,9 +828,11 @@ export class View {
   // --- highlights + selection ----------------------------------------------
   setHighlights(items: Highlight[]): void {
     while (this.highlightPool.length < items.length) {
+      // Opacity kept low so the additive plane reads as a soft tint on the tile
+      // rather than a hot emitter the bloom pass blows out into a strong glow.
       const m = new THREE.Mesh(
         new THREE.PlaneGeometry(TILE * 0.94, TILE * 0.94),
-        new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.5, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false }),
+        new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.26, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false }),
       );
       m.rotation.x = -Math.PI / 2;
       m.visible = false;

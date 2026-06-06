@@ -53,18 +53,18 @@ export const SOUND_FILES: Record<string, string> = {
   // turn:                 "/sfx/turn.wav",
   error:                "/sfx/error.mp3",
   // win:                  "/sfx/win.wav",
-  // lose:                 "/sfx/lose.wav",
+  lose:                 "/sfx/lose.mp3",
 
   // ---- Permanent pickup sounds (fire when a power-up plate is collected) ---
   pickup_jumpproof:     "/sfx/jump_proof.wav",    // Jump-Proof armour slam
   // pickup_climb:         "/sfx/pickup_climb.wav",        // Climb Tile booster ignition
   // pickup_diagonal:      "/sfx/pickup_diagonal.wav",     // Diagonal Move lens arpeggio
-  // pickup_grow:          "/sfx/pickup_grow.wav",         // Grow Quadradius swell
+  pickup_grow:          "/sfx/grow.wav",         // Grow Quadradius swell
   perfect_form:         "/sfx/perfect_form.mp3",        // piece becomes a Perfect Piece
 
   // ---- Kamikaze (cinematic phases) -----------------------------------------
   // kamikaze_charge:      "/sfx/powers/kamikaze_charge.wav",   // seeking charge-up
-  // kamikaze_connect:     "/sfx/powers/kamikaze_connect.wav",  // each arc locking on (adaptive pitch)
+  kamikaze_connect:     "/sfx/powers/kamikaze_connect.mp3",  // each arc locking on (adaptive pitch)
   kamikaze_explode:     "/sfx/powers/kamikaze_seppuku.mp3",  // final detonation
 
   // ---- Cluster Bomb (cinematic phases) -------------------------------------
@@ -82,8 +82,8 @@ export const SOUND_FILES: Record<string, string> = {
 
   // ---- Teleport (cinematic phases) -----------------------------------------
   // teleport_charge:      "/sfx/powers/teleport_charge.wav",   // warp windup warble
-  // teleport_out:         "/sfx/powers/teleport_out.wav",      // vanish sweep up
-  // teleport_in:          "/sfx/powers/teleport_in.wav",       // materialise sweep down
+  teleport_out:         "/sfx/powers/teleport_inout.mp3",      // vanish sweep up
+  teleport_in:          "/sfx/powers/teleport_inout.mp3",       // materialise sweep down
 
   // ---- Sniper Sight (cinematic phases) -------------------------------------
   // sniper_deploy:        "/sfx/powers/sniper_deploy.wav",     // scope servo deploy
@@ -95,14 +95,14 @@ export const SOUND_FILES: Record<string, string> = {
   // tectonic_rumble:      "/sfx/powers/tectonic_rumble.wav",   // seismic rumble
 
   // ---- Multiply (cinematic phases) -----------------------------------------
-  // multiply_split:       "/sfx/powers/multiply_split.wav",    // mitosis split ping
+  multiply_split:       "/sfx/powers/multiply_split.mp3",    // mitosis split ping
   // multiply_land:        "/sfx/powers/multiply_land.wav",     // clone landing plop
 
   // ---- Refurb (cinematic) --------------------------------------------------
   // refurb_clean:         "/sfx/powers/refurb_clean.wav",      // cleanse sweep + shimmer chord
 
   // ---- Beneficiary (cinematic phases) --------------------------------------
-  // beneficiary_gather:   "/sfx/powers/beneficiary_gather.wav", // gathering hum
+  beneficiary_gather:   "/sfx/powers/beneficiary_gather.mp3", // gathering hum
   // beneficiary_charge:   "/sfx/powers/beneficiary_charge.wav", // charging throb
   // beneficiary_crash:    "/sfx/powers/beneficiary_crash.wav",  // spirit-bomb impact
 
@@ -125,8 +125,8 @@ export const SOUND_FILES: Record<string, string> = {
   // double_turn:          "/sfx/powers/double_turn.wav",       // bright "again!" double-blip
 
   // ---- Pilfer / Learn (cinematic phases) -----------------------------------
-  // drain_start:          "/sfx/powers/drain_start.wav",       // vacuum drain texture
-  // drain_absorb:         "/sfx/powers/drain_absorb.wav",      // absorb confirm sting
+  drain_start:          "/sfx/powers/drain_start.mp3",       // vacuum drain texture
+  drain_absorb:         "/sfx/powers/drain_absorb.wav",      // absorb confirm sting
 
   // ---- Orbic Rehash (cinematic phases) -------------------------------------
   // orbic_gather:         "/sfx/powers/orbic_gather.wav",      // swirl gather
@@ -165,6 +165,10 @@ export interface CueInfo {
 
 // ===========================================================================
 
+function clamp01(v: number): number {
+  return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 1;
+}
+
 export class AudioManager {
   private ctx: AudioContext | null = null;
   private bus: GainNode | null = null;       // SFX master bus (pre-limiter)
@@ -181,6 +185,8 @@ export class AudioManager {
 
   muted = false;
   private readonly sfxVolume = 0.5;
+  // Master level (0..1), persisted. Scales both the SFX bus and music elements.
+  private master = clamp01(Number(localStorage.getItem("qr.vol") ?? "1"));
 
   constructor() {
     for (const [cue, url] of Object.entries(SOUND_FILES)) if (url) this.setSoundFile(cue, url);
@@ -298,12 +304,23 @@ export class AudioManager {
     return this.muted;
   }
 
+  /** Current master level, 0..1. */
+  volume(): number { return this.master; }
+
+  /** Set the SFX master level (0..1). Music mix is intentionally left untouched.
+   *  Persisted so the choice survives reloads. */
+  setVolume(v: number): void {
+    this.master = clamp01(v);
+    try { localStorage.setItem("qr.vol", String(this.master)); } catch { /* ignore */ }
+    if (this.bus) this.bus.gain.value = this.sfxVolume * this.master;
+  }
+
   private ensureCtx(): AudioContext | null {
     if (this.ctx) return this.ctx;
     try {
       const ctx = new AudioContext();
       const bus = ctx.createGain();
-      bus.gain.value = this.sfxVolume;
+      bus.gain.value = this.sfxVolume * this.master;
       // Brick-wall-ish limiter so stacked phase layers never clip harshly.
       const lim = ctx.createDynamicsCompressor();
       lim.threshold.value = -8;

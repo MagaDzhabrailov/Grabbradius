@@ -16,6 +16,7 @@ import type { Highlight, PickResult } from "./render/view";
 import { Hud } from "./ui/hud";
 import { LobbyUI } from "./ui/lobby";
 import { PowerPanel } from "./ui/powerpanel";
+import { ResultsUI } from "./ui/results";
 import { AudioManager } from "./audio/audio";
 import { clientLegalMoves } from "./input/rules";
 
@@ -30,7 +31,9 @@ class App {
   private hud: Hud;
   private lobby: LobbyUI;
   private panel: PowerPanel;
+  private results: ResultsUI;
   private audio = new AudioManager();
+  private pingAt = 0;
 
   private state: ClientGameState | null = null;
   private youId = "";
@@ -67,11 +70,17 @@ class App {
       onJoin: (code, name) => this.conn.send({ type: "joinRoom", code, name }),
       onReady: (ready) => this.conn.send({ type: "setReady", ready }),
       onStart: () => this.conn.send({ type: "startGame" }),
+      onKick: (playerId) => this.conn.send({ type: "kickPlayer", playerId }),
     });
     this.hud = new Hud(ui, {
       onChat: (text) => this.conn.send({ type: "intent", intent: { type: "chat", text } }),
       onResign: () => this.conn.send({ type: "intent", intent: { type: "resign" } }),
       onToggleMute: () => this.audio.toggleMute(),
+      getVolume: () => this.audio.volume(),
+      setVolume: (v) => { this.audio.resume(); this.audio.setVolume(v); },
+    });
+    this.results = new ResultsUI(ui, {
+      onRematch: (vote) => this.conn.send({ type: "rematch", vote }),
     });
     this.panel = new PowerPanel(ui, {
       isMyTurn: () => this.isMyTurn(),
@@ -86,6 +95,7 @@ class App {
 
     this.wireConnection();
     this.wirePointer();
+    this.startPing();
 
     // Debug handle — open browser devtools and call:
     //   __qr.debugGivePowers()   → gives every power to all your pieces
@@ -95,6 +105,13 @@ class App {
     this.lobby.showEntry(hashCode);
     this.audio.startLobbyMusic();
     this.conn.connect();
+  }
+
+  private startPing(): void {
+    setInterval(() => {
+      if (this.conn.connected) { this.pingAt = Date.now(); this.conn.send({ type: "ping" }); }
+      else this.hud.setLatency(null);
+    }, 3000);
   }
 
   debugGivePowers(): void {
@@ -144,15 +161,35 @@ class App {
       case "state":
         this.onState(m.state, m.events);
         break;
+      case "pong":
+        this.hud.setLatency(Math.max(0, Date.now() - this.pingAt));
+        break;
+      case "kicked":
+        this.onKicked();
+        break;
       default:
         break;
     }
+  }
+
+  private onKicked(): void {
+    this.token = "";
+    this.code = "";
+    this.inGame = false;
+    location.hash = "";
+    this.results.hide();
+    this.hud.clearBanner();
+    this.lobby.showEntry();
+    this.hud.toast("You were removed from the room by the host");
   }
 
   private onState(state: ClientGameState, events: GameEvent[]): void {
     const prevTurn = this.state?.currentPlayerId;
     const prevState = this.state; // snapshot before update (needed for animations)
     const pa = events.find((e) => e.type === "powerActivated");
+
+    // Rematch: the previous match ended and a fresh board just arrived.
+    if (this.state?.phase === "ended" && state.phase === "playing") this.onRematchRestart();
 
     if (!this.inGame) {
       this.inGame = true;
@@ -228,11 +265,24 @@ class App {
     this.playEvents(events, prevTurn, cinematic);
 
     if (state.phase === "ended") {
-      const winner = state.players.find((p) => p.id === state.winner);
-      this.hud.banner(state.winner === this.youId ? "You win! 🏆" : winner ? `${winner.name} wins!` : "Game over");
+      this.hud.clearBanner();
+      this.results.update(state); // results + rematch overlay (replaces the old banner)
     } else {
+      this.results.hide();
       this.hud.clearBanner();
     }
+  }
+
+  /** A fresh match arrived after a rematch vote — clear end-screen + stale selection. */
+  private onRematchRestart(): void {
+    this.results.hide();
+    this.hud.clearBanner();
+    this.selectedId = null;
+    this.pending = null;
+    this.candidates.clear();
+    this.perfectThemeActiveTurn = null;
+    this.view.setSelection(null);
+    this.view.setHighlights([]);
   }
 
   private playEvents(events: GameEvent[], prevTurn?: string, cinematic = false): void {
@@ -249,7 +299,10 @@ class App {
         default: break;
       }
     }
-    if (this.state && this.state.currentPlayerId !== prevTurn && this.isMyTurn()) this.audio.play("turn");
+    if (this.state && this.state.currentPlayerId !== prevTurn && this.isMyTurn()) {
+      this.audio.play("turn");
+      this.hud.flashYourTurn();
+    }
   }
 
   // --- interaction --------------------------------------------------------

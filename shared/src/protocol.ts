@@ -33,6 +33,25 @@ export type GameEvent =
   | { type: "gameOver"; winner: string | null };
 
 // ---------------------------------------------------------------------------
+// Match summary (end-of-game stats + awards). Built by the server when the game
+// ends; drives the results screen + rematch flow.
+// ---------------------------------------------------------------------------
+export interface PlayerMatchStat {
+  id: string;
+  captures: number;  // enemy pieces this player took
+  orbs: number;      // orbs collected
+  powers: number;    // powers activated
+  lost: number;      // own pieces lost
+  survived: boolean; // alive when the game ended
+}
+export interface MatchSummary {
+  stats: PlayerMatchStat[];
+  mvpId: string | null; // highest composite score
+  rounds: number;
+  durationMs: number;
+}
+
+// ---------------------------------------------------------------------------
 // Redacted client view of the game.
 // ---------------------------------------------------------------------------
 export interface ClientPiece {
@@ -82,6 +101,10 @@ export interface ClientGameState {
   winner: string | null;
   youId: string;
   log: LogEntry[];
+  // Present once the game has ended (phase === "ended"):
+  summary?: MatchSummary | null;
+  // Player ids who have voted to rematch (only meaningful in the ended phase).
+  rematchReady?: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -111,6 +134,8 @@ export type ClientMessage =
   | { type: "rejoin"; code: string; token: string }
   | { type: "setReady"; ready: boolean }
   | { type: "startGame" }
+  | { type: "kickPlayer"; playerId: string } // host removes a member from the lobby
+  | { type: "rematch"; vote: boolean }       // vote (or un-vote) to replay after a game ends
   | { type: "intent"; intent: Intent }
   | { type: "debugGivePowers" }
   | { type: "debugGivePower"; powerId: string; pieceId?: string }
@@ -122,4 +147,5 @@ export type ServerMessage =
   | { type: "roomJoined"; code: string; youId: string; token: string; lobby: LobbyView }
   | { type: "lobby"; lobby: LobbyView }
   | { type: "state"; state: ClientGameState; events: GameEvent[] }
+  | { type: "kicked" } // you were removed from the room by the host
   | { type: "pong" };

@@ -18,3 +18,14 @@ export function h(tag: string, attrs: Attrs = {}, children: (Node | string)[] = 
 export function clear(node: HTMLElement): void {
   while (node.firstChild) node.removeChild(node.firstChild);
 }
+
+/** A circular player emblem: the name's initial over a tint of the player color.
+ *  Shared by the lobby, HUD roster, and results screen. */
+export function avatar(name: string, color: string, size = 30): HTMLElement {
+  const initial = (name.trim()[0] ?? "?").toUpperCase();
+  return h(
+    "span",
+    { class: "avatar", style: `--pc:${color};width:${size}px;height:${size}px;font-size:${Math.round(size * 0.44)}px` },
+    [initial],
+  );
+}

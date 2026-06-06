@@ -16,9 +16,11 @@ import {
   pushLog,
   POWER_LIST,
 } from "@quadradius/shared";
-import type { GameEvent, GameState, Intent, LobbyPlayer, LobbyView } from "@quadradius/shared";
+import type { GameEvent, GameState, Intent, LobbyPlayer, LobbyView, MatchSummary, PlayerMatchStat } from "@quadradius/shared";
 import { TurnClock } from "./clock";
 import { buildClientState, cleanName, randomToken, send, shortId } from "./net";
+
+interface StatAccum { captures: number; orbs: number; powers: number; lost: number }
 
 export interface Member {
   id: string;
@@ -37,6 +39,11 @@ export class Room {
   game: GameState | null = null;
   private clock = new TurnClock();
   private seed: number = (Math.random() * 0x7fffffff) | 0;
+
+  // Per-match analytics + replay state.
+  private stats = new Map<string, StatAccum>();
+  private startedAt = 0;
+  private rematchVotes = new Set<string>();
 
   constructor(code: string, playerCount: number) {
     this.code = code;
@@ -90,12 +97,60 @@ export class Room {
     if (requesterId !== this.hostId) return "Only the host can start the game";
     if (!this.canStart()) return "Need at least 2 ready players";
     const seats = [...this.members.values()].filter((m) => m.connected);
-    this.game = createGame(this.seed, seats.map((m) => ({ id: m.id, name: m.name })));
-    this.game.turnDeadline = Date.now() + TURN_SECONDS * 1000;
+    this.beginGame(seats);
     this.broadcastLobby();
     this.broadcastState([]);
     this.syncClock();
     return null;
+  }
+
+  /** Build a fresh match for the given seats and reset per-match analytics. Shared
+   *  by the initial start and by rematch restarts (each uses a fresh board seed). */
+  private beginGame(seats: Member[]): void {
+    this.seed = (Math.random() * 0x7fffffff) | 0;
+    this.game = createGame(this.seed, seats.map((m) => ({ id: m.id, name: m.name })));
+    this.game.turnDeadline = Date.now() + TURN_SECONDS * 1000;
+    this.startedAt = Date.now();
+    this.rematchVotes.clear();
+    this.stats.clear();
+    for (const m of seats) this.stats.set(m.id, { captures: 0, orbs: 0, powers: 0, lost: 0 });
+  }
+
+  // --- host controls ------------------------------------------------------
+  /** Host removes a member while still in the lobby. Returns the kicked socket
+   *  (for the hub to notify + detach), or null if the kick wasn't allowed. */
+  kick(requesterId: string, targetId: string): WebSocket | null {
+    if (this.game) return null;                 // can't kick mid-match
+    if (requesterId !== this.hostId) return null;
+    if (targetId === this.hostId) return null;
+    const target = this.members.get(targetId);
+    if (!target) return null;
+    const ws = target.ws;
+    this.members.delete(targetId);
+    this.rematchVotes.delete(targetId);
+    this.broadcastLobby();
+    return ws;
+  }
+
+  // --- rematch ------------------------------------------------------------
+  setRematch(playerId: string, vote: boolean): void {
+    if (!this.game || this.game.phase !== GamePhase.Ended) return;
+    if (!this.members.has(playerId)) return;
+    if (vote) this.rematchVotes.add(playerId);
+    else this.rematchVotes.delete(playerId);
+    this.broadcastState([]);
+    this.maybeRestart();
+  }
+
+  /** When every connected member has voted to rematch, kick off a fresh match. */
+  private maybeRestart(): void {
+    if (!this.game || this.game.phase !== GamePhase.Ended) return;
+    const connected = [...this.members.values()].filter((m) => m.connected);
+    if (connected.length >= MIN_PLAYERS && connected.every((m) => this.rematchVotes.has(m.id))) {
+      this.beginGame(connected);
+      this.broadcastState([]);
+      this.syncClock();
+    }
   }
 
   lobbyView(): LobbyView {
@@ -121,13 +176,56 @@ export class Room {
       send(this.members.get(playerId)?.ws ?? null, { type: "error", message: "No game in progress" });
       return;
     }
+    const owners = this.ownerSnapshot();
     const { events, error } = applyIntent(this.game, playerId, intent, Date.now());
     if (error) {
       send(this.members.get(playerId)?.ws ?? null, { type: "error", message: error });
       return;
     }
+    this.accrue(playerId, events, owners);
     this.broadcastState(events);
     this.syncClock();
+  }
+
+  // --- match analytics ----------------------------------------------------
+  private ownerSnapshot(): Map<string, string> {
+    const m = new Map<string, string>();
+    if (this.game) for (const p of Object.values(this.game.pieces)) m.set(p.id, p.owner);
+    return m;
+  }
+
+  /** Tally captures/orbs/powers/losses from one batch of events. The acting
+   *  player is credited for captures; the pre-action owner map attributes losses. */
+  private accrue(actorId: string, events: GameEvent[], owners: Map<string, string>): void {
+    for (const e of events) {
+      if (e.type === "orbCollected") this.bump(e.player, "orbs");
+      else if (e.type === "powerActivated") this.bump(e.player, "powers");
+      else if (e.type === "captured") {
+        const victimOwner = owners.get(e.pieceId);
+        if (victimOwner) this.bump(victimOwner, "lost");
+        if (e.cause !== "resign") this.bump(actorId, "captures");
+      }
+    }
+  }
+
+  private bump(id: string, key: keyof StatAccum): void {
+    const s = this.stats.get(id);
+    if (s) s[key]++;
+  }
+
+  private summary(): MatchSummary | null {
+    if (!this.game || this.game.phase !== GamePhase.Ended) return null;
+    const stats: PlayerMatchStat[] = this.game.players.map((pl) => {
+      const s = this.stats.get(pl.id) ?? { captures: 0, orbs: 0, powers: 0, lost: 0 };
+      return { id: pl.id, captures: s.captures, orbs: s.orbs, powers: s.powers, lost: s.lost, survived: pl.alive };
+    });
+    let mvpId: string | null = null;
+    let best = -1;
+    for (const s of stats) {
+      const score = s.captures * 3 + s.orbs * 2 + s.powers + (s.survived ? 5 : 0);
+      if (score > best) { best = score; mvpId = s.id; }
+    }
+    return { stats, mvpId, rounds: this.game.round, durationMs: Date.now() - this.startedAt };
   }
 
   private syncClock(): void {
@@ -139,7 +237,9 @@ export class Room {
     if (!this.game || this.game.phase !== GamePhase.Playing) return;
     const cur = this.game.currentPlayerId;
     pushLog(this.game, "system", `${playerName(this.game, cur)}'s turn timed out`);
+    const owners = this.ownerSnapshot();
     const { events } = applyIntent(this.game, cur, { type: "endTurn" }, Date.now());
+    this.accrue(cur, events, owners);
     this.broadcastState(events);
     this.syncClock();
   }
@@ -185,7 +285,9 @@ export class Room {
     } else {
       const pl = this.game.players.find((p) => p.id === playerId);
       if (pl) pl.connected = false;
+      this.rematchVotes.delete(playerId);
       this.broadcastState([]); // their turns simply time out until they rejoin
+      this.maybeRestart();      // remaining players may now be unanimous on a rematch
     }
   }
 
@@ -197,9 +299,11 @@ export class Room {
 
   broadcastState(events: GameEvent[]): void {
     if (!this.game) return;
+    const summary = this.summary();
+    const rematchReady = [...this.rematchVotes];
     for (const m of this.members.values()) {
       if (!m.ws) continue;
-      send(m.ws, { type: "state", state: buildClientState(this.game, m.id), events });
+      send(m.ws, { type: "state", state: buildClientState(this.game, m.id, { summary, rematchReady }), events });
     }
   }
 }

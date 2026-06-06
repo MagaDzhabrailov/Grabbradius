@@ -5,8 +5,15 @@ import type {
   ClientPiece,
   ClientPlayer,
   GameState,
+  MatchSummary,
   ServerMessage,
 } from "@quadradius/shared";
+
+/** Per-recipient extras the Room layers on top of the pure redacted game view. */
+export interface StateExtras {
+  summary?: MatchSummary | null;
+  rematchReady?: string[];
+}
 
 export function send(ws: WebSocket | null, msg: ServerMessage): void {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
@@ -17,7 +24,7 @@ export function send(ws: WebSocket | null, msg: ServerMessage): void {
  * bluff layer is enforced. Own pieces include full inventories + flags; enemy
  * pieces expose only whether they carry *something*.
  */
-export function buildClientState(game: GameState, recipientId: string): ClientGameState {
+export function buildClientState(game: GameState, recipientId: string, extras: StateExtras = {}): ClientGameState {
   const territory = territoryControl(game);
 
   const flicker = game.round % 3 === 0; // invisible pieces blink into view every 3rd round
@@ -78,6 +85,8 @@ export function buildClientState(game: GameState, recipientId: string): ClientGa
     winner: game.winner,
     youId: recipientId,
     log: game.log,
+    summary: extras.summary ?? null,
+    rematchReady: extras.rematchReady ?? [],
   };
 }
 

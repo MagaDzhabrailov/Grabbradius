@@ -1,12 +1,13 @@
-import { MAX_PLAYERS, MIN_PLAYERS } from "@quadradius/shared";
+import { BOARD_SPECS, MAX_PLAYERS, MIN_PLAYERS } from "@quadradius/shared";
 import type { LobbyView } from "@quadradius/shared";
-import { clear, h } from "./dom";
+import { avatar, clear, h } from "./dom";
 
 export interface LobbyCallbacks {
   onCreate: (name: string, playerCount: number) => void;
   onJoin: (code: string, name: string) => void;
   onReady: (ready: boolean) => void;
   onStart: () => void;
+  onKick: (playerId: string) => void;
 }
 
 export class LobbyUI {
@@ -32,6 +33,15 @@ export class LobbyUI {
     for (let n = MIN_PLAYERS; n <= MAX_PLAYERS; n++) count.append(h("option", { value: n }, [`${n} players`]));
     const code = h("input", { class: "field", placeholder: "Room code", value: prefillCode, maxlength: "4" }) as HTMLInputElement;
 
+    // Live board preview for the chosen player count.
+    const spec = h("p", { class: "specline" });
+    const refreshSpec = () => {
+      const s = BOARD_SPECS[Number(count.value)];
+      spec.textContent = s ? `${s.width}×${s.height} board · ${s.piecesPerPlayer} pieces each` : "";
+    };
+    count.addEventListener("change", refreshSpec);
+    refreshSpec();
+
     const create = h("button", {
       class: "btn primary",
       onclick: () => {
@@ -53,7 +63,7 @@ export class LobbyUI {
       h("div", { class: "form" }, [
         h("label", {}, ["Name", name]),
         h("div", { class: "row2" }, [
-          h("label", {}, ["New game", count, create]),
+          h("label", {}, ["New game", count, spec, create]),
           h("label", {}, ["Existing game", code, join]),
         ]),
       ]),
@@ -69,17 +79,43 @@ export class LobbyUI {
     const isHost = !!me?.isHost;
     const ready = !!me?.ready;
     const connected = lobby.players.filter((p) => p.connected).length;
+    const readyCount = lobby.players.filter((p) => p.ready && p.connected).length;
+    const spec = BOARD_SPECS[lobby.playerCount];
+
+    // Room code with a one-tap copy-invite control.
+    const copyBtn = h("button", { class: "copybtn", title: "Copy invite link" }, ["Copy"]);
+    copyBtn.addEventListener("click", () => {
+      const url = `${location.origin}/#${lobby.code}`;
+      void navigator.clipboard?.writeText(url).then(
+        () => { copyBtn.textContent = "Copied!"; copyBtn.classList.add("done"); setTimeout(() => { copyBtn.textContent = "Copy"; copyBtn.classList.remove("done"); }, 1400); },
+        () => { copyBtn.textContent = "Failed"; setTimeout(() => (copyBtn.textContent = "Copy"), 1400); },
+      );
+    });
+
+    // Ready progress.
+    const progress = h("div", { class: "readybar" }, [
+      h("span", { class: "readyfill", style: `width:${(readyCount / Math.max(1, lobby.playerCount)) * 100}%` }),
+    ]);
 
     const list = h("div", { class: "playerlist" });
     for (const p of lobby.players) {
-      list.append(
-        h("div", { class: "playerrow" }, [
-          h("span", { class: "swatch", style: `background:${p.color}` }),
-          h("span", { class: "pname" }, [p.name + (p.id === youId ? " (you)" : "")]),
-          p.isHost ? h("span", { class: "tag host" }, ["host"]) : document.createTextNode(""),
-          h("span", { class: "tag " + (p.ready ? "ok" : "wait") }, [p.ready ? "ready" : "waiting"]),
+      const row = h("div", { class: "playerrow" + (p.connected ? "" : " off") }, [
+        avatar(p.name, p.color, 30),
+        h("span", { class: "pname" }, [p.name + (p.id === youId ? " (you)" : "")]),
+        p.isHost ? h("span", { class: "tag host" }, ["host"]) : document.createTextNode(""),
+        h("span", { class: "tag " + (p.ready ? "ok" : "wait") }, [
+          p.ready ? h("span", { class: "chk" }, ["✓"]) : document.createTextNode(""),
+          p.ready ? "ready" : "waiting",
         ]),
-      );
+      ]);
+      // Host can remove other players before the game starts.
+      if (isHost && !p.isHost) {
+        row.append(h("button", {
+          class: "kick", title: `Remove ${p.name}`,
+          onclick: () => this.cb.onKick(p.id),
+        }, ["✕"]));
+      }
+      list.append(row);
     }
 
     const readyBtn = h("button", {
@@ -95,8 +131,12 @@ export class LobbyUI {
 
     this.root.append(
       h("h1", { class: "logo small" }, ["GRABBRADIUS"]),
-      h("div", { class: "roomcode" }, ["Room code: ", h("b", {}, [lobby.code])]),
-      h("p", { class: "tagline" }, [`Share the code (or this URL) — ${connected}/${lobby.playerCount} joined`]),
+      h("div", { class: "roomcode" }, ["Room code", h("b", {}, [lobby.code]), copyBtn]),
+      h("div", { class: "lobbymeta" }, [
+        h("span", {}, [`${readyCount}/${lobby.playerCount} ready · ${connected} joined`]),
+        spec ? h("span", { class: "specchip" }, [`${spec.width}×${spec.height}`]) : document.createTextNode(""),
+      ]),
+      progress,
       list,
       h("div", { class: "row" }, [readyBtn, isHost ? startBtn : document.createTextNode("")]),
       isHost
