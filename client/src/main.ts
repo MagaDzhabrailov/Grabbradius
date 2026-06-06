@@ -12,10 +12,11 @@ import type {
 } from "@quadradius/shared";
 import { Connection } from "./net/connection";
 import { View } from "./render/view";
-import type { Highlight, PickResult } from "./render/view";
+import type { Highlight, PickResult, SfxInfo } from "./render/view";
 import { Hud } from "./ui/hud";
 import { LobbyUI } from "./ui/lobby";
 import { PowerPanel } from "./ui/powerpanel";
+import type { PowerActions } from "./ui/powercontrols";
 import { ResultsUI } from "./ui/results";
 import { AudioManager } from "./audio/audio";
 import { clientLegalMoves } from "./input/rules";
@@ -43,6 +44,7 @@ class App {
   private selectedId: string | null = null;
   private pending: { pieceId: string; power: PowerId; delta?: 1 | -1; mode: "tile" | "piece" } | null = null;
   private perfectThemeActiveTurn: string | null = null;
+  private outroActive = false; // end-game suspense bed is currently swelling
   private candidates = new Set<string>();
   private inGame = false;
   private animNonce = 0; // incremented each onState call; stale animation callbacks check this
@@ -64,7 +66,7 @@ class App {
 
     this.view = new View(appEl);
     // Pickup / perfect-form stingers fired from inside the renderer's animations.
-    this.view.onCue = (evt, info) => this.audio.cue(evt, info);
+    this.view.onCue = (evt, info) => this.onSfx(evt, info);
     this.lobby = new LobbyUI(ui, {
       onCreate: (name, count) => this.conn.send({ type: "createRoom", name, playerCount: count }),
       onJoin: (code, name) => this.conn.send({ type: "joinRoom", code, name }),
@@ -82,7 +84,7 @@ class App {
     this.results = new ResultsUI(ui, {
       onRematch: (vote) => this.conn.send({ type: "rematch", vote }),
     });
-    this.panel = new PowerPanel(ui, {
+    const powerActions: PowerActions = {
       isMyTurn: () => this.isMyTurn(),
       activateOrientation: (pid, power, o, delta) => this.activateOrientation(pid, power, o, delta),
       activateNone: (pid, power) => this.activateNone(pid, power),
@@ -91,10 +93,12 @@ class App {
       beginPiecePower: (pid, power) => this.beginPiecePower(pid, power),
       previewOrientation: (pid, power, o) => this.previewOrientation(pid, power, o),
       clearPreview: () => this.recomputeHighlights(),
-    });
+    };
+    this.panel = new PowerPanel(ui, powerActions);
 
     this.wireConnection();
     this.wirePointer();
+    this.wireButtonSfx();
     this.startPing();
 
     // Debug handle — open browser devtools and call:
@@ -105,6 +109,18 @@ class App {
     this.lobby.showEntry(hashCode);
     this.audio.startLobbyMusic();
     this.conn.connect();
+  }
+
+  /** Tactile click for lobby/HUD buttons. Skips power buttons (inside .pctrls)
+   *  since those fire their own dedicated SFX. Also unlocks the audio context. */
+  private wireButtonSfx(): void {
+    document.addEventListener("pointerdown", (e) => {
+      const btn = (e.target as HTMLElement | null)?.closest?.("button") as HTMLButtonElement | null;
+      if (btn && !btn.disabled && !btn.closest(".pctrls")) {
+        this.audio.resume();
+        this.audio.cue("ui");
+      }
+    }, true);
   }
 
   private startPing(): void {
@@ -176,6 +192,9 @@ class App {
     this.token = "";
     this.code = "";
     this.inGame = false;
+    this.outroActive = false;
+    this.audio.stopOutro();
+    this.audio.fadePieceTheme();
     location.hash = "";
     this.results.hide();
     this.hud.clearBanner();
@@ -217,20 +236,27 @@ class App {
       () => {
         if (this.animNonce !== nonce) return; // superseded — a newer state already applied
         this.state = state;
-        this.applyViewUpdate(state, events, prevTurn, true);
+        this.applyViewUpdate(state, events, prevTurn, true, prevState);
       },
-      (evt, info) => this.audio.cue(evt, info),
+      (evt, info) => this.onSfx(evt, info),
     );
     if (!animated) {
       // No cinematic — give immediate "cast" feedback for any activated power, then
       // apply state + play per-event sfx normally.
       if (pa && pa.type === "powerActivated") this.audio.playPower(pa.power);
       this.state = state;
-      this.applyViewUpdate(state, events, prevTurn, false);
+      this.applyViewUpdate(state, events, prevTurn, false, prevState);
     }
   }
 
-  private applyViewUpdate(state: ClientGameState, events: GameEvent[], prevTurn: string | undefined, cinematic: boolean): void {
+  /** Route a phase-sound through the audio engine AND let the renderer turn impact
+   *  cues into a camera kick — so the same hit that's voiced also shakes the screen. */
+  private onSfx(evt: string, info?: SfxInfo): void {
+    this.audio.cue(evt, info);
+    this.view.reactToCue(evt);
+  }
+
+  private applyViewUpdate(state: ClientGameState, events: GameEvent[], prevTurn: string | undefined, cinematic: boolean, prevState: ClientGameState | null = null): void {
     // Drop a stale selection (piece captured, or no longer ours).
     if (this.selectedId && !state.pieces.some((p) => p.id === this.selectedId && p.owner === this.youId)) {
       this.selectedId = null;
@@ -262,14 +288,42 @@ class App {
 
     this.recomputeHighlights();
 
-    this.playEvents(events, prevTurn, cinematic);
+    this.playEvents(events, prevTurn, cinematic, prevState);
+
+    // End-game suspense bed: swell as a side nears elimination, muffle on the result.
+    this.updateOutroMusic(state);
 
     if (state.phase === "ended") {
+      // A Perfect-Piece theme can still be looping from the deciding turn — stop it
+      // so it doesn't bleed across the results screen (and into a rematch).
+      if (this.perfectThemeActiveTurn !== null) { this.perfectThemeActiveTurn = null; this.audio.fadePieceTheme(); }
       this.hud.clearBanner();
       this.results.update(state); // results + rematch overlay (replaces the old banner)
     } else {
       this.results.hide();
       this.hud.clearBanner();
+    }
+  }
+
+  /** End-game suspense / outro layer. Keyed on the most fragile surviving side so
+   *  it generalises to any player count: as someone is whittled down to their last
+   *  piece or two the custom outro track swells in (clear); once the match is
+   *  decided it ducks to a muffled, far-off version under the results screen. */
+  private updateOutroMusic(state: ClientGameState): void {
+    if (state.phase === "ended") {
+      if (this.outroActive) this.audio.muffleOutro();
+      return;
+    }
+    if (state.phase !== "playing") return;
+    const alive = state.players.filter((p) => p.alive).map((p) => p.pieceCount);
+    if (alive.length < 2) return; // not a contest anymore
+    const fewest = Math.min(...alive);
+    if (fewest <= 2) {
+      this.outroActive = true;
+      this.audio.startOutro(fewest <= 1 ? 1 : 0.6); // last piece = full dread
+    } else if (this.outroActive && fewest >= 4) {
+      this.outroActive = false; // tension eased (pieces regained) — pull it back
+      this.audio.stopOutro();
     }
   }
 
@@ -281,17 +335,24 @@ class App {
     this.pending = null;
     this.candidates.clear();
     this.perfectThemeActiveTurn = null;
+    this.audio.fadePieceTheme(); // kill any Perfect-Piece theme left over from last match
+    this.outroActive = false;
+    this.audio.stopOutro();      // and the end-game suspense bed
     this.view.setSelection(null);
     this.view.setHighlights([]);
   }
 
-  private playEvents(events: GameEvent[], prevTurn?: string, cinematic = false): void {
+  private playEvents(events: GameEvent[], prevTurn?: string, cinematic = false, prevState: ClientGameState | null = null): void {
     for (const e of events) {
       switch (e.type) {
         // move/capture are visualised (and voiced) by a running cinematic — skip them
         // there so the dedicated phase sounds aren't doubled by generic beeps.
         case "moved":         if (!cinematic) this.audio.play("move"); break;
-        case "captured":      if (!cinematic) this.audio.play("capture"); break;
+        case "captured":
+          if (!cinematic) { this.audio.play("capture"); }
+          // Soul-wisp burst in the victim's colour (owner taken from the pre-update snapshot).
+          this.view.spawnCaptureBurst(e.x, e.y, this.victimColor(e.pieceId, prevState));
+          break;
         case "orbCollected":  this.audio.play("orb"); break;
         case "orbsSpawned":   this.audio.play("orbSpawn"); break;
         // powerActivated cast is handled in onState (immediate feedback / cinematic-owned).
@@ -312,6 +373,12 @@ class App {
 
   private piece(id: string | null): ClientPiece | undefined {
     return id ? this.state?.pieces.find((p) => p.id === id) : undefined;
+  }
+
+  /** Colour of a (now-captured) piece's owner, read from the pre-update snapshot. */
+  private victimColor(pieceId: string, prevState: ClientGameState | null): string {
+    const victim = prevState?.pieces.find((q) => q.id === pieceId);
+    return prevState?.players.find((pl) => pl.id === victim?.owner)?.color ?? "#ffd089";
   }
 
   private wirePointer(): void {
@@ -406,7 +473,7 @@ class App {
     this.pending = null;
     this.candidates.clear();
     this.view.setSelection(null);
-    if (this.state) this.panel.update(this.state, null);
+    if (this.state) { this.panel.update(this.state, null); }
     this.recomputeHighlights();
   }
 

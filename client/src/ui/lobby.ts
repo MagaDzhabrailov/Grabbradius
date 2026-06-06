@@ -10,10 +10,26 @@ export interface LobbyCallbacks {
   onKick: (playerId: string) => void;
 }
 
+/** Handles into the persistent room DOM so updates patch in place (no flicker). */
+interface RoomDyn {
+  readyFill: HTMLElement;
+  meta: HTMLElement;
+  readyBtn: HTMLButtonElement;
+  startBtn: HTMLButtonElement | null;
+  rows: Map<string, { row: HTMLElement; tag: HTMLElement }>;
+}
+
 export class LobbyUI {
   readonly root: HTMLElement;
   private cb: LobbyCallbacks;
   private youId = "";
+
+  // The room screen is built once per structural change (player set / host / you)
+  // and then patched in place. Rebuilding it on every lobby tick re-ran the row
+  // entry animations, which made the list flash/disappear when someone readied up.
+  private roomSig = "";
+  private roomDyn: RoomDyn | null = null;
+  private myReady = false;
 
   constructor(parent: HTMLElement, cb: LobbyCallbacks) {
     this.cb = cb;
@@ -27,6 +43,8 @@ export class LobbyUI {
 
   showEntry(prefillCode = ""): void {
     this.root.style.display = "";
+    this.roomSig = "";        // returning to entry invalidates any built room
+    this.roomDyn = null;
     clear(this.root);
     const name = h("input", { class: "field", placeholder: "Your name", value: this.savedName(), maxlength: "16" }) as HTMLInputElement;
     const count = h("select", { class: "field" }) as HTMLSelectElement;
@@ -73,13 +91,23 @@ export class LobbyUI {
   showRoom(lobby: LobbyView, youId: string): void {
     this.youId = youId;
     this.root.style.display = "";
-    clear(this.root);
 
     const me = lobby.players.find((p) => p.id === youId);
     const isHost = !!me?.isHost;
-    const ready = !!me?.ready;
-    const connected = lobby.players.filter((p) => p.connected).length;
-    const readyCount = lobby.players.filter((p) => p.ready && p.connected).length;
+    // Signature captures everything that changes the room's *structure*. Ready /
+    // connected / count changes do NOT change it, so they patch in place.
+    const sig = `${youId}|${isHost ? "host" : "guest"}|${lobby.players.map((p) => `${p.id}:${p.isHost ? "h" : ""}`).join(",")}`;
+
+    if (sig !== this.roomSig || !this.roomDyn) {
+      this.buildRoom(lobby, youId, isHost);
+      this.roomSig = sig;
+    }
+    this.updateRoom(lobby, youId, isHost);
+  }
+
+  /** (Re)build the full room screen — only on structural changes. */
+  private buildRoom(lobby: LobbyView, youId: string, isHost: boolean): void {
+    clear(this.root);
     const spec = BOARD_SPECS[lobby.playerCount];
 
     // Room code with a one-tap copy-invite control.
@@ -92,21 +120,18 @@ export class LobbyUI {
       );
     });
 
-    // Ready progress.
-    const progress = h("div", { class: "readybar" }, [
-      h("span", { class: "readyfill", style: `width:${(readyCount / Math.max(1, lobby.playerCount)) * 100}%` }),
-    ]);
+    const readyFill = h("span", { class: "readyfill" });
+    const meta = h("span", {});
 
     const list = h("div", { class: "playerlist" });
+    const rows = new Map<string, { row: HTMLElement; tag: HTMLElement }>();
     for (const p of lobby.players) {
-      const row = h("div", { class: "playerrow" + (p.connected ? "" : " off") }, [
+      const tag = h("span", { class: "tag" });
+      const row = h("div", { class: "playerrow" }, [
         avatar(p.name, p.color, 30),
         h("span", { class: "pname" }, [p.name + (p.id === youId ? " (you)" : "")]),
         p.isHost ? h("span", { class: "tag host" }, ["host"]) : document.createTextNode(""),
-        h("span", { class: "tag " + (p.ready ? "ok" : "wait") }, [
-          p.ready ? h("span", { class: "chk" }, ["✓"]) : document.createTextNode(""),
-          p.ready ? "ready" : "waiting",
-        ]),
+        tag,
       ]);
       // Host can remove other players before the game starts.
       if (isHost && !p.isHost) {
@@ -115,34 +140,65 @@ export class LobbyUI {
           onclick: () => this.cb.onKick(p.id),
         }, ["✕"]));
       }
+      rows.set(p.id, { row, tag });
       list.append(row);
     }
 
     const readyBtn = h("button", {
-      class: "btn " + (ready ? "" : "primary"),
-      onclick: () => this.cb.onReady(!ready),
-    }, [ready ? "Not ready" : "Ready up"]);
+      class: "btn",
+      onclick: () => this.cb.onReady(!this.myReady),
+    }, ["Ready up"]) as HTMLButtonElement;
 
-    const startBtn = h("button", {
-      class: "btn primary",
-      disabled: isHost && connected >= MIN_PLAYERS ? null : "disabled",
-      onclick: () => this.cb.onStart(),
-    }, ["Start game"]);
+    const startBtn = isHost
+      ? (h("button", { class: "btn primary", onclick: () => this.cb.onStart() }, ["Start game"]) as HTMLButtonElement)
+      : null;
 
     this.root.append(
       h("h1", { class: "logo small" }, ["GRABBRADIUS"]),
       h("div", { class: "roomcode" }, ["Room code", h("b", {}, [lobby.code]), copyBtn]),
       h("div", { class: "lobbymeta" }, [
-        h("span", {}, [`${readyCount}/${lobby.playerCount} ready · ${connected} joined`]),
+        meta,
         spec ? h("span", { class: "specchip" }, [`${spec.width}×${spec.height}`]) : document.createTextNode(""),
       ]),
-      progress,
+      h("div", { class: "readybar" }, [readyFill]),
       list,
-      h("div", { class: "row" }, [readyBtn, isHost ? startBtn : document.createTextNode("")]),
+      h("div", { class: "row" }, [readyBtn, startBtn ?? document.createTextNode("")]),
       isHost
         ? h("p", { class: "hint" }, ["You're the host. Start once everyone is ready."])
         : h("p", { class: "hint" }, ["Waiting for the host to start…"]),
     );
+
+    this.roomDyn = { readyFill, meta, readyBtn, startBtn, rows };
+  }
+
+  /** Patch the dynamic bits (ready states, counts, progress) without re-rendering. */
+  private updateRoom(lobby: LobbyView, youId: string, isHost: boolean): void {
+    const d = this.roomDyn;
+    if (!d) return;
+    const connected = lobby.players.filter((p) => p.connected).length;
+    const readyCount = lobby.players.filter((p) => p.ready && p.connected).length;
+    this.myReady = !!lobby.players.find((p) => p.id === youId)?.ready;
+
+    d.readyFill.style.width = `${(readyCount / Math.max(1, lobby.playerCount)) * 100}%`;
+    d.meta.textContent = `${readyCount}/${lobby.playerCount} ready · ${connected} joined`;
+
+    for (const p of lobby.players) {
+      const r = d.rows.get(p.id);
+      if (!r) continue;
+      r.row.classList.toggle("off", !p.connected);
+      r.tag.className = "tag " + (p.ready ? "ok" : "wait");
+      clear(r.tag);
+      if (p.ready) r.tag.append(h("span", { class: "chk" }, ["✓"]), document.createTextNode("ready"));
+      else r.tag.append(document.createTextNode("waiting"));
+    }
+
+    d.readyBtn.textContent = this.myReady ? "Not ready" : "Ready up";
+    d.readyBtn.classList.toggle("primary", !this.myReady);
+
+    if (d.startBtn) {
+      if (isHost && connected >= MIN_PLAYERS) d.startBtn.removeAttribute("disabled");
+      else d.startBtn.setAttribute("disabled", "disabled");
+    }
   }
 
   hide(): void {

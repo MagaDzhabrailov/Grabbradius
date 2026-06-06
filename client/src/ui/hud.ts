@@ -15,6 +15,7 @@ const RING_R = 21;
 const RING_C = 2 * Math.PI * RING_R;
 const EMOTES = ["gg", "nice!", "oops", "close one", "👍", "🔥", "😈", "gl hf"];
 
+
 export class Hud {
   private cb: HudCallbacks;
   private leftPanel: HTMLElement;
@@ -63,13 +64,16 @@ export class Hud {
 
     const head = h("div", { class: "hud-head" }, [
       h("span", { class: "logo tiny" }, ["GRABBRADIUS"]),
-      h("div", { class: "controls" }, [this.latencyEl, settingsBtn, fsBtn, resignBtn]),
+      h("div", { class: "controls" }, [settingsBtn, fsBtn, resignBtn]),
     ]);
 
     this.leftPanel = h("div", { class: "panel hud-left", style: "display:none" }, [
       head,
       this.settingsPop,
-      h("div", { class: "turnbar" }, [this.turnEl, ring]),
+      h("div", { class: "turnbar" }, [
+        h("div", { class: "turn-col" }, [this.turnEl, this.latencyEl]),
+        ring,
+      ]),
       this.rosterEl,
       h("div", { class: "logwrap" }, [this.logEl, emotes, chatInput]),
     ]);

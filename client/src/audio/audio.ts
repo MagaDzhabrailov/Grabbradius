@@ -18,6 +18,10 @@
 export let LOBBY_MUSIC_FILE  = "/music/theme.mp3";          // lobby background loop
 export let INGAME_MUSIC_FILE = "";                          // in-game background loop
 export let PIECE_THEME_FILE  = "/music/perfect_theme.mp3";  // plays while a Perfect Piece is selected
+// End-game SUSPENSE / outro bed. Swells in (clear) as a side is whittled down to
+// its last piece or two, then ducks to a muffled, far-off version on the victory
+// screen. Drop your own file here — until the file exists this no-ops silently.
+export let OUTRO_MUSIC_FILE  = "/music/outro.mp3";
 
 // ---------------------------------------------------------------------------
 // FILE OVERRIDES (optional). The engine synthesises every sound by default.
@@ -183,6 +187,15 @@ export class AudioManager {
   private themeFade:   ReturnType<typeof setInterval> | null = null;
   private readonly themeVolume = 0.4;
 
+  // outro / end-game suspense bed (routed through a lowpass for the "distant" duck)
+  private outroAudio:   HTMLAudioElement | null = null;
+  private outroSource:  MediaElementAudioSourceNode | null = null;
+  private outroFilter:  BiquadFilterNode | null = null;
+  private outroGain:    GainNode | null = null;
+  private outroFade:    ReturnType<typeof setInterval> | null = null;
+  private outroMuffled = false;
+  private readonly outroVolume = 0.5;
+
   muted = false;
   private readonly sfxVolume = 0.5;
   // Master level (0..1), persisted. Scales both the SFX bus and music elements.
@@ -282,6 +295,111 @@ export class AudioManager {
 
   private clearThemeFade(): void {
     if (this.themeFade) { clearInterval(this.themeFade); this.themeFade = null; }
+  }
+
+  // --- end-game suspense / outro --------------------------------------------
+  // A separate music layer (independent of the SFX bus + the lobby/perfect themes).
+  // It is routed through a lowpass biquad so we can roll off the highs and make it
+  // sound like it's playing "behind a wall" once the match is decided.
+
+  /** Swell the outro track in (idempotent — safe to call every state update).
+   *  `intensity` 0..1 nudges the target loudness as the board thins out. */
+  startOutro(intensity = 0.5): void {
+    const src = OUTRO_MUSIC_FILE;
+    if (!src) return;
+    this.resume();
+    const ctx = this.ctx;
+    const target = this.outroMuffled
+      ? this.outroVolume * 0.3
+      : this.outroVolume * (0.55 + 0.45 * clamp01(intensity));
+
+    if (!this.outroAudio) {
+      const a = new Audio(src);
+      a.loop = true;
+      this.outroAudio = a;
+      let routed = false;
+      if (ctx) {
+        try {
+          const node = ctx.createMediaElementSource(a);
+          const filt = ctx.createBiquadFilter();
+          filt.type = "lowpass";
+          filt.frequency.value = 20000; // wide open = present / clear
+          filt.Q.value = 0.6;
+          const g = ctx.createGain();
+          g.gain.value = 0.0001;
+          node.connect(filt).connect(g).connect(ctx.destination);
+          this.outroSource = node; this.outroFilter = filt; this.outroGain = g;
+          routed = true;
+        } catch { /* createMediaElementSource unsupported — fall back to element volume */ }
+      }
+      if (!routed) a.volume = 0;
+      void a.play().catch(() => {});
+    }
+    this.rampOutro(target, 5000); // ~5s swell
+  }
+
+  /** Duck the outro to a muffled, far-off version once the match is decided. */
+  muffleOutro(): void {
+    if (!this.outroAudio) return;
+    this.outroMuffled = true;
+    if (this.outroFilter && this.ctx) {
+      const now = this.ctx.currentTime;
+      const f = this.outroFilter.frequency;
+      f.cancelScheduledValues(now);
+      f.setValueAtTime(Math.max(40, f.value), now);
+      f.exponentialRampToValueAtTime(520, now + 1.4); // roll off highs → distant
+    }
+    this.rampOutro(this.outroVolume * 0.3, 1600);
+  }
+
+  /** Stop + tear down the outro (new match / leaving the room). */
+  stopOutro(): void {
+    const a = this.outroAudio;
+    if (!a) return;
+    this.outroAudio = null;
+    this.outroMuffled = false;
+    if (this.outroFade) { clearInterval(this.outroFade); this.outroFade = null; }
+    const src = this.outroSource, filt = this.outroFilter, g = this.outroGain;
+    this.outroSource = null; this.outroFilter = null; this.outroGain = null;
+    if (g && this.ctx) {
+      const now = this.ctx.currentTime;
+      g.gain.cancelScheduledValues(now);
+      g.gain.setValueAtTime(Math.max(0.0001, g.gain.value), now);
+      g.gain.linearRampToValueAtTime(0.0001, now + 0.5);
+    }
+    window.setTimeout(() => {
+      try { a.pause(); a.currentTime = 0; } catch { /* ignore */ }
+      try { src?.disconnect(); filt?.disconnect(); g?.disconnect(); } catch { /* ignore */ }
+    }, 560);
+  }
+
+  /** Ramp outro loudness toward `target` over `ms` — Web Audio gain when routed,
+   *  else a small interval on the element volume. */
+  private rampOutro(target: number, ms: number): void {
+    if (this.outroFade) { clearInterval(this.outroFade); this.outroFade = null; }
+    if (this.outroGain && this.ctx) {
+      const now = this.ctx.currentTime;
+      const g = this.outroGain.gain;
+      g.cancelScheduledValues(now);
+      g.setValueAtTime(Math.max(0.0001, g.value), now);
+      g.linearRampToValueAtTime(Math.max(0.0001, target), now + ms / 1000);
+      return;
+    }
+    const a = this.outroAudio;
+    if (!a) return;
+    const step = 50;
+    const delta = (target - a.volume) / Math.max(1, ms / step);
+    this.outroFade = setInterval(() => {
+      const cur = this.outroAudio;
+      if (!cur) { if (this.outroFade) { clearInterval(this.outroFade); this.outroFade = null; } return; }
+      const v = cur.volume + delta;
+      if ((delta >= 0 && v >= target) || (delta < 0 && v <= target)) {
+        cur.volume = clamp01(target);
+        if (this.outroFade) { clearInterval(this.outroFade); this.outroFade = null; }
+      } else {
+        cur.volume = clamp01(v);
+      }
+    }, step);
   }
 
   // --- engine lifecycle -----------------------------------------------------
@@ -478,6 +596,11 @@ type Synth = (a: AudioManager, info: CueInfo) => void;
 
 const SYNTH: Record<string, Synth> = {
   // ---- core game cues ----------------------------------------------------
+  // Tactile tick for lobby/HUD buttons (power buttons are excluded in main.ts).
+  ui: (a) => {
+    a.tone({ f: 430, f2: 560, type: "sine", dur: 0.045, gain: 0.06, attack: 0.001 });
+    a.noise({ dur: 0.02, type: "highpass", f: 3800, gain: 0.035 });
+  },
   select: (a) => { a.tone({ f: 540, f2: 660, type: "sine", dur: 0.09, gain: 0.18, attack: 0.004 }); },
   move:   (a) => {
     a.tone({ f: 300, f2: 430, type: "triangle", dur: 0.11, gain: 0.16 });

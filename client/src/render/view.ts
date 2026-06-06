@@ -59,6 +59,14 @@ export interface SfxInfo { i?: number; n?: number; dur?: number; intensity?: num
 /** Phase-sound callback: a cue name plus optional adaptive params. */
 export type AudioCb = (evt: string, info?: SfxInfo) => void;
 
+/** Audio cue name → camera-shake amplitude. The cinematics already voice these
+ *  impact phases; reactToCue() turns the same names into a screen kick. */
+const SHAKE_BY_CUE: Record<string, number> = {
+  kamikaze_explode: 0.55, beneficiary_crash: 0.62, bomb_land: 0.32,
+  tectonic_rumble: 0.42, lava_erupt: 0.3, sniper_hit: 0.26,
+  collapse_cast: 0.34, acid_pop: 0.2, emp_discharge: 0.22,
+};
+
 export class View {
   readonly renderer: THREE.WebGLRenderer;
   /** Set by the app: plays a one-shot sound for non-cinematic moments (pickups, perfect form). */
@@ -120,6 +128,12 @@ export class View {
   private h = 0;
   private state: ClientGameState | null = null;
   private clock = new THREE.Clock();
+
+  // Camera "juice": shake amplitude (decays each frame) + hit-stop timer (slows the
+  // sim briefly on heavy impacts). cameraBase is the rest position to shake around.
+  private cameraBase = new THREE.Vector3(0, 14, 4);
+  private shakeAmp = 0;
+  private hitStopT = 0;
 
   // Floating space-dust particle field (ambient depth around the board).
   private dust: THREE.Points | null = null;
@@ -408,6 +422,7 @@ export class View {
     // (z = +span/2) sits ~20° from the view axis, giving ~2° of padding inside the
     // 22° half-FOV for every supported board size (10×8 up to 16×16).
     this.camera.position.set(0, span * 1.35, span * 0.28);
+    this.cameraBase.copy(this.camera.position);
     this.camera.lookAt(0, 0, 0);
   }
 
@@ -915,8 +930,12 @@ export class View {
 
   // --- loop -----------------------------------------------------------------
   private frame(): void {
-    const dt = Math.min(this.clock.getDelta(), 0.05);
+    const realDt = Math.min(this.clock.getDelta(), 0.05);
+    // Hit-stop: scale the sim clock toward freeze for a few frames on heavy impacts.
+    let dt = realDt;
+    if (this.hitStopT > 0) { this.hitStopT -= realDt; dt = realDt * 0.06; }
     const t = this.clock.elapsedTime;
+    this.applyCameraShake(realDt);
     this.updateDust(dt);
     for (const pv of this.pieceMeshes.values()) {
       pv.group.position.lerp(pv.target, 1 - Math.pow(0.0015, dt));
@@ -933,6 +952,105 @@ export class View {
     if (this.effects.length)
       this.effects = this.effects.filter((e) => { const a = e.update(dt); if (!a) e.dispose(); return a; });
     this.composer.render();
+  }
+
+  // --- camera juice: shake / hit-stop / capture burst -----------------------
+
+  /** Kick the camera. `intensity` ~0.12 (light capture) … 0.6 (huge explosion). */
+  shake(intensity = 0.3): void {
+    this.shakeAmp = Math.min(0.7, Math.max(this.shakeAmp, intensity));
+  }
+
+  /** Briefly slow the sim for a weighty freeze-frame on heavy hits. */
+  hitStop(sec = 0.05): void {
+    this.hitStopT = Math.max(this.hitStopT, sec);
+  }
+
+  /** Map explosion-ish audio cues → a camera kick (called from the app's sfx hook,
+   *  so the same phase that voices an impact also shakes the screen). */
+  reactToCue(name: string): void {
+    const amp = SHAKE_BY_CUE[name];
+    if (amp == null) return;
+    this.shake(amp);
+    if (amp >= 0.45) this.hitStop(0.05);
+  }
+
+  private applyCameraShake(dt: number): void {
+    if (this.shakeAmp <= 0.0008) {
+      if (this.shakeAmp !== 0) {
+        this.shakeAmp = 0;
+        this.camera.position.copy(this.cameraBase);
+        this.camera.lookAt(0, 0, 0);
+      }
+      return;
+    }
+    const a = this.shakeAmp;
+    this.camera.position.set(
+      this.cameraBase.x + (Math.random() * 2 - 1) * a,
+      this.cameraBase.y + (Math.random() * 2 - 1) * a * 0.6,
+      this.cameraBase.z + (Math.random() * 2 - 1) * a,
+    );
+    this.camera.lookAt(0, 0, 0);
+    this.shakeAmp *= Math.pow(0.0009, dt); // fast decay (~0.2 s tail)
+  }
+
+  /** A short particle puff + a rising "soul wisp" in the victim's colour at a tile.
+   *  Fired on every capture so even a plain take reads with a little flourish. */
+  spawnCaptureBurst(x: number, y: number, colorHex: string): void {
+    if (!this.state) return;
+    const elev = this.state.tiles[y * this.state.width + x]?.elevation ?? 0;
+    const cx = this.worldX(x), cy = this.tileTopY(elev) + 0.14, cz = this.worldZ(y);
+    const color = new THREE.Color(colorHex);
+
+    const COUNT = 22;
+    const positions = new Float32Array(COUNT * 3);
+    const vel = new Float32Array(COUNT * 3);
+    for (let i = 0; i < COUNT; i++) {
+      positions[i * 3] = cx; positions[i * 3 + 1] = cy; positions[i * 3 + 2] = cz;
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 0.4 + Math.random() * 1.1;
+      vel[i * 3] = Math.cos(ang) * spd;
+      vel[i * 3 + 1] = 1.4 + Math.random() * 2.2;
+      vel[i * 3 + 2] = Math.sin(ang) * spd;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    const mat = new THREE.PointsMaterial({ size: 0.17, map: this.glowTex, color, transparent: true, opacity: 1, depthWrite: false, blending: THREE.AdditiveBlending, sizeAttenuation: true });
+    const pts = new THREE.Points(geo, mat);
+    pts.renderOrder = 6;
+    this.scene.add(pts);
+
+    const wisp = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color, transparent: true, opacity: 0.85, depthWrite: false, blending: THREE.AdditiveBlending }));
+    wisp.scale.setScalar(0.55);
+    wisp.position.set(cx, cy, cz);
+    this.scene.add(wisp);
+
+    const LIFE = 0.85;
+    let life = 0;
+    this.effects.push({
+      update: (dt) => {
+        life += dt;
+        const k = Math.min(1, life / LIFE);
+        const arr = geo.attributes.position.array as Float32Array;
+        for (let i = 0; i < COUNT; i++) {
+          vel[i * 3 + 1] -= 5.0 * dt; // gravity
+          arr[i * 3] += vel[i * 3] * dt;
+          arr[i * 3 + 1] += vel[i * 3 + 1] * dt;
+          arr[i * 3 + 2] += vel[i * 3 + 2] * dt;
+        }
+        geo.attributes.position.needsUpdate = true;
+        mat.opacity = 1 - k;
+        mat.size = 0.17 * (1 - 0.45 * k);
+        wisp.position.y += 1.7 * dt;
+        wisp.scale.setScalar(0.55 + k * 0.8);
+        (wisp.material as THREE.SpriteMaterial).opacity = Math.max(0, 0.85 * (1 - k * 1.15));
+        return life < LIFE;
+      },
+      dispose: () => {
+        this.scene.remove(pts); geo.dispose(); mat.dispose();
+        this.scene.remove(wisp); (wisp.material as THREE.SpriteMaterial).dispose();
+      },
+    });
   }
 
   // --- Perfect Piece: Cell-face embossed tile + crackling team-color lightning --

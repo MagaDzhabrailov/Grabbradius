@@ -1,26 +1,10 @@
 import { POWER_DEFS, POWER_LIST, PowerId } from "@quadradius/shared";
-import type { ClientGameState, ClientPiece, Orientation } from "@quadradius/shared";
+import type { ClientGameState } from "@quadradius/shared";
 import { clear, h } from "./dom";
 import { attachPanelChrome } from "./panelchrome";
+import { buildPowerControls, type PowerActions } from "./powercontrols";
 
-const CAT_ICON: Record<string, string> = {
-  Mobility: "🏃", Terrain: "⛰️", Combat: "⚔️", Defense: "🛡️",
-  Utility: "🔧", Synergy: "✨", Network: "📡",
-};
-const iconFor = (cat: string): string => CAT_ICON[cat] ?? "◆";
-
-export interface PowerActions {
-  isMyTurn: () => boolean;
-  activateOrientation: (pieceId: string, power: PowerId, orientation: Orientation, delta?: 1 | -1) => void;
-  activateNone: (pieceId: string, power: PowerId) => void;
-  activateDelta: (pieceId: string, power: PowerId, delta: 1 | -1) => void;
-  beginTilePower: (pieceId: string, power: PowerId, delta?: 1 | -1) => void;
-  beginPiecePower: (pieceId: string, power: PowerId) => void;
-  previewOrientation: (pieceId: string, power: PowerId, orientation: Orientation) => void;
-  clearPreview: () => void;
-}
-
-const OLABEL: Record<Orientation, string> = { row: "Row", column: "Col", radial: "Rad" };
+export type { PowerActions };
 
 export class PowerPanel {
   private root: HTMLElement;
@@ -118,65 +102,12 @@ export class PowerPanel {
       const def = POWER_DEFS[id];
       const row = h("div", { class: "power rar-" + def.rarity }, [
         h("div", { class: "phead" }, [
-          h("span", { class: "picon", title: def.category }, [iconFor(def.category)]),
           h("span", { class: "ptitle" }, [def.name]),
           this.pips(count),
           this.makeQ(def.description),
         ]),
       ]);
-      const controls = h("div", { class: "pctrls" });
-
-      if (def.target === "rcr") {
-        const orientations = def.orientations ?? ["row", "column", "radial"];
-        if (def.signed) {
-          for (const sign of [1, -1] as const) {
-            for (const o of orientations) {
-              controls.append(this.orientBtn(piece.id, id, o, disabled, `${sign === 1 ? "Wall" : "Trench"} ${OLABEL[o]}`, sign));
-            }
-          }
-        } else {
-          for (const o of orientations) {
-            controls.append(this.orientBtn(piece.id, id, o, disabled, OLABEL[o]));
-          }
-        }
-      } else if (def.target === "tile") {
-        if (def.signed) {
-          controls.append(this.tileBtn(piece.id, id, "Raise", disabled, 1));
-          controls.append(this.tileBtn(piece.id, id, "Lower", disabled, -1));
-        } else {
-          controls.append(this.tileBtn(piece.id, id, "Use", disabled));
-        }
-      } else if (def.target === "piece") {
-        controls.append(
-          h("button", {
-            class: "btn small",
-            disabled: disabled ? "disabled" : null,
-            onclick: () => !disabled && this.activate(() => this.actions.beginPiecePower(piece.id, id)),
-          }, ["Pick target"]),
-        );
-      } else if (def.signed) {
-        // Signed instant-cast with no target (e.g. Raise/Lower own tile).
-        for (const [label, delta] of [["Raise", 1], ["Lower", -1]] as const) {
-          controls.append(h("button", {
-            class: "btn small",
-            disabled: disabled ? "disabled" : null,
-            onclick: () => !disabled && this.activate(() => this.actions.activateDelta(piece.id, id, delta)),
-          }, [label]));
-        }
-      } else {
-        // target === "none". Split powers carry a baked orientation; preview it on hover.
-        const o = def.bakedOrientation;
-        controls.append(
-          h("button", {
-            class: "btn small",
-            disabled: disabled ? "disabled" : null,
-            onmouseenter: () => { if (!disabled && o) this.actions.previewOrientation(piece.id, id, o); },
-            onmouseleave: () => { if (o) this.actions.clearPreview(); },
-            onclick: () => !disabled && this.activate(() => this.actions.activateNone(piece.id, id)),
-          }, ["Use"]),
-        );
-      }
-      row.append(controls);
+      row.append(buildPowerControls(piece.id, id, def, this.actions, disabled, (fn) => this.activate(fn)));
       this.bodyEl.append(row);
     }
   }
@@ -197,24 +128,6 @@ export class PowerPanel {
     return el;
   }
 
-  private orientBtn(pieceId: string, power: PowerId, o: Orientation, disabled: boolean, label: string, delta?: 1 | -1): HTMLElement {
-    return h("button", {
-      class: "btn small",
-      disabled: disabled ? "disabled" : null,
-      onmouseenter: () => !disabled && this.actions.previewOrientation(pieceId, power, o),
-      onmouseleave: () => this.actions.clearPreview(),
-      onclick: () => !disabled && this.activate(() => this.actions.activateOrientation(pieceId, power, o, delta)),
-    }, [label]);
-  }
-
-  private tileBtn(pieceId: string, power: PowerId, label: string, disabled: boolean, delta?: 1 | -1): HTMLElement {
-    return h("button", {
-      class: "btn small",
-      disabled: disabled ? "disabled" : null,
-      onclick: () => !disabled && this.activate(() => this.actions.beginTilePower(pieceId, power, delta)),
-    }, [label]);
-  }
-
   private renderPool(): void {
     const byCat = new Map<string, typeof POWER_LIST>();
     for (const d of POWER_LIST) {
@@ -227,7 +140,6 @@ export class PowerPanel {
         this.bodyEl.append(
           h("div", { class: "pooldef rar-" + d.rarity + (d.implemented ? "" : " soon") }, [
             h("div", { class: "phead" }, [
-              h("span", { class: "picon", title: d.category }, [iconFor(d.category)]),
               h("span", { class: "ptitle" }, [d.name]),
               h("span", { class: "meta" }, [d.trigger]),
               d.implemented ? document.createTextNode("") : h("span", { class: "tag wait" }, ["soon"]),
