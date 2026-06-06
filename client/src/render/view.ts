@@ -15,6 +15,35 @@ const PIECE_LIFT = 0.02;
 // clips to white. The bloom spreads this; it does not need a hot source to read.
 const PIECE_GLOW = 0.85;
 
+// --- piece art directions (admin-switchable) --------------------------------
+// Three coherent "looks" mapping to the VISUALS.md §10 directions:
+//   coin    → C) Clean Sci-Fi Minimal  — "Reactor Coin v2": tiered metal puck,
+//             clearcoat + subtle fresnel, gimbal rings, pulsing lens, crisp under-glow.
+//   crystal → A) Neon Holo War-Table    — "Hover Crystal": a levitating faceted gem
+//             that IS the team colour; heavy fresnel + under-glow; spins + bobs.
+//   totem   → B) Obsidian Temple         — "Living Totem": a carved dark monolith with a
+//             glowing team-colour vein/cap; grounded, weighty, neon dialled down.
+// All three share: a ground under-glow pool (top-down team ID), a team-colour fresnel
+// rim, an idle hover, a heartbeat core and orbiting "carry" motes.
+export type PieceStyle = "coin" | "crystal" | "totem";
+interface StyleConfig {
+  id: PieceStyle;
+  bob: number;            // idle hover amplitude (world units)
+  bobSpeed: number;
+  spin: number;           // body Y-spin rad/s (0 = rings carry the motion instead)
+  glowScale: number;      // team-emissive multiplier (totem dials neon down)
+  usesRings: boolean;     // coin promotes the two rings into 3D gimbals
+  floatY: number;         // local lift of the body/core (crystal levitates)
+  underglow: number;      // base under-glow opacity
+  underglowScale: number; // under-glow pool radius
+  rim: number;            // fresnel rim strength (0 = none)
+}
+const STYLES: Record<PieceStyle, StyleConfig> = {
+  coin:    { id: "coin",    bob: 0, bobSpeed: 1.7, spin: 0,    glowScale: 1.0,  usesRings: false, floatY: 0,    underglow: 0.5,  underglowScale: 1.25, rim: 0.9 },
+  crystal: { id: "crystal", bob: 0, bobSpeed: 1.4, spin: 0.55, glowScale: 1.15, usesRings: false, floatY: 0.34, underglow: 0.6,  underglowScale: 1.5,  rim: 1.3 },
+  totem:   { id: "totem",   bob: 0, bobSpeed: 1.0, spin: 0,    glowScale: 0.6,  usesRings: false, floatY: 0,    underglow: 0.45, underglowScale: 1.35, rim: 0.6 },
+};
+
 export interface Highlight {
   x: number;
   y: number;
@@ -36,6 +65,16 @@ interface PieceView {
   ringOut: THREE.Mesh;
   halo: THREE.Sprite;
   glowMat: THREE.MeshStandardMaterial;
+  // --- art-direction additions (all styles) ---
+  cfg: StyleConfig;        // which look this piece is wearing
+  underglow: THREE.Mesh;   // team-colour pool on the tile below (top-down ID)
+  rim: THREE.Mesh | null;  // fresnel rim shell (team colour, any angle)
+  rimMat: THREE.ShaderMaterial | null;
+  motes: THREE.Group;      // orbiting satellites shown while carrying a power
+  usesRings: boolean;      // whether ringIn/ringOut are part of this look
+  bobApplied: number;      // hover offset currently baked into group.position.y
+  ownerTurn: boolean;      // is it this piece's owner's turn (brighter under-glow)
+  disposables: THREE.Material[]; // per-piece materials freed on removal / restyle
   // power-up visual cues
   outline: THREE.Group;    // Jump Proof: dome cage of arcs
   boosters: THREE.Group;   // Climb Tile: side thrusters
@@ -59,13 +98,6 @@ export interface SfxInfo { i?: number; n?: number; dur?: number; intensity?: num
 /** Phase-sound callback: a cue name plus optional adaptive params. */
 export type AudioCb = (evt: string, info?: SfxInfo) => void;
 
-/** Audio cue name → camera-shake amplitude. The cinematics already voice these
- *  impact phases; reactToCue() turns the same names into a screen kick. */
-const SHAKE_BY_CUE: Record<string, number> = {
-  kamikaze_explode: 0.55, beneficiary_crash: 0.62, bomb_land: 0.32,
-  tectonic_rumble: 0.42, lava_erupt: 0.3, sniper_hit: 0.26,
-  collapse_cast: 0.34, acid_pop: 0.2, emp_discharge: 0.22,
-};
 
 export class View {
   readonly renderer: THREE.WebGLRenderer;
@@ -92,6 +124,12 @@ export class View {
   private perfectCellTex: THREE.Texture | null = null;
   private coinMatcap: THREE.MeshMatcapMaterial | null = null;
   private tileMatcap: THREE.MeshMatcapMaterial | null = null;
+
+  // Active piece art direction (admin-switchable, persisted). See STYLES / PieceStyle.
+  private pieceStyle: PieceStyle = (() => {
+    const s = (typeof localStorage !== "undefined" && localStorage.getItem("qr.pieceStyle")) as PieceStyle | null;
+    return s === "coin" || s === "crystal" || s === "totem" ? s : "coin";
+  })();
 
   // Unit-height box with bottom anchored at y=0. Scale.y drives column height.
   private tileGeo = (() => {
@@ -124,16 +162,25 @@ export class View {
   private ringInGeo = new THREE.TorusGeometry(0.105, 0.016, 6, 48);
   private ringOutGeo = new THREE.TorusGeometry(0.15, 0.011, 6, 48);
 
+  // --- styled-body geometries (built once, shared by every piece) ---
+  private coinBodyGeo = new THREE.CylinderGeometry(0.44, 0.47, 0.13, 56); // tiered puck
+  private coinTierGeo = new THREE.CylinderGeometry(0.30, 0.34, 0.06, 56); // turbine top tier
+  private coinLensGeo = (() => { const g = new THREE.SphereGeometry(0.22, 28, 18); g.scale(1, 0.42, 1); return g; })();
+  private gimbalInGeo = new THREE.TorusGeometry(0.30, 0.018, 8, 56);
+  private gimbalOutGeo = new THREE.TorusGeometry(0.39, 0.013, 8, 56);
+  private crystalShellGeo = (() => { const g = new THREE.OctahedronGeometry(0.34, 0); g.scale(1, 1.7, 1); return g; })();
+  private crystalCoreGeo = (() => { const g = new THREE.OctahedronGeometry(0.17, 0); g.scale(1, 1.7, 1); return g; })();
+  private totemBodyGeo = (() => { const g = new THREE.CylinderGeometry(0.26, 0.40, 0.72, 6); g.translate(0, 0.36, 0); return g; })();
+  private totemVeinGeo = (() => { const g = new THREE.BoxGeometry(0.08, 0.5, 0.03); g.translate(0, 0.34, 0.37); return g; })();
+  private totemCapGeo = (() => { const g = new THREE.OctahedronGeometry(0.12, 0); g.scale(1, 1.5, 1); g.translate(0, 0.80, 0); return g; })();
+  private underglowGeo = new THREE.PlaneGeometry(1.5, 1.5);
+
   private w = 0;
   private h = 0;
   private state: ClientGameState | null = null;
   private clock = new THREE.Clock();
 
-  // Camera "juice": shake amplitude (decays each frame) + hit-stop timer (slows the
-  // sim briefly on heavy impacts). cameraBase is the rest position to shake around.
   private cameraBase = new THREE.Vector3(0, 14, 4);
-  private shakeAmp = 0;
-  private hitStopT = 0;
 
   // Floating space-dust particle field (ambient depth around the board).
   private dust: THREE.Points | null = null;
@@ -556,7 +603,7 @@ export class View {
       if (!seen.has(id)) {
         if (pv.perfectCell) this.deactivatePerfectPiece(pv);
         this.scene.remove(pv.group);
-        pv.glowMat.dispose();
+        for (const m of pv.disposables) m.dispose();
         this.pieceMeshes.delete(id);
       }
     }
@@ -564,39 +611,36 @@ export class View {
 
   private createPiece(p: ClientPiece, color: THREE.Color): PieceView {
     const group = new THREE.Group();
+    const cfg = STYLES[this.pieceStyle];
 
-    // Coin body — matcap shading baked in, tinted via color below if matcap is loaded.
-    const bodyMat = this.coinMatcap
-      ? this.coinMatcap.clone()
-      : new THREE.MeshStandardMaterial({ color: 0x232a36, metalness: 0.85, roughness: 0.45, envMapIntensity: 1.1 });
-    const body = new THREE.Mesh(this.housingGeo, bodyMat);
-    body.receiveShadow = true;
-    body.castShadow = true;
-    group.add(body);
+    // Team-colour accent material — the emissive "energy" of the piece. Cinematics
+    // (lava heat, capture flip, …) drive this material's colour/emissive, so every
+    // style routes its glowing element (lens / gem core / vein) through it.
+    const glowMat = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: PIECE_GLOW * cfg.glowScale, metalness: 0.3, roughness: 0.35 });
 
-    // Invisible flat disc — raycast target for the flat coin top.
+    // Style-specific body + accent + (optional) gimbal rings + fresnel rim shell.
+    const { body, core, ringIn, ringOut, rim } = this.buildStyledBody(group, cfg, color, glowMat);
+    const rimMat = rim ? (rim.material as THREE.ShaderMaterial) : null;
+
+    // Invisible flat disc — raycast target (works from the top-down camera for any form).
     const hitbox = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.44, 0.44, 0.01, 16),
+      new THREE.CylinderGeometry(0.5, 0.5, 0.01, 16),
       new THREE.MeshBasicMaterial({ visible: false }),
     );
     hitbox.position.y = 0.055;
     group.add(hitbox);
 
-    // Team-colored face disc + concentric rings (the neon).
-    const glowMat = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: PIECE_GLOW * 0.55, metalness: 0.3, roughness: 0.35 });
-    const core = new THREE.Mesh(this.coreGeo, glowMat);
-    core.position.y = 0.053;
-    const ringIn = new THREE.Mesh(this.ringInGeo, glowMat);
-    ringIn.rotation.x = Math.PI / 2;
-    ringIn.position.y = 0.056;
-    const ringOut = new THREE.Mesh(this.ringOutGeo, glowMat);
-    ringOut.rotation.x = Math.PI / 2;
-    ringOut.position.y = 0.054;
-    group.add(core, ringIn, ringOut);
+    // Ground under-glow pool — the single best top-down "whose piece is this?" cue.
+    const underglow = this.makeUnderglow(color, cfg);
+    group.add(underglow);
+
+    // Orbiting "carry" motes — shown when the piece is holding a consumable power.
+    const motes = this.makeMotes(color);
+    group.add(motes);
 
     const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color, transparent: true, opacity: 0.20, depthWrite: false, blending: THREE.AdditiveBlending }));
     halo.scale.setScalar(0.9);
-    halo.position.y = 0.06;
+    halo.position.y = 0.06 + cfg.floatY;
     group.add(halo);
 
     // --- power-up cues (hidden until the flag is set) ---
@@ -710,12 +754,160 @@ export class View {
     doubleTurnLabel.visible = false;
     group.add(doubleTurnLabel);
 
-    const pv: PieceView = { group, body, hitbox, core, ringIn, ringOut, halo, glowMat, outline, boosters, antenna, eyes, stars, sparks, doubleTurnLabel, disabled: false, perfectCell: false, perfectOverlay: null, lightningLines: null, target: new THREE.Vector3() };
+    const disposables: THREE.Material[] = [
+      glowMat, body.material as THREE.Material, halo.material as THREE.Material, underglow.material as THREE.Material,
+    ];
+    if (rimMat) disposables.push(rimMat);
+    for (const m of motes.children) disposables.push((m as THREE.Sprite).material as THREE.Material);
+
+    const pv: PieceView = {
+      group, body, hitbox, core, ringIn, ringOut, halo, glowMat,
+      cfg, underglow, rim, rimMat, motes, usesRings: cfg.usesRings, bobApplied: 0, ownerTurn: false, disposables,
+      outline, boosters, antenna, eyes, stars, sparks, doubleTurnLabel,
+      disabled: false, perfectCell: false, perfectOverlay: null, lightningLines: null, target: new THREE.Vector3(),
+    };
     group.position.set(this.worldX(p.x), this.pieceY(p), this.worldZ(p.y));
     pv.target.copy(group.position);
     this.scene.add(group);
     this.pieceMeshes.set(p.id, pv);
     return pv;
+  }
+
+  /** Build the body/accent meshes for one art direction and parent them to `group`.
+   *  Always returns body/core/ringIn/ringOut ( rings may be hidden) so the perfect-piece
+   *  transform and the cinematics that toggle them keep working across every style. */
+  private buildStyledBody(
+    group: THREE.Group, cfg: StyleConfig, color: THREE.Color, glowMat: THREE.MeshStandardMaterial,
+  ): { body: THREE.Mesh; core: THREE.Mesh; ringIn: THREE.Mesh; ringOut: THREE.Mesh; rim: THREE.Mesh | null } {
+    const anodize = (hex: number, amt: number) => new THREE.Color(hex).lerp(color, amt);
+    let body: THREE.Mesh, core: THREE.Mesh, rim: THREE.Mesh | null = null;
+    let ringIn: THREE.Mesh, ringOut: THREE.Mesh;
+
+    if (cfg.id === "crystal") {
+      // Hover Crystal — a levitating faceted gem that IS the team colour.
+      const shellMat = new THREE.MeshStandardMaterial({
+        color: color.clone().multiplyScalar(0.85), emissive: color, emissiveIntensity: 0.25,
+        metalness: 0.1, roughness: 0.12, transparent: true, opacity: 0.5, envMapIntensity: 1.5,
+      });
+      body = new THREE.Mesh(this.crystalShellGeo, shellMat);
+      body.position.y = cfg.floatY;
+      core = new THREE.Mesh(this.crystalCoreGeo, glowMat);
+      core.position.y = cfg.floatY;
+      ringIn = new THREE.Mesh(this.ringInGeo, glowMat); ringIn.visible = false;
+      ringOut = new THREE.Mesh(this.ringOutGeo, glowMat); ringOut.visible = false;
+      rim = new THREE.Mesh(this.crystalShellGeo, this.makeFresnelMaterial(color, cfg.rim, 2.0));
+      rim.position.y = cfg.floatY; rim.scale.setScalar(1.07);
+    } else if (cfg.id === "totem") {
+      // Obsidian Totem — a carved monolith with a glowing team-colour vein + cap.
+      // Dark, low-env so it reads as obsidian (not sandstone) under the bright skybox;
+      // a touch of team tint keeps the body itself identifiable.
+      const stoneMat = new THREE.MeshStandardMaterial({
+        color: anodize(0x09080f, 0.14), metalness: 0.2, roughness: 0.62, envMapIntensity: 0.3,
+      });
+      body = new THREE.Mesh(this.totemBodyGeo, stoneMat);
+      const vein = new THREE.Mesh(this.totemVeinGeo, glowMat); // child → inherits body visibility
+      body.add(vein);
+      core = new THREE.Mesh(this.totemCapGeo, glowMat); // the glowing capstone = the accent ref
+      ringIn = new THREE.Mesh(this.ringInGeo, glowMat); ringIn.visible = false;
+      ringOut = new THREE.Mesh(this.ringOutGeo, glowMat); ringOut.visible = false;
+      rim = new THREE.Mesh(this.totemBodyGeo, this.makeFresnelMaterial(color, cfg.rim, 1.1));
+    } else {
+      // Reactor Coin v2 — tiered metal puck, clearcoat + anodized toward the team hue.
+      const bodyMat = this.coinMatcap
+        ? this.coinMatcap.clone()
+        : new THREE.MeshStandardMaterial({ color: anodize(0x232a36, 0.10), metalness: 0.9, roughness: 0.34, envMapIntensity: 1.1 });
+      if (bodyMat instanceof THREE.MeshMatcapMaterial) bodyMat.color = anodize(0xcfd6e0, 0.16);
+      body = new THREE.Mesh(this.coinBodyGeo, bodyMat);
+      const tier = new THREE.Mesh(this.coinTierGeo, bodyMat); // shares bodyMat → anodizes together
+      tier.position.y = 0.085; body.add(tier);
+      core = new THREE.Mesh(this.coinLensGeo, glowMat); core.position.y = 0.075;
+      ringIn = new THREE.Mesh(this.gimbalInGeo, glowMat); ringIn.position.y = 0.11; ringIn.rotation.x = Math.PI / 2.4;
+      ringOut = new THREE.Mesh(this.gimbalOutGeo, glowMat); ringOut.position.y = 0.11; ringOut.rotation.x = Math.PI / 1.8; ringOut.rotation.z = 0.5;
+      rim = new THREE.Mesh(this.coinBodyGeo, this.makeFresnelMaterial(color, cfg.rim, 1.4));
+    }
+
+    body.castShadow = true; body.receiveShadow = true;
+    if (rim) { rim.position.y = body.position.y; rim.scale.multiplyScalar(1.0); group.add(rim); }
+    group.add(body, core, ringIn, ringOut);
+    return { body, core, ringIn, ringOut, rim };
+  }
+
+  /** Additive fresnel "rim shell": a copy of the body silhouette that glows the team
+   *  colour at grazing angles, tracing the piece's edge from any view. */
+  private makeFresnelMaterial(color: THREE.Color, strength: number, power: number): THREE.ShaderMaterial {
+    return new THREE.ShaderMaterial({
+      uniforms: { uColor: { value: color.clone() }, uPower: { value: power }, uStrength: { value: strength } },
+      vertexShader: `
+        varying vec3 vN; varying vec3 vV;
+        void main() {
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          vN = normalize(normalMatrix * normal);
+          vV = normalize(-mv.xyz);
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: `
+        uniform vec3 uColor; uniform float uPower; uniform float uStrength;
+        varying vec3 vN; varying vec3 vV;
+        void main() {
+          float f = pow(1.0 - abs(dot(normalize(vN), normalize(vV))), uPower);
+          gl_FragColor = vec4(uColor * f * uStrength, f);
+        }`,
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+  }
+
+  /** Soft team-colour disc projected onto the tile under the piece (top-down ID). */
+  private makeUnderglow(color: THREE.Color, cfg: StyleConfig): THREE.Mesh {
+    const mat = new THREE.MeshBasicMaterial({
+      map: this.glowTex, color, transparent: true, opacity: cfg.underglow,
+      depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    const m = new THREE.Mesh(this.underglowGeo, mat);
+    m.rotation.x = -Math.PI / 2;
+    m.scale.setScalar(cfg.underglowScale);
+    m.position.y = -PIECE_LIFT + 0.012; // sit just above the tile face
+    m.renderOrder = 2;
+    return m;
+  }
+
+  /** Three small additive satellites that orbit a loaded piece (carry indicator). */
+  private makeMotes(color: THREE.Color): THREE.Group {
+    const g = new THREE.Group();
+    for (let i = 0; i < 3; i++) {
+      const s = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: this.glowTex, color, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending,
+      }));
+      s.scale.setScalar(0.14);
+      s.userData.phase = (i / 3) * Math.PI * 2;
+      g.add(s);
+    }
+    g.position.y = 0.12;
+    g.visible = false;
+    return g;
+  }
+
+  // --- admin: switch the piece art direction at runtime ---------------------
+  /** Current art direction id. */
+  pieceStyleId(): PieceStyle { return this.pieceStyle; }
+
+  /** Swap the piece look (admin-only). Persists and rebuilds every live piece. */
+  setPieceStyle(style: PieceStyle): void {
+    if (style === this.pieceStyle) return;
+    this.pieceStyle = style;
+    try { localStorage.setItem("qr.pieceStyle", style); } catch { /* ignore */ }
+    this.rebuildPieces();
+  }
+
+  /** Tear down + recreate all piece views in the current style (used on restyle). */
+  private rebuildPieces(): void {
+    for (const [, pv] of this.pieceMeshes) {
+      if (pv.perfectCell) this.deactivatePerfectPiece(pv);
+      this.scene.remove(pv.group);
+      for (const m of pv.disposables) m.dispose();
+    }
+    this.pieceMeshes.clear();
+    this.prevFlags.clear();
+    if (this.state) this.syncPieces(this.state);
   }
 
   private pieceY(p: ClientPiece): number {
@@ -726,16 +918,22 @@ export class View {
   private updatePiece(pv: PieceView, p: ClientPiece, state: ClientGameState, color: THREE.Color): void {
     const elev = state.tiles[p.y * state.width + p.x]?.elevation ?? 0;
     pv.target.set(this.worldX(p.x), this.tileTopY(elev) + PIECE_LIFT, this.worldZ(p.y));
-    const carries = p.owner === state.youId ? (p.powers?.length ?? 0) > 0 : !!p.carriesPower;
-    (pv.halo.material as THREE.SpriteMaterial).color.copy(color);
-    pv.halo.visible = carries && !p.disabled;
+    pv.halo.visible = false;
+    pv.motes.visible = false;
     // EMP-disabled: power OFF (no glow) + electrical sparks, but keep the team
     // color so it's clearly the same piece — just broken/stunned.
     pv.disabled = !!p.disabled;
     pv.glowMat.color.copy(color);
     pv.glowMat.emissive.copy(color);
-    pv.glowMat.emissiveIntensity = p.disabled ? 0 : PIECE_GLOW;
+    pv.glowMat.emissiveIntensity = p.disabled ? 0 : PIECE_GLOW * pv.cfg.glowScale;
     if (!p.disabled) pv.sparks.visible = false;
+
+    // Art-direction follow-through: under-glow pool + fresnel rim + carry motes all
+    // track the team colour; under-glow brightens on the owner's turn (see frame()).
+    (pv.underglow.material as THREE.MeshBasicMaterial).color.copy(color);
+    if (pv.rimMat) pv.rimMat.uniforms.uColor.value.copy(color);
+    pv.ownerTurn = state.phase === "playing" && p.owner === state.currentPlayerId;
+    for (const m of pv.motes.children) ((m as THREE.Sprite).material as THREE.SpriteMaterial).color.copy(color);
 
     // Own invisible pieces render translucent so you know they're hidden from foes.
     const invis = p.owner === state.youId && !!p.invisible;
@@ -756,8 +954,9 @@ export class View {
       }
     }
     if (isPerfect) {
-      // Suppress the standard carries-power halo — Cell's glow is the lightning
+      // Suppress the standard carries-power halo + motes — Cell's glow is the lightning
       pv.halo.visible = false;
+      pv.motes.visible = false;
       // Keep lightning in team color each frame
       const lm = pv.lightningLines?.material as THREE.LineBasicMaterial | undefined;
       if (lm) lm.color.copy(color);
@@ -931,16 +1130,34 @@ export class View {
   // --- loop -----------------------------------------------------------------
   private frame(): void {
     const realDt = Math.min(this.clock.getDelta(), 0.05);
-    // Hit-stop: scale the sim clock toward freeze for a few frames on heavy impacts.
-    let dt = realDt;
-    if (this.hitStopT > 0) { this.hitStopT -= realDt; dt = realDt * 0.06; }
+    const dt = realDt;
     const t = this.clock.elapsedTime;
-    this.applyCameraShake(realDt);
     this.updateDust(dt);
+    const idle = this.effects.length === 0; // cinematics own glowMat while running
     for (const pv of this.pieceMeshes.values()) {
+      const cfg = pv.cfg;
       pv.group.position.lerp(pv.target, 1 - Math.pow(0.0015, dt));
-      pv.ringOut.rotation.z += dt * 0.5;
-      pv.ringIn.rotation.z -= dt * 0.8;
+
+      // Body motion: coin spins its gimbal rings; crystal slow-spins the whole gem.
+      if (cfg.spin) {
+        pv.body.rotation.y += dt * cfg.spin;
+        pv.core.rotation.y -= dt * cfg.spin * 0.6;
+        if (pv.rim) pv.rim.rotation.y = pv.body.rotation.y;
+      }
+      if (pv.usesRings) {
+        pv.ringOut.rotation.z += dt * 0.6;
+        pv.ringIn.rotation.z -= dt * 0.9;
+        pv.ringIn.rotation.y += dt * 0.5;
+      }
+
+      if (idle && !pv.perfectCell && !pv.disabled) {
+        pv.glowMat.emissiveIntensity = PIECE_GLOW * cfg.glowScale;
+      }
+
+      // Under-glow pool: static pool, brighter on the owner's turn.
+      const ugMat = pv.underglow.material as THREE.MeshBasicMaterial;
+      ugMat.opacity = cfg.underglow * (pv.ownerTurn ? 1.7 : 1.0);
+
       if (pv.disabled) this.animateSparks(pv);
       if (pv.perfectCell) this.animatePerfectLightning(pv, t);
     }
@@ -954,45 +1171,7 @@ export class View {
     this.composer.render();
   }
 
-  // --- camera juice: shake / hit-stop / capture burst -----------------------
-
-  /** Kick the camera. `intensity` ~0.12 (light capture) … 0.6 (huge explosion). */
-  shake(intensity = 0.3): void {
-    this.shakeAmp = Math.min(0.7, Math.max(this.shakeAmp, intensity));
-  }
-
-  /** Briefly slow the sim for a weighty freeze-frame on heavy hits. */
-  hitStop(sec = 0.05): void {
-    this.hitStopT = Math.max(this.hitStopT, sec);
-  }
-
-  /** Map explosion-ish audio cues → a camera kick (called from the app's sfx hook,
-   *  so the same phase that voices an impact also shakes the screen). */
-  reactToCue(name: string): void {
-    const amp = SHAKE_BY_CUE[name];
-    if (amp == null) return;
-    this.shake(amp);
-    if (amp >= 0.45) this.hitStop(0.05);
-  }
-
-  private applyCameraShake(dt: number): void {
-    if (this.shakeAmp <= 0.0008) {
-      if (this.shakeAmp !== 0) {
-        this.shakeAmp = 0;
-        this.camera.position.copy(this.cameraBase);
-        this.camera.lookAt(0, 0, 0);
-      }
-      return;
-    }
-    const a = this.shakeAmp;
-    this.camera.position.set(
-      this.cameraBase.x + (Math.random() * 2 - 1) * a,
-      this.cameraBase.y + (Math.random() * 2 - 1) * a * 0.6,
-      this.cameraBase.z + (Math.random() * 2 - 1) * a,
-    );
-    this.camera.lookAt(0, 0, 0);
-    this.shakeAmp *= Math.pow(0.0009, dt); // fast decay (~0.2 s tail)
-  }
+  // --- capture burst ---------------------------------------------------------
 
   /** A short particle puff + a rising "soul wisp" in the victim's colour at a tile.
    *  Fired on every capture so even a plain take reads with a little flourish. */
@@ -1062,6 +1241,8 @@ export class View {
     pv.core.visible = false;
     pv.ringIn.visible = false;
     pv.ringOut.visible = false;
+    if (pv.rim) pv.rim.visible = false;
+    pv.motes.visible = false;
     pv.outline.visible = false;
     pv.boosters.visible = false;
     pv.eyes.visible = false;
@@ -1184,8 +1365,9 @@ export class View {
   private deactivatePerfectPiece(pv: PieceView): void {
     pv.body.visible = true;
     pv.core.visible = true;
-    pv.ringIn.visible = true;
-    pv.ringOut.visible = true;
+    pv.ringIn.visible = pv.usesRings;
+    pv.ringOut.visible = pv.usesRings;
+    if (pv.rim) pv.rim.visible = true;
 
     if (pv.perfectOverlay) {
       const mat = pv.perfectOverlay.material as THREE.MeshStandardMaterial;

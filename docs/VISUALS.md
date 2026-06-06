@@ -149,15 +149,7 @@ Fix those seven and you're most of the way to a 10. Details below.
   motes at different depths for real parallax when the camera breathes.
 - 🟢 **God rays / volumetric shafts** from the key light through the dust — premium ambience.
 
-## 9. Camera
-- 🟢 **Idle camera breathing** — a tiny, slow orbit/parallax so the board is never dead
-  static. (Pairs with the `cameraBase` you already have for shake.)
-- 🟡 **Slightly lower hero angle** for big moments to show the board's 3D depth (it's quite
-  top-down now, which flattens the elevation you worked to build).
-- 🟡 **DoF tied to the selected piece** — rack focus to whatever's selected.
-- 🔴 **Killcam** (already in IDEAS) — keyframed camera + slow-mo on the final capture.
-
-## 10. The real 7→10 lever: pick ONE art direction
+## 9. The real 7→10 lever: pick ONE art direction
 The biggest jump isn't any single effect — it's **committing to one north star** and making
 every choice serve it. Three coherent directions, pick one:
 

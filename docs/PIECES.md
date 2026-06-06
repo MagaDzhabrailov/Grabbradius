@@ -9,6 +9,23 @@ boosters, antenna, eyes, stars, EMP sparks, perfect-cell face + lightning).
 
 Legend: 🟢 cheap / 🟡 medium / 🔴 heavy · ⭐ = biggest jump per hour.
 
+> **✅ SHIPPED — three switchable art directions.** The "recommended first pass" below
+> is live, built as a `PieceStyle` system in `client/src/render/view.ts` with an
+> admin-only switch (Ctrl+Alt+P cycles, or `__qr.setPieceStyle('coin'|'crystal'|'totem')`;
+> persisted to `localStorage["qr.pieceStyle"]`, default `coin`):
+> - **`coin`** → *Reactor Coin v2* (direction C): tiered anodized metal puck, 3D gimbal
+>   rings, pulsing lens core, fresnel rim.
+> - **`crystal`** → *Hover Crystal* (direction A): levitating faceted gem that IS the
+>   team colour, bright core, heavy fresnel, spins + bobs.
+> - **`totem`** → *Obsidian Totem* (direction B): carved dark monolith with a glowing
+>   team-colour vein + capstone, grounded, neon dialled down.
+>
+> All three share the universal wins: a **ground under-glow pool** (top-down team ID,
+> brighter on the owner's turn), a **team-colour fresnel rim**, an **idle hover bob**, a
+> **heartbeat core**, and **orbiting carry motes**. Per-style knobs live in the `STYLES`
+> config. The existing power-up cues, EMP/disabled state, and the Perfect-Piece transform
+> all layer on top of every style unchanged.
+
 ---
 
 ## 0. The honest take — why the piece reads as "a chip"

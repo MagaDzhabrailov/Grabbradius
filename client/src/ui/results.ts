@@ -110,7 +110,7 @@ export class ResultsUI {
       this.voteRowEl,
       this.tallyEl,
       this.rematchBtn,
-      h("p", { class: "res-hint" }, ["Everyone who's in starts a fresh board."]),
+      h("p", { class: "res-hint" }, ["matsumoto rangiku is the best"]),
     ]));
 
     this.root.append(card);

@@ -12,7 +12,7 @@ import type {
 } from "@quadradius/shared";
 import { Connection } from "./net/connection";
 import { View } from "./render/view";
-import type { Highlight, PickResult, SfxInfo } from "./render/view";
+import type { Highlight, PickResult, SfxInfo, PieceStyle } from "./render/view";
 import { Hud } from "./ui/hud";
 import { LobbyUI } from "./ui/lobby";
 import { PowerPanel } from "./ui/powerpanel";
@@ -99,10 +99,12 @@ class App {
     this.wireConnection();
     this.wirePointer();
     this.wireButtonSfx();
+    this.wireAdminKeys();
     this.startPing();
 
     // Debug handle — open browser devtools and call:
-    //   __qr.debugGivePowers()   → gives every power to all your pieces
+    //   __qr.debugGivePowers()      → gives every power to all your pieces
+    //   __qr.setPieceStyle('crystal'|'totem'|'coin')  → switch piece art direction
     (window as unknown as { __qr: App }).__qr = this;
 
     const hashCode = location.hash.replace(/^#/, "").toUpperCase().slice(0, 4);
@@ -121,6 +123,29 @@ class App {
         this.audio.cue("ui");
       }
     }, true);
+  }
+
+  /** Admin-only piece-style switch. Hidden keybind (not a public setting):
+   *  Ctrl+Alt+P cycles Coin → Crystal → Totem. Also callable from the console via
+   *  `__qr.setPieceStyle(...)`. The choice persists in localStorage. */
+  private wireAdminKeys(): void {
+    window.addEventListener("keydown", (e) => {
+      if (e.ctrlKey && e.altKey && (e.key === "p" || e.key === "P")) {
+        e.preventDefault();
+        this.cyclePieceStyle();
+      }
+    });
+  }
+
+  setPieceStyle(style: PieceStyle): void {
+    this.view.setPieceStyle(style);
+    this.hud.toast(`Piece style: ${style}`);
+  }
+
+  cyclePieceStyle(): void {
+    const order: PieceStyle[] = ["coin", "crystal", "totem"];
+    const next = order[(order.indexOf(this.view.pieceStyleId()) + 1) % order.length];
+    this.setPieceStyle(next);
   }
 
   private startPing(): void {
@@ -253,7 +278,6 @@ class App {
    *  cues into a camera kick — so the same hit that's voiced also shakes the screen. */
   private onSfx(evt: string, info?: SfxInfo): void {
     this.audio.cue(evt, info);
-    this.view.reactToCue(evt);
   }
 
   private applyViewUpdate(state: ClientGameState, events: GameEvent[], prevTurn: string | undefined, cinematic: boolean, prevState: ClientGameState | null = null): void {

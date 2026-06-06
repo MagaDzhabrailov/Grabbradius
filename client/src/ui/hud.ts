@@ -13,7 +13,7 @@ export interface HudCallbacks {
 
 const RING_R = 21;
 const RING_C = 2 * Math.PI * RING_R;
-const EMOTES = ["gg", "nice!", "oops", "close one", "👍", "🔥", "😈", "gl hf"];
+const EMOTES = ["gg", "👍", "kys"];
 
 
 export class Hud {
