@@ -3,6 +3,7 @@ import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
+import { GTAOPass } from "three/addons/postprocessing/GTAOPass.js";
 import { TileKind, ELEV_MIN } from "@quadradius/shared";
 import type { ClientGameState, ClientPiece, GameEvent } from "@quadradius/shared";
 
@@ -107,6 +108,8 @@ export class View {
   private camera: THREE.PerspectiveCamera;
   private composer: EffectComposer;
   private bloom: UnrealBloomPass;
+  private gtaoEnabled = false; // heaviest pass — off until the quality-tier setting lands
+  private gtao: GTAOPass | null = null;
   private raycaster = new THREE.Raycaster();
 
   private boardGroup = new THREE.Group();
@@ -133,12 +136,13 @@ export class View {
 
   // Unit-height box with bottom anchored at y=0. Scale.y drives column height.
   private tileGeo = (() => {
-    // Plain square box — clean flush tiles, no bevel. BoxGeometry's 6 face-groups let
-    // the top face and side walls take separate materials (top lighter, sides darker).
+    // BoxGeometry's 6 face-groups let the top face and side walls take separate
+    // materials (top face gets the bevel normal map, sides get the darker clay).
     const g = new THREE.BoxGeometry(TILE, 1, TILE);
     g.translate(0, 0.5, 0); // anchor bottom at y=0 so scale.y drives column height
     return g;
   })();
+  private tileNormalTex = makeTileNormalTexture();
   // Just the top-face square outline — placed at local y=1 (top of unit box) so it
   // tracks the column top correctly when the parent mesh is Y-scaled.
   private topEdgeGeo = (() => {
@@ -179,6 +183,7 @@ export class View {
   private h = 0;
   private state: ClientGameState | null = null;
   private clock = new THREE.Clock();
+  private firstTileSync = true; // snap tile heights on the first sync, animate after
 
   private cameraBase = new THREE.Vector3(0, 14, 4);
 
@@ -276,15 +281,28 @@ export class View {
     });
     this.composer = new EffectComposer(this.renderer, renderTarget);
     this.composer.addPass(new RenderPass(this.scene, this.camera));
+
+    // GTAO — soft contact ambient-occlusion where tiles meet and under piece bases.
+    // The single biggest "things feel solid and grounded" upgrade. Operates on the
+    // HDR beauty before bloom so glow still spreads over the darkened contacts.
+    // Gated behind a flag — it is the heaviest pass; left off by default until the
+    // quality-tier setting lands (see VISUALS sprint 2).
+    if (this.gtaoEnabled) {
+      this.gtao = new GTAOPass(this.scene, this.camera, window.innerWidth, window.innerHeight);
+      this.gtao.output = GTAOPass.OUTPUT.Default;
+      this.gtao.updateGtaoMaterial({ radius: 0.9, distanceExponent: 1.0, thickness: 1.0, scale: 1.0, samples: 16, screenSpaceRadius: false });
+      this.gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, radiusExponent: 1, rings: 2, samples: 8 });
+      this.composer.addPass(this.gtao);
+    }
+
     // Cinematic bloom. RenderPass writes linear HDR into the composer target (tone
-    // mapping is deferred to OutputPass), so the threshold operates in linear space:
-    //  - threshold 0.5 sits above the nebula/horizon (~0.12 lin) but catches the
-    //    neon emitters (cores, halos, tile highlights) for a soft coloured bleed.
-    //  - moderate strength + wide radius spread that glow; because the emitters are
-    //    kept dim (PIECE_GLOW), it bleeds as colour rather than clipping to white —
-    //    a faint tangible glow, not a blinding blow-out.
-    this.bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.62, 0.85, 0.5);
+    // mapping is deferred to OutputPass), so the threshold operates in linear space.
+    // Threshold kept high so ONLY true emitters bloom (cores, lava, orbs, additive
+    // sprites) — the lit matte tiles no longer wash the whole board in glow.
+    this.bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.55, 0.7, 0.85);
     this.composer.addPass(this.bloom);
+
+    // OutputPass applies tone mapping + sRGB → LDR.
     this.composer.addPass(new OutputPass());
 
     window.addEventListener("resize", () => this.resize());
@@ -442,17 +460,23 @@ export class View {
         const sideMat = this.tileMatcap
           ? this.tileMatcap.clone()
           : new THREE.MeshStandardMaterial({ color: 0x5f7188, metalness: 0.05, roughness: 0.92, envMapIntensity: 0.45 });
+        // Bevel + micro-surface fake: a procedural normal map gives the flat top a
+        // chamfered edge that catches the rim/key light and a faint material grain, so
+        // the board stops reading as flat CG.
+        topMat.normalMap = this.tileNormalTex;
+        topMat.normalScale.set(0.6, 0.6);
         // BoxGeometry group order: +x(0), -x(1), +y/top(2), -y/bottom(3), +z(4), -z(5)
         // — so the top face alone gets topMat, the rest get the darker sideMat.
         const mesh = new THREE.Mesh(this.tileGeo, [sideMat, sideMat, topMat, sideMat, sideMat, sideMat]);
         mesh.position.set(this.worldX(x), 0, this.worldZ(y));
         mesh.scale.y = SLAB; // initial column height for elev=0
-        mesh.userData = { x, y, topMat, sideMat };
+        // cur* = animated current height/lift, target* = where syncTiles wants them.
+        // The frame loop eases cur → target so state changes rise/sink instead of snap.
+        mesh.userData = { x, y, topMat, sideMat, curScaleY: SLAB, curPosY: 0, targetScaleY: SLAB, targetPosY: 0 };
         mesh.receiveShadow = true;
         mesh.castShadow = true;
 
-        // Faint seam line on the tile edge — soft grid delineation that suits the matte
-        // board (subtler than the old bright neon grid line from the glass era).
+        // Faint seam line on the tile edge — soft grid delineation that suits the matte board.
         mesh.add(
           new THREE.LineLoop(
             this.topEdgeGeo,
@@ -471,6 +495,7 @@ export class View {
     this.camera.position.set(0, span * 1.35, span * 0.28);
     this.cameraBase.copy(this.camera.position);
     this.camera.lookAt(0, 0, 0);
+    this.firstTileSync = true; // snap the first state, animate every change after
   }
 
   // --- per-state sync -------------------------------------------------------
@@ -539,6 +564,34 @@ export class View {
         mesh.position.y = 0;
       }
 
+      // --- transition animation -------------------------------------------------
+      // The branches above set the DESIRED column height + lift. Convert them to
+      // targets and (after the first sync) restore the animated current pose so the
+      // frame loop eases cur → target: walls rise, trenches/holes sink, lava erupts.
+      {
+        const ud = mesh.userData as { curScaleY: number; curPosY: number; targetScaleY: number; targetPosY: number };
+        const desiredScaleY = mesh.scale.y;
+        const desiredPosY = mesh.position.y;
+        const changed = Math.abs(desiredScaleY - ud.targetScaleY) > 0.02 || Math.abs(desiredPosY - ud.targetPosY) > 0.02;
+        ud.targetScaleY = desiredScaleY;
+        ud.targetPosY = desiredPosY;
+        if (this.firstTileSync) {
+          ud.curScaleY = desiredScaleY;
+          ud.curPosY = desiredPosY; // snap the initial board, no animation
+        } else {
+          mesh.scale.y = ud.curScaleY; // animate from where we are now
+          mesh.position.y = ud.curPosY;
+          if (changed) {
+            const wx = this.worldX(x), wz = this.worldZ(y);
+            const topNow = ud.curPosY + ud.curScaleY;
+            if (tile.kind === TileKind.Lava)        this.spawnTilePuff(wx, wz, desiredPosY + desiredScaleY, 0xff6a2a, 2.8); // erupt
+            else if (tile.kind === TileKind.Hole)   this.spawnTilePuff(wx, wz, 0.06, 0x20242e, -0.5);                       // cave-in
+            else if (desiredScaleY > ud.curScaleY)  this.spawnTilePuff(wx, wz, topNow, 0x9aa6b8, 0.7);                      // wall rises
+            else                                    this.spawnTilePuff(wx, wz, topNow, 0x8893a4, 0.5);                      // trench sinks
+          }
+        }
+      }
+
       // Acid-created Hole tiles get a "no entry" sign at board surface level.
       if (tile.kind === TileKind.Hole) {
         if (signIdx >= this.blockSignPool.length) {
@@ -585,6 +638,7 @@ export class View {
     for (const [key, om] of this.obsidianPool) {
       if (!seenObsidian.has(key)) om.visible = false;
     }
+    this.firstTileSync = false; // subsequent syncs animate their transitions
   }
 
   private colorOf(state: ClientGameState, owner: string): string {
@@ -601,12 +655,44 @@ export class View {
     }
     for (const [id, pv] of this.pieceMeshes) {
       if (!seen.has(id)) {
-        if (pv.perfectCell) this.deactivatePerfectPiece(pv);
-        this.scene.remove(pv.group);
-        for (const m of pv.disposables) m.dispose();
         this.pieceMeshes.delete(id);
+        if (pv.perfectCell) {
+          // Perfect form has an extra overlay mesh — tear it down the simple way.
+          this.deactivatePerfectPiece(pv);
+          this.scene.remove(pv.group);
+          for (const m of pv.disposables) m.dispose();
+        } else {
+          // Captured/removed pieces dissolve (shrink + spin + emissive flash + fade)
+          // instead of vanishing — the payoff moment, synced to the capture burst.
+          this.dissolvePiece(pv);
+        }
       }
     }
+  }
+
+  /** Disintegrate a piece on capture: a quick scale-down + upward drift + spin with
+   *  an emissive flash and a fade, then dispose. Reads as "destroyed", not "gone". */
+  private dissolvePiece(pv: PieceView): void {
+    const group = pv.group;
+    const mats = pv.disposables;
+    const startEmissive = pv.glowMat.emissiveIntensity;
+    const baseY = group.position.y;
+    const LIFE = 0.42; let life = 0;
+    this.effects.push({
+      update: (dt) => {
+        life += dt; const k = Math.min(1, life / LIFE);
+        group.scale.setScalar(Math.max(0.001, 1 - k));
+        group.position.y = baseY + k * 0.45;
+        group.rotation.y += dt * 7;
+        pv.glowMat.emissiveIntensity = startEmissive + Math.sin(k * Math.PI) * 2.5;
+        for (const m of mats) (m as THREE.Material & { opacity: number }).opacity = 1 - k;
+        return life < LIFE;
+      },
+      dispose: () => {
+        this.scene.remove(group);
+        for (const m of pv.disposables) m.dispose();
+      },
+    });
   }
 
   private createPiece(p: ClientPiece, color: THREE.Color): PieceView {
@@ -616,7 +702,7 @@ export class View {
     // Team-colour accent material — the emissive "energy" of the piece. Cinematics
     // (lava heat, capture flip, …) drive this material's colour/emissive, so every
     // style routes its glowing element (lens / gem core / vein) through it.
-    const glowMat = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: PIECE_GLOW * cfg.glowScale, metalness: 0.3, roughness: 0.35 });
+    const glowMat = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: PIECE_GLOW * cfg.glowScale, metalness: 0.3, roughness: 0.35, transparent: true, opacity: 1 });
 
     // Style-specific body + accent + (optional) gimbal rings + fresnel rim shell.
     const { body, core, ringIn, ringOut, rim } = this.buildStyledBody(group, cfg, color, glowMat);
@@ -802,7 +888,7 @@ export class View {
       // Dark, low-env so it reads as obsidian (not sandstone) under the bright skybox;
       // a touch of team tint keeps the body itself identifiable.
       const stoneMat = new THREE.MeshStandardMaterial({
-        color: anodize(0x09080f, 0.14), metalness: 0.2, roughness: 0.62, envMapIntensity: 0.3,
+        color: anodize(0x09080f, 0.14), metalness: 0.2, roughness: 0.62, envMapIntensity: 0.3, transparent: true, opacity: 1,
       });
       body = new THREE.Mesh(this.totemBodyGeo, stoneMat);
       const vein = new THREE.Mesh(this.totemVeinGeo, glowMat); // child → inherits body visibility
@@ -815,8 +901,9 @@ export class View {
       // Reactor Coin v2 — tiered metal puck, clearcoat + anodized toward the team hue.
       const bodyMat = this.coinMatcap
         ? this.coinMatcap.clone()
-        : new THREE.MeshStandardMaterial({ color: anodize(0x232a36, 0.10), metalness: 0.9, roughness: 0.34, envMapIntensity: 1.1 });
+        : new THREE.MeshStandardMaterial({ color: anodize(0x232a36, 0.10), metalness: 0.9, roughness: 0.34, envMapIntensity: 1.1, transparent: true, opacity: 1 });
       if (bodyMat instanceof THREE.MeshMatcapMaterial) bodyMat.color = anodize(0xcfd6e0, 0.16);
+      bodyMat.transparent = true; bodyMat.opacity = 1;
       body = new THREE.Mesh(this.coinBodyGeo, bodyMat);
       const tier = new THREE.Mesh(this.coinTierGeo, bodyMat); // shares bodyMat → anodizes together
       tier.position.y = 0.085; body.add(tier);
@@ -938,9 +1025,7 @@ export class View {
     // Own invisible pieces render translucent so you know they're hidden from foes.
     const invis = p.owner === state.youId && !!p.invisible;
     const bodyMat = pv.body.material as THREE.MeshStandardMaterial;
-    bodyMat.transparent = invis;
     bodyMat.opacity = invis ? 0.4 : 1;
-    pv.glowMat.transparent = invis;
     pv.glowMat.opacity = invis ? 0.5 : 1;
 
     // Perfect Piece: all four permanent flags active simultaneously.
@@ -1161,6 +1246,18 @@ export class View {
       if (pv.disabled) this.animateSparks(pv);
       if (pv.perfectCell) this.animatePerfectLightning(pv, t);
     }
+    // Ease tile columns toward their target height/lift — rise/sink/erupt transitions.
+    const tileEase = 1 - Math.pow(0.004, dt);
+    for (const mesh of this.tileMeshes) {
+      const ud = mesh.userData as { curScaleY: number; curPosY: number; targetScaleY: number; targetPosY: number };
+      if (ud.targetScaleY === undefined) continue;
+      if (Math.abs(ud.curScaleY - ud.targetScaleY) > 1e-4 || Math.abs(ud.curPosY - ud.targetPosY) > 1e-4) {
+        ud.curScaleY += (ud.targetScaleY - ud.curScaleY) * tileEase;
+        ud.curPosY += (ud.targetPosY - ud.curPosY) * tileEase;
+        mesh.scale.y = ud.curScaleY;
+        mesh.position.y = ud.curPosY;
+      }
+    }
     for (const s of this.orbMeshes.values()) s.scale.setScalar(0.62 + Math.sin(t * 4 + s.position.x) * 0.1);
     this.selectionRing.rotation.z += dt * 1.6;
     if (this.sharedSelectionOutline.visible) {
@@ -1180,6 +1277,9 @@ export class View {
     const elev = this.state.tiles[y * this.state.width + x]?.elevation ?? 0;
     const cx = this.worldX(x), cy = this.tileTopY(elev) + 0.14, cz = this.worldZ(y);
     const color = new THREE.Color(colorHex);
+
+    // Impact shockwave ring on the tile — the ground-level punch of the capture.
+    this.spawnShockwave(x, y, colorHex);
 
     const COUNT = 22;
     const positions = new Float32Array(COUNT * 3);
@@ -1229,6 +1329,80 @@ export class View {
         this.scene.remove(pts); geo.dispose(); mat.dispose();
         this.scene.remove(wisp); (wisp.material as THREE.SpriteMaterial).dispose();
       },
+    });
+  }
+
+  /** A small puff of particles at a tile, used when a tile transitions state
+   *  (wall rises / trench sinks / lava erupts / hole caves in). `rise` drives the
+   *  upward velocity — positive embers/dust float up, negative debris falls in. */
+  private spawnTilePuff(wx: number, wz: number, topY: number, colorHex: number, rise: number): void {
+    const COUNT = 12;
+    const positions = new Float32Array(COUNT * 3);
+    const vel = new Float32Array(COUNT * 3);
+    for (let i = 0; i < COUNT; i++) {
+      positions[i * 3] = wx + (Math.random() - 0.5) * 0.7;
+      positions[i * 3 + 1] = topY + 0.04;
+      positions[i * 3 + 2] = wz + (Math.random() - 0.5) * 0.7;
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 0.25 + Math.random() * 0.6;
+      vel[i * 3] = Math.cos(ang) * spd;
+      vel[i * 3 + 1] = rise * (0.5 + Math.random());
+      vel[i * 3 + 2] = Math.sin(ang) * spd;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    const additive = rise > 0.5; // embers glow; dust/debris is opaque
+    const mat = new THREE.PointsMaterial({
+      size: 0.15, map: this.glowTex, color: new THREE.Color(colorHex), transparent: true,
+      opacity: 0.85, depthWrite: false, blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending, sizeAttenuation: true,
+    });
+    const pts = new THREE.Points(geo, mat);
+    pts.renderOrder = 5;
+    this.scene.add(pts);
+    const LIFE = 0.6; let life = 0;
+    this.effects.push({
+      update: (dt) => {
+        life += dt; const k = Math.min(1, life / LIFE);
+        const arr = geo.attributes.position.array as Float32Array;
+        for (let i = 0; i < COUNT; i++) {
+          vel[i * 3 + 1] -= 2.8 * dt; // gravity
+          arr[i * 3] += vel[i * 3] * dt;
+          arr[i * 3 + 1] += vel[i * 3 + 1] * dt;
+          arr[i * 3 + 2] += vel[i * 3 + 2] * dt;
+        }
+        geo.attributes.position.needsUpdate = true;
+        mat.opacity = 0.85 * (1 - k);
+        return life < LIFE;
+      },
+      dispose: () => { this.scene.remove(pts); geo.dispose(); mat.dispose(); },
+    });
+  }
+
+  /** An expanding flat ring on the tile top — the impact shockwave of a capture. */
+  private spawnShockwave(x: number, y: number, colorHex: string): void {
+    if (!this.state) return;
+    const elev = this.state.tiles[y * this.state.width + x]?.elevation ?? 0;
+    const cx = this.worldX(x), cy = this.tileTopY(elev) + 0.05, cz = this.worldZ(y);
+    const geo = new THREE.RingGeometry(0.12, 0.2, 40);
+    const mat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(colorHex), transparent: true, opacity: 0.9,
+      depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+    });
+    const ring = new THREE.Mesh(geo, mat);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.set(cx, cy, cz);
+    ring.renderOrder = 5;
+    this.scene.add(ring);
+    const LIFE = 0.5; let life = 0;
+    this.effects.push({
+      update: (dt) => {
+        life += dt; const k = Math.min(1, life / LIFE);
+        const s = 0.4 + k * 2.8;
+        ring.scale.set(s, s, s);
+        mat.opacity = 0.9 * (1 - k);
+        return life < LIFE;
+      },
+      dispose: () => { this.scene.remove(ring); geo.dispose(); mat.dispose(); },
     });
   }
 
@@ -1470,6 +1644,8 @@ export class View {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
     this.composer.setSize(w, h);
+    this.bloom.setSize(w, h);
+    this.gtao?.setSize(w, h);
   }
 
   // === Power animation effects ===============================================
@@ -3699,6 +3875,55 @@ export class View {
     }
     return set;
   }
+}
+
+// Procedural tile normal map: a chamfered border (so flat tile tops gain a beveled
+// edge that catches the rim/key light) plus low-amplitude surface grain (so the
+// material isn't uniformly smooth). Built as a height field → tangent-space normals.
+function makeTileNormalTexture(): THREE.Texture {
+  const s = 256;
+  const c = document.createElement("canvas");
+  c.width = c.height = s;
+  const ctx = c.getContext("2d")!;
+  const out = ctx.createImageData(s, s);
+
+  const border = s * 0.11; // bevel width
+  const rand = (x: number, y: number) => {
+    const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+    return n - Math.floor(n);
+  };
+  // Height field: 0 at the very edge, ramps (smoothstep) up to 1 inside the bevel,
+  // plus a faint blocky noise across the interior.
+  const H = new Float32Array(s * s);
+  for (let y = 0; y < s; y++) {
+    for (let x = 0; x < s; x++) {
+      const d = Math.min(x, y, s - 1 - x, s - 1 - y);
+      let b = Math.min(1, d / border);
+      b = b * b * (3 - 2 * b); // smoothstep
+      const noise = (rand((x >> 2), (y >> 2)) - 0.5) * 0.05;
+      H[y * s + x] = b + noise;
+    }
+  }
+  const at = (x: number, y: number) =>
+    H[Math.max(0, Math.min(s - 1, y)) * s + Math.max(0, Math.min(s - 1, x))];
+  const strength = 2.2;
+  for (let y = 0; y < s; y++) {
+    for (let x = 0; x < s; x++) {
+      const dx = (at(x + 1, y) - at(x - 1, y)) * strength;
+      const dy = (at(x, y + 1) - at(x, y - 1)) * strength;
+      const len = Math.hypot(dx, dy, 1);
+      const i = (y * s + x) * 4;
+      out.data[i] = ((-dx / len) * 0.5 + 0.5) * 255;
+      out.data[i + 1] = ((-dy / len) * 0.5 + 0.5) * 255;
+      out.data[i + 2] = (1 / len) * 0.5 * 255 + 127.5;
+      out.data[i + 3] = 255;
+    }
+  }
+  ctx.putImageData(out, 0, 0);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.NoColorSpace; // normal data is linear, not colour
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
 }
 
 // Soft round white glow sprite texture (used by orbs + carries-power halo).
