@@ -345,7 +345,7 @@ export class View {
     // Rotate the skybox — tweak these angles until it looks right.
     // Y rotates left/right (spin), X tilts forward/back, Z rolls.
     this.scene.backgroundRotation.set(
-      Math.PI / 2,  // X: +PI/2 tilts "up" into view — start here if it's looking down
+      Math.PI / 3,  // X: +PI/2 tilts "up" into view — start here if it's looking down
       Math.PI,            // Y: spin left/right
       10             // Z: roll
     );
@@ -1006,7 +1006,9 @@ export class View {
     const elev = state.tiles[p.y * state.width + p.x]?.elevation ?? 0;
     pv.target.set(this.worldX(p.x), this.tileTopY(elev) + PIECE_LIFT, this.worldZ(p.y));
     pv.halo.visible = false;
-    pv.motes.visible = false;
+    const moteCount = p.powers?.length != null ? Math.min(p.powers.length, 3) : p.carriesPower ? 1 : 0;
+    pv.motes.visible = moteCount > 0;
+    pv.motes.children.forEach((c, i) => { c.visible = i < moteCount; });
     // EMP-disabled: power OFF (no glow) + electrical sparks, but keep the team
     // color so it's clearly the same piece — just broken/stunned.
     pv.disabled = !!p.disabled;
@@ -1242,6 +1244,14 @@ export class View {
       // Under-glow pool: static pool, brighter on the owner's turn.
       const ugMat = pv.underglow.material as THREE.MeshBasicMaterial;
       ugMat.opacity = cfg.underglow * (pv.ownerTurn ? 1.7 : 1.0);
+
+      if (pv.motes.visible) {
+        const R = 0.38, SPD = 1.4;
+        for (const child of pv.motes.children) {
+          const phase = (child.userData.phase as number) + t * SPD;
+          child.position.set(Math.cos(phase) * R, 0, Math.sin(phase) * R);
+        }
+      }
 
       if (pv.disabled) this.animateSparks(pv);
       if (pv.perfectCell) this.animatePerfectLightning(pv, t);
