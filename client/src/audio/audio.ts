@@ -16,12 +16,12 @@
 // MUSIC — themes. Place files in client/public/ (referenced from root).
 // ---------------------------------------------------------------------------
 export let LOBBY_MUSIC_FILE  = "/music/theme.mp3";          // lobby background loop
-export let INGAME_MUSIC_FILE = "";                          // in-game background loop
+export let INGAME_MUSIC_FILE = "/music/doyoufeelreal.mp3";  // in-game background loop
 export let PIECE_THEME_FILE  = "/music/perfect_theme.mp3";  // plays while a Perfect Piece is selected
 // End-game SUSPENSE / outro bed. Swells in (clear) as a side is whittled down to
 // its last piece or two, then ducks to a muffled, far-off version on the victory
 // screen. Drop your own file here — until the file exists this no-ops silently.
-export let OUTRO_MUSIC_FILE  = "/music/outro.mp3";
+export let OUTRO_MUSIC_FILE  = "/music/outro.opus";
 
 // ---------------------------------------------------------------------------
 // FILE OVERRIDES (optional). The engine synthesises every sound by default.
