@@ -60,8 +60,8 @@ export const SOUND_FILES: Record<string, string> = {
   lose:                 "/sfx/lose.mp3",
 
   // ---- Permanent pickup sounds (fire when a power-up plate is collected) ---
-  pickup_jumpproof:     "/sfx/jump_proof.wav",    // Jump-Proof armour slam
-  // pickup_climb:         "/sfx/pickup_climb.wav",        // Climb Tile booster ignition
+  pickup_jumpproof:     "/sfx/jump_proof.mp3",    // Jump-Proof hex shield
+  pickup_climb:         "/sfx/pickup_climb.wav",        // Climb Tile booster ignition
   // pickup_diagonal:      "/sfx/pickup_diagonal.wav",     // Diagonal Move lens arpeggio
   pickup_grow:          "/sfx/grow.wav",         // Grow Quadradius swell
   perfect_form:         "/sfx/perfect_form.mp3",        // piece becomes a Perfect Piece

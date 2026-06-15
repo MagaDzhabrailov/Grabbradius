@@ -6,6 +6,7 @@ import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { GTAOPass } from "three/addons/postprocessing/GTAOPass.js";
 import { TileKind, ELEV_MIN } from "@quadradius/shared";
 import type { ClientGameState, ClientPiece, GameEvent } from "@quadradius/shared";
+import { createShieldMaterial, applyDroidekaPreset } from "./shieldMaterial";
 
 const TILE = 1.0; // tiles fill the whole cell so they sit flush/connected — clean grid
 const SLAB = 0.7;
@@ -77,7 +78,10 @@ interface PieceView {
   ownerTurn: boolean;      // is it this piece's owner's turn (brighter under-glow)
   disposables: THREE.Material[]; // per-piece materials freed on removal / restyle
   // power-up visual cues
-  outline: THREE.Group;    // Jump Proof: dome cage of arcs
+  outline: THREE.Group;    // Jump Proof: energy shield sphere
+  shieldMat: THREE.ShaderMaterial | null; // flow-shield shader uniforms (uTime / uReveal / …)
+  shieldVisible: boolean;  // target state (cueJumpProof) — drives the dissolve direction
+  shieldReveal: number;    // animated uReveal: 1 = fully dissolved/hidden, 0 = fully formed
   boosters: THREE.Group;   // Climb Tile: side thrusters
   antenna: THREE.Group;    // Grow Quadradius: antenna
   eyes: THREE.Group;       // Diagonal movement: 4 lens bumps at 45° corners
@@ -178,6 +182,8 @@ export class View {
   private totemVeinGeo = (() => { const g = new THREE.BoxGeometry(0.08, 0.5, 0.03); g.translate(0, 0.34, 0.37); return g; })();
   private totemCapGeo = (() => { const g = new THREE.OctahedronGeometry(0.12, 0); g.scale(1, 1.5, 1); g.translate(0, 0.80, 0); return g; })();
   private underglowGeo = new THREE.PlaneGeometry(1.5, 1.5);
+  // Shared jump-proof shield sphere (demo radius 1.8 keeps the shader's noise/fade scales valid).
+  private shieldGeo = new THREE.SphereGeometry(1.8, 64, 64);
 
   private w = 0;
   private h = 0;
@@ -730,42 +736,25 @@ export class View {
     group.add(halo);
 
     // --- power-up cues (hidden until the flag is set) ---
-    // Jump Proof: dome cage — 8 metallic arc ribs + base & crown rings.
+    // Jump Proof: Droideka-style flow energy shield (pmndrs flow-shield shader, verbatim).
+    // Geometry stays the demo's radius-1.8 sphere so every noise/fade scale matches its
+    // tuning; we scale + lift the whole group to snugly enclose each piece style. The
+    // shield materialises via a noise-dissolve reveal (uReveal 1 → 0) handled in frame().
+    const shieldMat = createShieldMaterial();
+    applyDroidekaPreset(shieldMat);
+    shieldMat.uniforms.uColor.value = color.clone();
+    shieldMat.uniforms.uNoiseEdgeColor.value = color.clone();
     const outline = new THREE.Group();
     {
-      const ribMat = new THREE.MeshStandardMaterial({ color: 0x080b0f, metalness: 0.96, roughness: 0.12 });
-      const DOME_R = 0.54;
-      const DOME_Y = 0.22;
-      const ARC_LEN = Math.hypot(DOME_R, DOME_Y);
-      const domeRibs: THREE.Mesh[] = [];
-      for (let k = 0; k < 8; k++) {
-        const theta = (k / 8) * Math.PI * 2;
-        const pts: THREE.Vector3[] = [];
-        for (let i = 0; i < 12; i++) {
-          const t = (i / 11) * (Math.PI / 2);
-          pts.push(new THREE.Vector3(
-            ARC_LEN * Math.cos(t) * Math.cos(theta),
-            ARC_LEN * Math.sin(t),
-            ARC_LEN * Math.cos(t) * Math.sin(theta),
-          ));
-        }
-        const rib = new THREE.Mesh(
-          new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 8, 0.021, 6, false),
-          ribMat,
-        );
-        rib.scale.setScalar(1);
-        outline.add(rib);
-        domeRibs.push(rib);
-      }
-      const domeBaseRing = new THREE.Mesh(new THREE.TorusGeometry(DOME_R, 0.021, 6, 48), ribMat);
-      domeBaseRing.rotation.x = Math.PI / 2;
-      domeBaseRing.position.y = 0.01;
-      outline.add(domeBaseRing);
-      const domeCrownRing = new THREE.Mesh(new THREE.TorusGeometry(0.10, 0.021, 6, 32), ribMat);
-      domeCrownRing.rotation.x = Math.PI / 2;
-      domeCrownRing.position.y = DOME_Y;
-      outline.add(domeCrownRing);
-      outline.userData = { ribs: domeRibs, baseRing: domeBaseRing, crownRing: domeCrownRing };
+      const shield = new THREE.Mesh(this.shieldGeo, shieldMat);
+      shield.renderOrder = 5; // additive transparency draws after the opaque piece
+      outline.add(shield);
+      // Per-style enclosing sphere: centre on the piece's visual mass, scale to fit snugly.
+      const fit = cfg.id === "crystal" ? { cy: 0.36, r: 0.58 }
+                : cfg.id === "totem"   ? { cy: 0.42, r: 0.62 }
+                : /* coin */             { cy: 0.16, r: 0.52 };
+      outline.position.y = fit.cy;
+      outline.scale.setScalar(fit.r / 1.8);
     }
     outline.visible = false;
     group.add(outline);
@@ -844,12 +833,13 @@ export class View {
       glowMat, body.material as THREE.Material, halo.material as THREE.Material, underglow.material as THREE.Material,
     ];
     if (rimMat) disposables.push(rimMat);
+    disposables.push(shieldMat);
     for (const m of motes.children) disposables.push((m as THREE.Sprite).material as THREE.Material);
 
     const pv: PieceView = {
       group, body, hitbox, core, ringIn, ringOut, halo, glowMat,
       cfg, underglow, rim, rimMat, motes, usesRings: cfg.usesRings, bobApplied: 0, ownerTurn: false, disposables,
-      outline, boosters, antenna, eyes, stars, sparks, doubleTurnLabel,
+      outline, shieldMat, shieldVisible: false, shieldReveal: 1, boosters, antenna, eyes, stars, sparks, doubleTurnLabel,
       disabled: false, perfectCell: false, perfectOverlay: null, lightningLines: null, target: new THREE.Vector3(),
     };
     group.position.set(this.worldX(p.x), this.pieceY(p), this.worldZ(p.y));
@@ -1050,8 +1040,10 @@ export class View {
     }
 
     // Public power-up cues — hidden when in Perfect Piece state (Cell face replaces them).
+    // The shield's actual mesh visibility is driven by the dissolve in frame(); here we
+    // only set the target so it materialises in / dissolves out smoothly.
+    pv.shieldVisible = !isPerfect && !!p.cueJumpProof;
     if (!isPerfect) {
-      pv.outline.visible = !!p.cueJumpProof;
       pv.boosters.visible = !!p.cueClimb;
       pv.eyes.visible = !!p.cueDiagonal;
     }
@@ -1253,6 +1245,18 @@ export class View {
         }
       }
 
+      // Jump-proof shield dissolve: ease uReveal toward 0 (formed) / 1 (gone), demo-style.
+      if (pv.shieldMat) {
+        const target = pv.shieldVisible ? 0 : 1;
+        pv.shieldReveal += (target - pv.shieldReveal) * (1 - Math.exp(-3.5 * dt));
+        if (pv.shieldVisible && pv.shieldReveal < 0.005) pv.shieldReveal = 0;
+        if (!pv.shieldVisible && pv.shieldReveal > 0.995) pv.shieldReveal = 1;
+        pv.outline.visible = pv.shieldReveal < 1;
+        if (pv.outline.visible) {
+          pv.shieldMat.uniforms.uReveal.value = pv.shieldReveal;
+          pv.shieldMat.uniforms.uTime.value = t;
+        }
+      }
       if (pv.disabled) this.animateSparks(pv);
       if (pv.perfectCell) this.animatePerfectLightning(pv, t);
     }
@@ -2456,42 +2460,8 @@ export class View {
       kind === "eyes" ? "pickup_diagonal" : "pickup_grow",
     );
     if (kind === "outline") {
-      // 8 metallic arc ribs snap in clockwise one by one, forming a dome cage over the piece.
-      const d = pv.outline.userData as { ribs: THREE.Mesh[]; baseRing: THREE.Mesh; crownRing: THREE.Mesh };
-      const { ribs, baseRing, crownRing } = d;
-      const NUM = ribs.length;
-      // Reset all to scale=0 so animation starts from nothing
-      ribs.forEach(r => r.scale.setScalar(0));
-      baseRing.scale.setScalar(0);
-      crownRing.scale.setScalar(0);
-
-      const RIB_IN  = 0.11;  // time each rib takes to snap to full size
-      const DELAY   = 0.09;  // stagger between consecutive ribs
-      const TOTAL   = NUM * DELAY + RIB_IN + 0.20;
-      let t = 0;
-      this.effects.push({
-        update(dt) {
-          t += dt;
-          // Base ring scales in first
-          baseRing.scale.setScalar(Math.min(t / 0.08, 1.0));
-          // Ribs snap in clockwise with spring overshoot
-          for (let k = 0; k < NUM; k++) {
-            const p = Math.max(0, Math.min(1, (t - k * DELAY) / RIB_IN));
-            const s = p < 0.65 ? (p / 0.65) * 1.22 : 1.22 - ((p - 0.65) / 0.35) * 0.22;
-            ribs[k].scale.setScalar(Math.max(0.001, s));
-          }
-          // Crown ring at very end
-          if (t > TOTAL - 0.14) {
-            crownRing.scale.setScalar(Math.min((t - (TOTAL - 0.14)) / 0.14, 1.0));
-          }
-          return t < TOTAL;
-        },
-        dispose() {
-          ribs.forEach(r => r.scale.setScalar(1));
-          baseRing.scale.setScalar(1);
-          crownRing.scale.setScalar(1);
-        },
-      });
+      // Jump-proof shield reveal (noise-dissolve, uReveal 1 → 0) is driven in frame() by
+      // pv.shieldVisible; the only thing to do on pickup is the SFX cue fired above.
 
     } else if (kind === "boosters") {
       // Boosters drop in from above with a heavy slam + impact dust ring.
