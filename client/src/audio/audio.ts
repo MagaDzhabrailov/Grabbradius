@@ -16,7 +16,7 @@
 // MUSIC — themes. Place files in client/public/ (referenced from root).
 // ---------------------------------------------------------------------------
 export let LOBBY_MUSIC_FILE  = "/music/theme.mp3";          // lobby background loop
-export let INGAME_MUSIC_FILE = "/music/doyoufeelreal.mp3";  // in-game background loop
+export let INGAME_MUSIC_FILE = "/music/doyoufeelreal.mp3";                          // in-game background loop
 export let PIECE_THEME_FILE  = "/music/perfect_theme.mp3";  // plays while a Perfect Piece is selected
 // End-game SUSPENSE / outro bed. Swells in (clear) as a side is whittled down to
 // its last piece or two, then ducks to a muffled, far-off version on the victory
@@ -242,7 +242,7 @@ export class AudioManager {
     if (!INGAME_MUSIC_FILE) return;
     const a = new Audio(INGAME_MUSIC_FILE);
     a.loop = true;
-    a.volume = 0.3;
+    a.volume = 0.01;
     this.ingameAudio = a;
     void a.play().catch(() => {});
   }

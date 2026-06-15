@@ -304,9 +304,9 @@ export function createShieldMaterial(): THREE.ShaderMaterial {
 export function applyDroidekaPreset(mat: THREE.ShaderMaterial): void {
   const u = mat.uniforms;
   u.uHexScale.value = 3.0;
-  u.uHexOpacity.value = 0.30;       // hex visible (demo droideka hides it; user wants it)
+  u.uHexOpacity.value = 0.85;       // hex grid clearly readable (demo droideka hides it; user wants a distinct honeycomb)
   u.uShowHex.value = 1.0;
-  u.uEdgeWidth.value = 0.08;        // thin, crisp cell borders
+  u.uEdgeWidth.value = 0.2;        // chunkier, more discernible cell borders
   u.uFresnelPower.value = 1.8;
   u.uFresnelStrength.value = 1.75;
   u.uFadeStart.value = 0.1;         // fade toward the tile, full over the upper dome

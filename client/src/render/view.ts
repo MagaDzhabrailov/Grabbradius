@@ -1248,7 +1248,7 @@ export class View {
       // Jump-proof shield dissolve: ease uReveal toward 0 (formed) / 1 (gone), demo-style.
       if (pv.shieldMat) {
         const target = pv.shieldVisible ? 0 : 1;
-        pv.shieldReveal += (target - pv.shieldReveal) * (1 - Math.exp(-3.5 * dt));
+        pv.shieldReveal += (target - pv.shieldReveal) * (1 - Math.exp(-1.5 * dt));
         if (pv.shieldVisible && pv.shieldReveal < 0.005) pv.shieldReveal = 0;
         if (!pv.shieldVisible && pv.shieldReveal > 0.995) pv.shieldReveal = 1;
         pv.outline.visible = pv.shieldReveal < 1;
