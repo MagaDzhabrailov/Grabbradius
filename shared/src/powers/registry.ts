@@ -521,6 +521,7 @@ function tileKeySet(state: GameState, piece: Piece, orientation: "row" | "column
 /** Apply a power when a piece collects it from an orb. */
 export function applyPickup(piece: Piece, id: PowerId): void {
   const def = POWER_DEFS[id];
+  if (!def) return; // unknown / unregistered id — silently ignore
   if (def.trigger === "permanent") {
     switch (id) {
       case PowerId.DiagonalMove:

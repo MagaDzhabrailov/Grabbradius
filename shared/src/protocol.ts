@@ -72,6 +72,7 @@ export interface ClientPiece {
   flags?: PieceFlags;
   // Present only on enemy pieces:
   carriesPower?: boolean;
+  powersCount?: number; // count only — contents stay redacted
 }
 
 export interface ClientPlayer {

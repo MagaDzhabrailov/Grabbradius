@@ -7,6 +7,7 @@ import { GTAOPass } from "three/addons/postprocessing/GTAOPass.js";
 import { TileKind, ELEV_MIN } from "@quadradius/shared";
 import type { ClientGameState, ClientPiece, GameEvent } from "@quadradius/shared";
 import { createShieldMaterial, applyDroidekaPreset } from "./shieldMaterial";
+import { createLavaSurfaceMaterial, createHeatHazeMaterial, createAbyssMaterial, createWallShimmerMaterial, createParticleMaterial } from "./tileFx";
 
 const TILE = 1.0; // tiles fill the whole cell so they sit flush/connected — clean grid
 const SLAB = 0.7;
@@ -122,6 +123,18 @@ export class View {
   private orbMeshes = new Map<string, THREE.Sprite>();
   private prevFlags = new Map<string, { outline: boolean; boosters: boolean; eyes: boolean; grow: number }>();
   private obsidianPool = new Map<string, THREE.Mesh>(); // key = "x,y", obsidian piece for Scorched tiles
+  // Animated tile-surface FX, all keyed "x,y" and pooled like obsidianPool. See tileFx.ts.
+  private lavaPool = new Map<string, { group: THREE.Group; surfaceMat: THREE.ShaderMaterial; hazeMat: THREE.ShaderMaterial; glowMat: THREE.MeshBasicMaterial }>();
+  private holePool = new Map<string, { group: THREE.Group; abyssMat: THREE.ShaderMaterial }>();
+  private wallPool = new Map<string, { mesh: THREE.Mesh; mat: THREE.ShaderMaterial }>();
+  private lavaCenters: { x: number; z: number; y: number }[] = []; // ember spawn anchors (rebuilt each sync)
+  private holeCenters: { x: number; z: number }[] = [];            // falling-mote spawn anchors
+  private embers: THREE.Points | null = null;   // shared rising-ember system over all lava tiles
+  private emberVel = new Float32Array(0);
+  private emberLife = new Float32Array(0);
+  private holeMotes: THREE.Points | null = null; // shared particles falling into holes
+  private holeMoteVel = new Float32Array(0);
+  private holeMoteLife = new Float32Array(0);
   private highlightPool: THREE.Mesh[] = [];
   private selectionRing: THREE.Mesh;
   private hoverRing: THREE.Mesh;
@@ -160,9 +173,6 @@ export class View {
   private glowTex = makeGlowTexture();
   private starTex = makeStarTexture();
   private twoxTex = makeTwoxTexture();
-  private blockSignTex = makeBlockSignTexture();
-
-  private blockSignPool: THREE.Sprite[] = [];
 
   // shared piece geometry (a tiered metallic "reactor" housing + glowing lens)
   private housingGeo = new THREE.CylinderGeometry(0.44, 0.44, 0.10, 48);
@@ -182,6 +192,8 @@ export class View {
   private totemVeinGeo = (() => { const g = new THREE.BoxGeometry(0.08, 0.5, 0.03); g.translate(0, 0.34, 0.37); return g; })();
   private totemCapGeo = (() => { const g = new THREE.OctahedronGeometry(0.12, 0); g.scale(1, 1.5, 1); g.translate(0, 0.80, 0); return g; })();
   private underglowGeo = new THREE.PlaneGeometry(1.5, 1.5);
+  // Shared 1×1 plane lying flat (facing +Y), reused by every animated tile-surface overlay.
+  private fxPlaneGeo = (() => { const g = new THREE.PlaneGeometry(TILE, TILE); g.rotateX(-Math.PI / 2); return g; })();
   // Shared jump-proof shield sphere (demo radius 1.8 keeps the shader's noise/fade scales valid).
   private shieldGeo = new THREE.SphereGeometry(1.8, 64, 64);
 
@@ -514,8 +526,12 @@ export class View {
   }
 
   private syncTiles(state: ClientGameState): void {
-    let signIdx = 0;
     const seenObsidian = new Set<string>();
+    const seenLava = new Set<string>();
+    const seenHole = new Set<string>();
+    const seenWall = new Set<string>();
+    this.lavaCenters = [];
+    this.holeCenters = [];
 
     for (const mesh of this.tileMeshes) {
       const { x, y } = mesh.userData as { x: number; y: number };
@@ -525,14 +541,17 @@ export class View {
       const sideStd = sideMat instanceof THREE.MeshStandardMaterial ? sideMat as THREE.MeshStandardMaterial : null;
 
       if (tile.kind === TileKind.Hole) {
-        topMat.color.set(0x0b1019);
+        topMat.color.set(0x05070c);
         topStd?.emissive.set(0x000000);
-        if (topStd) { topStd.emissiveIntensity = 0; topStd.roughness = 0.95; topStd.metalness = 0.05; }
-        sideMat.color.set(0x05080e);
-        if (sideStd) sideStd.roughness = 0.97;
+        if (topStd) { topStd.emissiveIntensity = 0; topStd.roughness = 0.96; topStd.metalness = 0.05; }
+        sideMat.color.set(0x03050a);
+        if (sideStd) sideStd.roughness = 0.98;
         // Sink the column so its top sits flush with the floor (y=0)
         mesh.scale.y = SLAB;
         mesh.position.y = -SLAB;
+        this.showHoleFx(x, y);
+        seenHole.add(x + "," + y);
+        this.holeCenters.push({ x: this.worldX(x), z: this.worldZ(y) });
       } else if (tile.kind === TileKind.Scorched) {
         topMat.color.set(0x7a7060);   // ashy grey-brown — light enough to contrast with the obsidian rock
         topStd?.emissive.set(0x1a0800);
@@ -549,6 +568,9 @@ export class View {
         if (sideStd) sideStd.roughness = 0.85;
         mesh.scale.y = SLAB + tile.elevation * ELEV_STEP;
         mesh.position.y = 0;
+        this.showLavaFx(x, y);
+        seenLava.add(x + "," + y);
+        this.lavaCenters.push({ x: this.worldX(x), z: this.worldZ(y), y: this.tileTopY(tile.elevation) });
       } else {
         // Normal, wall (tallest) and trench (lowest) are ALL the same soft matte clay —
         // walls are simply scaled taller, trenches simply tinted a deep dark blue-grey.
@@ -568,6 +590,8 @@ export class View {
         if (sideStd) sideStd.roughness = 0.92;
         mesh.scale.y = SLAB + elev * ELEV_STEP;
         mesh.position.y = 0;
+        // Raised walls get an energised scanline overlay so they read as "active".
+        if (!isTrench && elev > 0) { this.showWallFx(x, y); seenWall.add(x + "," + y); }
       }
 
       // --- transition animation -------------------------------------------------
@@ -591,27 +615,11 @@ export class View {
             const wx = this.worldX(x), wz = this.worldZ(y);
             const topNow = ud.curPosY + ud.curScaleY;
             if (tile.kind === TileKind.Lava)        this.spawnTilePuff(wx, wz, desiredPosY + desiredScaleY, 0xff6a2a, 2.8); // erupt
-            else if (tile.kind === TileKind.Hole)   this.spawnTilePuff(wx, wz, 0.06, 0x20242e, -0.5);                       // cave-in
+            else if (tile.kind === TileKind.Hole)   this.spawnHoleCollapse(wx, wz);                                         // cave-in: debris + dust
             else if (desiredScaleY > ud.curScaleY)  this.spawnTilePuff(wx, wz, topNow, 0x9aa6b8, 0.7);                      // wall rises
             else                                    this.spawnTilePuff(wx, wz, topNow, 0x8893a4, 0.5);                      // trench sinks
           }
         }
-      }
-
-      // Acid-created Hole tiles get a "no entry" sign at board surface level.
-      if (tile.kind === TileKind.Hole) {
-        if (signIdx >= this.blockSignPool.length) {
-          const s = new THREE.Sprite(
-            new THREE.SpriteMaterial({ map: this.blockSignTex, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, color: 0xff2222 }),
-          );
-          s.scale.setScalar(0.6);
-          this.scene.add(s);
-          this.blockSignPool.push(s);
-        }
-        const s = this.blockSignPool[signIdx++];
-        // Hole columns are sunk so their top is at y=0; place sign just above that.
-        s.position.set(this.worldX(x), 0.08, this.worldZ(y));
-        s.visible = true;
       }
 
       // Scorched tiles AND lava tiles with an obsidian piece (scorchOnExpire) both render
@@ -640,11 +648,259 @@ export class View {
       }
     }
 
-    for (let i = signIdx; i < this.blockSignPool.length; i++) this.blockSignPool[i].visible = false;
     for (const [key, om] of this.obsidianPool) {
       if (!seenObsidian.has(key)) om.visible = false;
     }
+    // Hide animated overlays whose tile is no longer that kind (mirrors the obsidian pool).
+    for (const [key, e] of this.lavaPool) e.group.visible = seenLava.has(key);
+    for (const [key, e] of this.holePool) e.group.visible = seenHole.has(key);
+    for (const [key, e] of this.wallPool) e.mesh.visible = seenWall.has(key);
     this.firstTileSync = false; // subsequent syncs animate their transitions
+  }
+
+  // --- animated tile-surface FX (lava / hole / wall) — see tileFx.ts ----------
+
+  /** Lazily build (and always show) the molten-surface + heat-haze + bounce-glow overlay
+   *  for a lava tile. Pooled by "x,y"; positioned in frame() to track the tile's top. */
+  private showLavaFx(x: number, y: number): void {
+    const key = x + "," + y;
+    let e = this.lavaPool.get(key);
+    if (!e) {
+      const group = new THREE.Group();
+      const surfaceMat = createLavaSurfaceMaterial();
+      const surface = new THREE.Mesh(this.fxPlaneGeo, surfaceMat);
+      surface.position.y = 0.012;
+      surface.renderOrder = 3;
+      const hazeMat = createHeatHazeMaterial();
+      const haze = new THREE.Mesh(this.fxPlaneGeo, hazeMat);
+      haze.position.y = 0.16;
+      haze.scale.setScalar(1.05);
+      haze.renderOrder = 6;
+      // Soft additive orange "bounce" wash that bleeds onto adjacent tiles (matcap tiles are
+      // unlit, so a real PointLight wouldn't show — this decal reads regardless of material).
+      // Normal blend (not additive): a warm tint reads on the LIGHT clay tiles, where
+      // additive orange would just brighten them. The lava's own bloom does the glowing halo.
+      const glowMat = new THREE.MeshBasicMaterial({ map: this.glowTex, color: 0xff5418, transparent: true, opacity: 0.0, depthWrite: false, blending: THREE.NormalBlending });
+      const glow = new THREE.Mesh(this.fxPlaneGeo, glowMat);
+      glow.position.y = 0.02;
+      glow.scale.setScalar(2.7);
+      glow.renderOrder = 2;
+      group.add(glow, surface, haze);
+      this.scene.add(group);
+      e = { group, surfaceMat, hazeMat, glowMat };
+      this.lavaPool.set(key, e);
+    }
+    e.group.position.set(this.worldX(x), 0, this.worldZ(y));
+    e.group.visible = true;
+  }
+
+  /** Lazily build (and show) the void-abyss disc + crumbling rim debris for a hole tile. */
+  private showHoleFx(x: number, y: number): void {
+    const key = x + "," + y;
+    let e = this.holePool.get(key);
+    if (!e) {
+      const group = new THREE.Group();
+      const abyssMat = createAbyssMaterial();
+      const abyss = new THREE.Mesh(this.fxPlaneGeo, abyssMat);
+      abyss.position.y = -0.06;        // recessed below the rim so it reads as a pit
+      abyss.scale.setScalar(0.92);
+      abyss.renderOrder = 2;
+      group.add(abyss);
+      // Crumbled rim: a few small dark rocks around the lip.
+      const rockMat = new THREE.MeshStandardMaterial({ color: 0x0a0c12, metalness: 0.2, roughness: 0.9 });
+      for (let i = 0; i < 7; i++) {
+        const a = (i / 7) * Math.PI * 2 + Math.random() * 0.5;
+        const r = 0.42 + Math.random() * 0.05;
+        const rock = new THREE.Mesh(this.makeObsidianGeo(), rockMat);
+        rock.position.set(Math.cos(a) * r, 0.015, Math.sin(a) * r);
+        rock.scale.setScalar(0.12 + Math.random() * 0.08);
+        rock.rotation.set(Math.random(), Math.random() * Math.PI * 2, Math.random());
+        group.add(rock);
+      }
+      this.scene.add(group);
+      e = { group, abyssMat };
+      this.holePool.set(key, e);
+    }
+    e.group.position.set(this.worldX(x), 0, this.worldZ(y));
+    e.group.visible = true;
+  }
+
+  /** Lazily build (and show) the energised scanline overlay for a raised wall top. */
+  private showWallFx(x: number, y: number): void {
+    const key = x + "," + y;
+    let e = this.wallPool.get(key);
+    if (!e) {
+      const mat = createWallShimmerMaterial();
+      const mesh = new THREE.Mesh(this.fxPlaneGeo, mat);
+      mesh.renderOrder = 2;
+      this.scene.add(mesh);
+      e = { mesh, mat };
+      this.wallPool.set(key, e);
+    }
+    e.mesh.visible = true;
+  }
+
+  /** Hole creation (acid): chunks fly inward + a dark dust puff, instead of an instant swap. */
+  private spawnHoleCollapse(wx: number, wz: number): void {
+    this.spawnTilePuff(wx, wz, 0.05, 0x20242e, -0.4);  // settling dust
+    const COUNT = 14;
+    const positions = new Float32Array(COUNT * 3);
+    const vel = new Float32Array(COUNT * 3);
+    for (let i = 0; i < COUNT; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = 0.5 + Math.random() * 0.2;
+      positions[i * 3] = wx + Math.cos(a) * r;
+      positions[i * 3 + 1] = 0.12 + Math.random() * 0.1;
+      positions[i * 3 + 2] = wz + Math.sin(a) * r;
+      // Velocity points inward + down — debris tumbling into the pit.
+      vel[i * 3] = -Math.cos(a) * (0.7 + Math.random() * 0.5);
+      vel[i * 3 + 1] = -0.2 - Math.random() * 0.4;
+      vel[i * 3 + 2] = -Math.sin(a) * (0.7 + Math.random() * 0.5);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    const mat = new THREE.PointsMaterial({ size: 0.11, color: 0x14161e, transparent: true, opacity: 0.95, depthWrite: false, sizeAttenuation: true });
+    const pts = new THREE.Points(geo, mat);
+    pts.renderOrder = 5;
+    this.scene.add(pts);
+    const LIFE = 0.7; let life = 0;
+    this.effects.push({
+      update: (dt) => {
+        life += dt;
+        const arr = geo.attributes.position.array as Float32Array;
+        for (let i = 0; i < COUNT; i++) {
+          vel[i * 3 + 1] -= 3.2 * dt;
+          arr[i * 3] += vel[i * 3] * dt;
+          arr[i * 3 + 1] += vel[i * 3 + 1] * dt;
+          arr[i * 3 + 2] += vel[i * 3 + 2] * dt;
+        }
+        geo.attributes.position.needsUpdate = true;
+        mat.opacity = 0.95 * (1 - life / LIFE);
+        return life < LIFE;
+      },
+      dispose: () => { this.scene.remove(pts); geo.dispose(); mat.dispose(); },
+    });
+  }
+
+  /** Animated current top (y) of the tile column at (x,y) — tracks rise/sink/erupt eases. */
+  private tileTopAt(x: number, y: number): number {
+    const m = this.tileMeshes[y * this.w + x];
+    return m ? m.position.y + m.scale.y : 0;
+  }
+
+  /** Per-frame driver for the lava / hole / wall overlays + the shared particle systems. */
+  private animateTileFx(t: number, dt: number): void {
+    for (const [key, e] of this.lavaPool) {
+      if (!e.group.visible) continue;
+      const ci = key.indexOf(","); const x = +key.slice(0, ci), y = +key.slice(ci + 1);
+      e.surfaceMat.uniforms.uTime.value = t;
+      e.hazeMat.uniforms.uTime.value = t;
+      e.group.position.y = this.tileTopAt(x, y);
+      e.glowMat.opacity = 0.30 + 0.08 * Math.sin(t * 1.3); // breathing bounce wash
+    }
+    for (const [, e] of this.holePool) {
+      if (e.group.visible) e.abyssMat.uniforms.uTime.value = t;
+    }
+    for (const [key, e] of this.wallPool) {
+      if (!e.mesh.visible) continue;
+      const ci = key.indexOf(","); const x = +key.slice(0, ci), y = +key.slice(ci + 1);
+      e.mat.uniforms.uTime.value = t;
+      e.mesh.position.set(this.worldX(x), this.tileTopAt(x, y) + 0.013, this.worldZ(y));
+    }
+    this.updateEmbers(dt);
+    this.updateHoleMotes(dt);
+  }
+
+  private static readonly EMBER_MAX = 1.7; // ember lifetime ceiling (s)
+
+  /** Rising embers over every lava tile — one shared, recycled particle pool. */
+  private updateEmbers(dt: number): void {
+    if (!this.embers) {
+      const N = 72;
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(N * 3), 3));
+      geo.setAttribute("aLife", new THREE.BufferAttribute(new Float32Array(N), 1));
+      this.emberVel = new Float32Array(N * 3);
+      this.emberLife = new Float32Array(N);
+      this.embers = new THREE.Points(geo, createParticleMaterial(0xff7a26, 0.5));
+      this.embers.frustumCulled = false;
+      this.embers.renderOrder = 6;
+      this.scene.add(this.embers);
+    }
+    const pa = (this.embers.geometry.attributes.position as THREE.BufferAttribute);
+    const la = (this.embers.geometry.attributes.aLife as THREE.BufferAttribute);
+    const pos = pa.array as Float32Array, lifeN = la.array as Float32Array;
+    const MAX = View.EMBER_MAX, centers = this.lavaCenters;
+    let anyAlive = false;
+    for (let i = 0; i < this.emberLife.length; i++) {
+      if (this.emberLife[i] <= 0) {
+        if (centers.length === 0) { lifeN[i] = 0; continue; }
+        const c = centers[(Math.random() * centers.length) | 0];
+        pos[i * 3] = c.x + (Math.random() - 0.5) * 0.7;
+        pos[i * 3 + 1] = c.y + 0.05;
+        pos[i * 3 + 2] = c.z + (Math.random() - 0.5) * 0.7;
+        this.emberVel[i * 3] = (Math.random() - 0.5) * 0.22;
+        this.emberVel[i * 3 + 1] = 0.5 + Math.random() * 0.6;
+        this.emberVel[i * 3 + 2] = (Math.random() - 0.5) * 0.22;
+        this.emberLife[i] = 0.6 + Math.random() * (MAX - 0.6);
+      } else {
+        this.emberLife[i] -= dt;
+        this.emberVel[i * 3 + 1] -= 0.22 * dt;
+        pos[i * 3] += this.emberVel[i * 3] * dt;
+        pos[i * 3 + 1] += this.emberVel[i * 3 + 1] * dt;
+        pos[i * 3 + 2] += this.emberVel[i * 3 + 2] * dt;
+      }
+      lifeN[i] = Math.max(0, Math.min(1, this.emberLife[i] / MAX));
+      if (lifeN[i] > 0) anyAlive = true;
+    }
+    pa.needsUpdate = true; la.needsUpdate = true;
+    this.embers.visible = anyAlive;
+  }
+
+  /** Dust motes drifting + falling into hole tiles — shared, recycled particle pool. */
+  private updateHoleMotes(dt: number): void {
+    if (!this.holeMotes) {
+      const N = 40;
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(N * 3), 3));
+      geo.setAttribute("aLife", new THREE.BufferAttribute(new Float32Array(N), 1));
+      this.holeMoteVel = new Float32Array(N * 3);
+      this.holeMoteLife = new Float32Array(N);
+      this.holeMotes = new THREE.Points(geo, createParticleMaterial(0x6f86b0, 0.34));
+      this.holeMotes.frustumCulled = false;
+      this.holeMotes.renderOrder = 6;
+      this.scene.add(this.holeMotes);
+    }
+    const pa = (this.holeMotes.geometry.attributes.position as THREE.BufferAttribute);
+    const la = (this.holeMotes.geometry.attributes.aLife as THREE.BufferAttribute);
+    const pos = pa.array as Float32Array, lifeN = la.array as Float32Array;
+    const MAX = 1.3, centers = this.holeCenters;
+    let anyAlive = false;
+    for (let i = 0; i < this.holeMoteLife.length; i++) {
+      if (this.holeMoteLife[i] <= 0) {
+        if (centers.length === 0) { lifeN[i] = 0; continue; }
+        const c = centers[(Math.random() * centers.length) | 0];
+        const a = Math.random() * Math.PI * 2, r = 0.34 + Math.random() * 0.12;
+        pos[i * 3] = c.x + Math.cos(a) * r;
+        pos[i * 3 + 1] = 0.22 + Math.random() * 0.1;
+        pos[i * 3 + 2] = c.z + Math.sin(a) * r;
+        // Drift inward and fall into the pit.
+        this.holeMoteVel[i * 3] = -Math.cos(a) * 0.12;
+        this.holeMoteVel[i * 3 + 1] = -0.18 - Math.random() * 0.2;
+        this.holeMoteVel[i * 3 + 2] = -Math.sin(a) * 0.12;
+        this.holeMoteLife[i] = 0.6 + Math.random() * (MAX - 0.6);
+      } else {
+        this.holeMoteLife[i] -= dt;
+        this.holeMoteVel[i * 3 + 1] -= 0.5 * dt;
+        pos[i * 3] += this.holeMoteVel[i * 3] * dt;
+        pos[i * 3 + 1] += this.holeMoteVel[i * 3 + 1] * dt;
+        pos[i * 3 + 2] += this.holeMoteVel[i * 3 + 2] * dt;
+      }
+      lifeN[i] = Math.max(0, Math.min(1, this.holeMoteLife[i] / MAX));
+      if (lifeN[i] > 0) anyAlive = true;
+    }
+    pa.needsUpdate = true; la.needsUpdate = true;
+    this.holeMotes.visible = anyAlive;
   }
 
   private colorOf(state: ClientGameState, owner: string): string {
@@ -782,13 +1038,18 @@ export class View {
     boosters.visible = false;
     group.add(boosters);
 
-    // Grow Quadradius: a thin antenna with a glowing tip.
+    // Grow Quadradius: a thin antenna with a glowing tip. Built along local +Y from a
+    // mount at the group origin, then the whole group is tilted 45° toward the NE so that
+    // from the top-down camera it juts out to the top-right (reads as a line, not a dot).
     const antenna = new THREE.Group();
     const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.013, 0.44, 8), new THREE.MeshStandardMaterial({ color: 0xb8c4d4, metalness: 0.9, roughness: 0.3 }));
-    mast.position.y = 0.38;
+    mast.position.y = 0.22; // base at the group origin, tip end at y≈0.44
     const tip = new THREE.Mesh(new THREE.SphereGeometry(0.055, 12, 12), new THREE.MeshStandardMaterial({ color: 0x6fff9d, emissive: 0x3bff9d, emissiveIntensity: 2.2 }));
-    tip.position.y = 0.62;
+    tip.position.y = 0.47;
     antenna.add(mast, tip);
+    antenna.position.y = 0.12; // mount just above the piece body
+    // Tilt 45° from vertical toward NE (+X, −Z). dir = (sin45·NE) + (cos45·up), |dir| = 1.
+    antenna.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0.5, Math.SQRT1_2, -0.5));
     antenna.visible = false;
     group.add(antenna);
 
@@ -996,7 +1257,7 @@ export class View {
     const elev = state.tiles[p.y * state.width + p.x]?.elevation ?? 0;
     pv.target.set(this.worldX(p.x), this.tileTopY(elev) + PIECE_LIFT, this.worldZ(p.y));
     pv.halo.visible = false;
-    const moteCount = p.powers?.length != null ? Math.min(p.powers.length, 3) : p.carriesPower ? 1 : 0;
+    const moteCount = Math.min(p.powers?.length ?? p.powersCount ?? 0, 3);
     pv.motes.visible = moteCount > 0;
     pv.motes.children.forEach((c, i) => { c.visible = i < moteCount; });
     // EMP-disabled: power OFF (no glow) + electrical sparks, but keep the team
@@ -1272,6 +1533,7 @@ export class View {
         mesh.position.y = ud.curPosY;
       }
     }
+    this.animateTileFx(t, dt);
     for (const s of this.orbMeshes.values()) s.scale.setScalar(0.62 + Math.sin(t * 4 + s.position.x) * 0.1);
     this.selectionRing.rotation.z += dt * 1.6;
     if (this.sharedSelectionOutline.visible) {
@@ -3964,32 +4226,6 @@ function makeStarTexture(): THREE.Texture {
   ctx.closePath();
   ctx.fillStyle = "#ffffff";
   ctx.fill();
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
-}
-
-// Glowing red "no-entry" sign texture: circle with diagonal slash (white, tinted
-// red at runtime via SpriteMaterial.color + AdditiveBlending).
-function makeBlockSignTexture(): THREE.Texture {
-  const s = 128;
-  const c = document.createElement("canvas");
-  c.width = c.height = s;
-  const ctx = c.getContext("2d")!;
-  ctx.clearRect(0, 0, s, s);
-  const cx = s / 2, cy = s / 2, r = s * 0.42;
-  ctx.strokeStyle = "#ffffff";
-  ctx.lineWidth = 5.5;
-  ctx.shadowColor = "rgba(255,255,255,0.9)";
-  ctx.shadowBlur = 7;
-  ctx.beginPath();
-  ctx.arc(cx, cy, r, 0, Math.PI * 2);
-  ctx.stroke();
-  const sr = r * 0.7;
-  ctx.beginPath();
-  ctx.moveTo(cx + sr, cy - sr);
-  ctx.lineTo(cx - sr, cy + sr);
-  ctx.stroke();
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;

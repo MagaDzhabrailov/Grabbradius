@@ -54,7 +54,7 @@ export function buildClientState(game: GameState, recipientId: string, extras: S
     if (bugged) {
       pieces.push({ ...base, powers: p.powers, flags: p.flags }); // Spyware reveal
     } else {
-      pieces.push({ ...base, carriesPower: p.powers.length > 0 });
+      pieces.push({ ...base, carriesPower: p.powers.length > 0, powersCount: p.powers.length });
     }
   }
 
