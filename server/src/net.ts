@@ -1,5 +1,6 @@
 import { WebSocket } from "ws";
-import { countPieces, territoryControl } from "@quadradius/shared";
+import { countPieces, territoryControl, POWER_DEFS } from "@quadradius/shared";
+import type { PowerInstance } from "@quadradius/shared";
 import type {
   ClientGameState,
   ClientPiece,
@@ -28,6 +29,11 @@ export function buildClientState(game: GameState, recipientId: string, extras: S
   const territory = territoryControl(game);
 
   const flicker = game.round % 3 === 0; // invisible pieces blink into view every 3rd round
+  // Carry "motes" represent the consumable inventory only. Permanent power-ups become
+  // flags (and get their own piece cues — shield / boosters / lens / antenna), so they
+  // must NOT inflate the mote count even though they linger in `p.powers`.
+  const consumableCount = (powers: PowerInstance[]): number =>
+    powers.reduce((n, pw) => n + (POWER_DEFS[pw.id]?.trigger === "consumable" ? 1 : 0), 0);
   const pieces: ClientPiece[] = [];
   for (const p of Object.values(game.pieces)) {
     // Permanent power-up cues are public (everyone sees a piece is buffed). The
@@ -44,17 +50,18 @@ export function buildClientState(game: GameState, recipientId: string, extras: S
       cueDiagonal: p.flags.diagonal,
       bugged: p.flags.bugged,
     };
+    const motes = consumableCount(p.powers); // visible carry-orb count (consumables only)
     if (p.owner === recipientId) {
-      pieces.push({ ...base, invisible: p.flags.invisible, powers: p.powers, flags: p.flags });
+      pieces.push({ ...base, invisible: p.flags.invisible, powers: p.powers, flags: p.flags, powersCount: motes });
       continue;
     }
     // Invisible enemy pieces are hidden unless they're flickering or you've bugged them.
     const bugged = p.flags.bugged.includes(recipientId);
     if (p.flags.invisible && !flicker && !bugged) continue;
     if (bugged) {
-      pieces.push({ ...base, powers: p.powers, flags: p.flags }); // Spyware reveal
+      pieces.push({ ...base, powers: p.powers, flags: p.flags, powersCount: motes }); // Spyware reveal
     } else {
-      pieces.push({ ...base, carriesPower: p.powers.length > 0, powersCount: p.powers.length });
+      pieces.push({ ...base, carriesPower: motes > 0, powersCount: motes });
     }
   }
 

@@ -65,11 +65,32 @@ export class PowerPanel {
     action();
   }
 
+  /** Re-enable activation after a REJECTED intent. A rejected power (e.g. no targets in
+   *  range) makes the server send an `error` with NO state broadcast, so `update()` never
+   *  runs to clear the lock — without this the next activation is silently swallowed. */
+  unlock(): void {
+    this.pendingActivation = false;
+  }
+
   private renderMy(state: ClientGameState, selectedPieceId: string | null): void {
     const piece = selectedPieceId ? state.pieces.find((p) => p.id === selectedPieceId) : null;
     if (!piece || piece.owner !== state.youId || !piece.flags) {
       this.bodyEl.append(h("p", { class: "hint" }, ["Select one of your pieces to see its powers."]));
       return;
+    }
+
+    // Spyware warning — an enemy has bugged this piece and can read its inventory.
+    // A loud pulsing red asterisk so it's unmissable next to the power section.
+    if (piece.bugged && piece.bugged.length > 0) {
+      const names = piece.bugged
+        .map((id) => state.players.find((pl) => pl.id === id)?.name ?? "Enemy")
+        .join(", ");
+      this.bodyEl.append(
+        h("div", { class: "spyware-warn", title: `Inventory exposed to: ${names}` }, [
+          h("span", { class: "spyware-ast" }, ["*"]),
+          h("span", { class: "spyware-label" }, ["Spyware — inventory exposed"]),
+        ]),
+      );
     }
 
     // Passive buffs (from flags so duplicates don't double up).

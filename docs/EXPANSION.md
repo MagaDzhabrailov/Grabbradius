@@ -33,6 +33,7 @@ Legend: 🟢 cheap / 🟡 medium / 🔴 heavy · ⭐ = standout.
 - **Pillar** — raise a single impassable column (taller than a wall).
 - **Geyser** — launch a piece up and set it down on a chosen nearby tile.
 - ⭐ **Teleport Pads** — place two linked tiles; step on one, exit the other.
+	- new maps 
 - **Minefield** — bury 1–3 hidden mines on chosen tiles.
 - **Sinkhole** — a tile that deepens each round until it becomes a hole.
 - **Overgrowth** — vines block a tile for a few turns, then wither.
@@ -100,7 +101,8 @@ Legend: 🟢 cheap / 🟡 medium / 🔴 heavy · ⭐ = standout.
   *Alchemy* (fuse two commons → one uncommon).
 - **🐣 Summon** — *Turret* (a stationary auto-capturer for N turns), *Totem* (buffs nearby
   allies), *Swarm* (spawn two fragile minion pieces).
-
+- ** new maps
+ 	like a map that is split up by a gap and only way to pass is by a teleport pad or something like that
 > Design knobs to keep it balanced: every power needs a **counter** (Cleanse vs debuffs,
 > Ward vs powers, Scan vs bluff), a **rarity** that gates power level, and a **tell** so
 > opponents can read/anticipate it. Lean on the **Synergy** category to make combos the
@@ -143,7 +145,7 @@ motion → Theatre.js when you build the killcam.
 
 ## 3. Animations to add / improve
 - **Pieces:** arced hop + squash/stretch on move; capture **dissolve/shatter** in team
-  color + shockwave ring; spawn **assemble/materialize**; idle hover-bob + heartbeat;
+  color + shockwave ring; spawn **assemble/materialize**; 
   selection **lift + ground ripple**; power-pickup flourish (you have some); banking/tilt
   into travel; motion trail.
 - **Tiles:** animate **every** state change (wall **rises** w/ grind+dust, trench **sinks**,

@@ -23,19 +23,12 @@ Legend: 🟢 small / 🟡 medium / 🔴 big   ·   ⭐ = high bang-for-buck   ·
   RCR (`previewOrientation`); generalise that into a hover handler on every power row
   and feed `view.setHighlights` with a distinct "preview" color.
 
-- [ ] 🟡 **Power synergy combos** — certain power pairs on one piece trigger a bonus
-  (e.g. Climb + Diagonal = "Phantom", Jump-Proof + Grow = "Juggernaut"). Surface it in
-  the Synergy category you already have.
-
 - [ ] 🔴 **Game modes / rulesets** beyond standard: *Blitz* (15s turns, denser orbs),
   *King of the Hill* (control center tiles for points), *Fog of War* (only see tiles
   near your pieces), *Last Stand* (orbs spawn faster as you lose pieces).
 
 - [ ] 🟡 **Board hazards** — moving lava fronts, drifting orbs, periodic tile collapse on
   a timer. The `tilesChanged` event + tile kinds already exist to build on.
-
-- [ ] 🟢 **Piece veterancy** — a piece that survives N captures gets a small visual crown
-  and +1 to one stat. Cheap drama, rewards keeping pieces alive.
 
 - [ ] 🟡 **Draft phase** — before the match, players take turns banning/picking which
   power categories appear in the orb pool. Adds pre-game strategy.
@@ -58,12 +51,6 @@ Legend: 🟢 small / 🟡 medium / 🔴 big   ·   ⭐ = high bang-for-buck   ·
   consumables as big tappable cards. Shares one `buildPowerControls` builder with the
   side panel (`client/src/ui/loadout.ts` + `powercontrols.ts`).
 
-- [ ] 🟢 **Piece inspector** — click any piece (even enemy) to open a card: owner, public
-  buffs, last action. Spyware already reveals hidden inventory — fold that in.
-
-- [ ] 🟡 **Minimap** — tiny board overview in a corner for big boards (5–6 players,
-  16×16). Renders piece dots by color; great for situational awareness.
-
 - [ ] 🟢 **Animated number deltas** — when piece count or territory changes, float a
   `+1 / −2` near the roster bar. You already track `pieceCount`/`orbControl`.
 
@@ -77,7 +64,6 @@ Legend: 🟢 small / 🟡 medium / 🔴 big   ·   ⭐ = high bang-for-buck   ·
 
 - [ ] 🟢 **Settings: board rotation / camera presets** — top-down vs isometric toggle,
   remember per-player in localStorage (you already persist panel layout there).
-
 
 
 ## 3. Audio & Music
@@ -98,10 +84,10 @@ Legend: 🟢 small / 🟡 medium / 🔴 big   ·   ⭐ = high bang-for-buck   ·
 - [ ] 🟢 **Mute music vs SFX separately** — the volume slider scales SFX only right now;
   add a second slider for the music layer.
 
-## 4. Quality of Life
+- Jukebox
 
-- [ ] ⭐🟢 **Undo-safe confirmations** — already have a resign confirm; add an optional
-  "confirm end turn if you still have moves/powers" toggle.
+
+## 4. Quality of Life
 
 - [ ] ⭐🟢 **Move/turn history with jump** — clicking a log line highlights the tiles it
   references on the board.
@@ -115,12 +101,7 @@ Legend: 🟢 small / 🟡 medium / 🔴 big   ·   ⭐ = high bang-for-buck   ·
 - [ ] 🟢 **Reconnect grace UI** — you already support rejoin; add a visible "reconnecting…"
   overlay + a countdown of how long until a player's turns start auto-passing.
 
-- [ ] 🟢 **Copy room code → also show a QR code** in the lobby for phone joins.
-
 - [ ] 🟢 **Remember last player count & name** (name is saved; persist count too).
-
-- [ ] 🟢 **"Your turn" desktop notification / tab-title blink** when the window is
-  unfocused. (`document.hidden` + `Notification` API.)
 
 ## 5. Social & Multiplayer
 
@@ -129,20 +110,27 @@ Legend: 🟢 small / 🟡 medium / 🔴 big   ·   ⭐ = high bang-for-buck   ·
 
 - [ ] 🟢 **Richer emotes** — you have quick-chat; add a small wheel of animated board
   emotes (a thumbs-up that floats over your piece). Reuse the `chat` intent.
+
 - [ ] 🟡 **Teams / 2v2** — seat-based alliances; shared vision, no friendly capture.
+
 - [ ] 🟢 **Spectator mode** — join a room as a non-seated watcher (server already redacts
   per-recipient; a spectator just gets the fully-public view).
+
 - [ ] 🟡 **Lobby chat** — chat exists in-game; lift it into the lobby too.
+
 - [ ] 🟢 **Host transfer** — let the host hand the crown to someone before starting.
 
 ## 6. Meta & Progression
 
 - [ ] 🔴 **Cosmetics** — unlockable piece skins / matcaps (you already use matcap
   textures), board skyboxes, trail colors. Purely visual, no pay-to-win.
+
 - [ ] 🟡 **Match history + stats page** — you compute `MatchSummary` already; persist it
   and show lifetime captures, MVP count, favorite power.
+
 - [ ] 🟢 **Daily challenge seed** — everyone plays the same board layout/orbs for the day.
   The game already takes a deterministic seed.
+
 - [ ] 🟡 **Achievements** — "Win with 1 piece left", "Use every power in one match",
   "Capture 3 in one turn". The title-card system in `results.ts` is a head start.
 
@@ -155,20 +143,20 @@ Legend: 🟢 small / 🟡 medium / 🔴 big   ·   ⭐ = high bang-for-buck   ·
 
 - [x] 🟢 ~~**Capture soul wisp**~~ ✅ — every capture puffs a particle burst + a rising
   wisp in the victim's colour (`view.spawnCaptureBurst`).
-- [ ] 🟢 **Idle piece breathing** — subtle bob/scale so the board feels alive.
+
 - [ ] 🟢 **Turn-transition wipe** — you have the "YOUR TURN" sweep; add a quick color wash
   in the active player's hue on every turn change.
-- [ ] 🟢 **Orb magnetism preview** — when a piece can reach an orb, draw a faint line.
+
 - [ ] 🟡 **Dynamic lighting** — a soft spotlight that follows the selected piece; dim the
   rest of the board slightly to focus attention.
 
 ## 8. Accessibility
 
-- [ ] ⭐🟢 **Colorblind mode polish** — you have a high-contrast toggle; add shape/pattern
-  glyphs on pieces (not just color) and a colorblind-safe palette option.
 - [ ] 🟢 **Reduced-motion already respected** in CSS — extend it to skip the heaviest
   cinematics and just resolve instantly.
+
 - [ ] 🟢 **Font-size / UI-scale slider** for the HUD and panels.
+
 - [ ] 🟢 **Full keyboard play** (ties into the shortcuts above) so the game is playable
   without a mouse.
 
@@ -254,4 +242,14 @@ particle/effect lane, a whole tier of "feel" features got cheaper. Leaning into 
   played, win rate, favourite power…). Kept here for posterity.
 - [x] **ANIMATED KILLCAM** — promoted into §10 as the **flagship** signature moment
   (2–3 slow-mo close-up angles when a team's last piece dies). Kept here for posterity.
+new modes where randomly to capture you have to do a clicker, like butterfly clicker minigame and the one who lasts longest and has higher cpm for like 10 seconds wins or something.
+make emotes possible, so it can be a fun way to like be toxic when capturing, or when being near or like building suspense. idk how to do it tho, by emojis? by actual animations?
+
+
+NEW gambit orb, red glowing or something, sacrifice one piece for a random powerup (like in nightreign)
+
+new powers:
+1. bites the dust, reverse the enemies last attack on you (difficult to implement) with animation and rewind effect and then you have chance to move.
+2. king crimson time skip, like the same thing either that or the other, where you do the king crimson time skip effect and nullify whatever happened but just to your pieces like it never happened
+3. fusion with any piece on the board. if two pieces dont have permanent powerups then it just gets something idk maybe jump proof
 

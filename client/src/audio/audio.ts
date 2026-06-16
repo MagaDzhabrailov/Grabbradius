@@ -23,6 +23,17 @@ export let PIECE_THEME_FILE  = "/music/perfect_theme.mp3";  // plays while a Per
 // screen. Drop your own file here — until the file exists this no-ops silently.
 export let OUTRO_MUSIC_FILE  = "/music/outro.opus";
 
+// ───────────────────────────────────────────────────────────────────────────
+// OUTRO TUNING — tweak these two to taste:
+//   • OUTRO_VOLUME      = peak loudness of the outro bed, 0..1 (lower = quieter).
+//   • OUTRO_FADE_IN_MS  = how slowly it swells from silence → full. BIGGER = SLOWER.
+//                         (45000 = a 45-second fade-in. Use e.g. 90000 for 90s.)
+//   • OUTRO_RETIRE_MS   = how long the in-game bed takes to bow out under the outro.
+// ───────────────────────────────────────────────────────────────────────────
+export let OUTRO_VOLUME     = 0.12;
+export let OUTRO_FADE_IN_MS = 90000;
+export let OUTRO_RETIRE_MS  = 10000;
+
 // ---------------------------------------------------------------------------
 // FILE OVERRIDES (optional). The engine synthesises every sound by default.
 // To use your OWN file instead: 1) drop it in client/public/sfx/  2) map the
@@ -183,9 +194,15 @@ export class AudioManager {
   // music
   private lobbyAudio:  HTMLAudioElement | null = null;
   private ingameAudio: HTMLAudioElement | null = null;
+  private ingameFade:  ReturnType<typeof setInterval> | null = null;
+  private readonly ingameVolume = 0.01; // in-game bed level (audible but under SFX)
+  private ingameTarget = 0.32;          // resting level the bed returns to when un-ducked
   private themeAudio:  HTMLAudioElement | null = null;
   private themeFade:   ReturnType<typeof setInterval> | null = null;
   private readonly themeVolume = 0.4;
+  // While a Perfect-Piece theme plays it OWNS the mix: the in-game bed + outro are
+  // ducked to silence, then faded back in once the theme stops (see duck/unduckBeds).
+  private bedsDucked = false;
 
   // outro / end-game suspense bed (routed through a lowpass for the "distant" duck)
   private outroAudio:   HTMLAudioElement | null = null;
@@ -194,7 +211,8 @@ export class AudioManager {
   private outroGain:    GainNode | null = null;
   private outroFade:    ReturnType<typeof setInterval> | null = null;
   private outroMuffled = false;
-  private readonly outroVolume = 0.5;
+  private outroLogicalTarget = 0; // logical (pre-master) volume the outro is currently targeting
+  private readonly outroVolume = OUTRO_VOLUME; // tweak OUTRO_VOLUME at the top of this file
 
   muted = false;
   private readonly sfxVolume = 0.5;
@@ -215,7 +233,7 @@ export class AudioManager {
     if (!src) return;
     const a = new Audio(src);
     a.loop = true;
-    a.volume = 0.03;
+    a.volume = clamp01(0.03 * this.master);
     this.lobbyAudio = a;
     void a.play().catch(() => {});
   }
@@ -245,11 +263,48 @@ export class AudioManager {
     a.volume = 0.01;
     this.ingameAudio = a;
     void a.play().catch(() => {});
+    this.ingameTarget = this.ingameVolume;
+    this.tweenIngame(this.ingameVolume, 2500); // gentle fade-in to the bed level
   }
 
   stopIngameMusic(): void {
+    if (this.ingameFade) { clearInterval(this.ingameFade); this.ingameFade = null; }
     this.ingameAudio?.pause();
     this.ingameAudio = null;
+  }
+
+  /** Endgame approaches: retire the in-game bed over `ms` so the outro can take over.
+   *  The element stays attached + looping (just silent) so it can be brought back if the
+   *  tension eases, a rematch starts, or a Perfect-Piece theme ducks then un-ducks it. */
+  fadeIngameMusic(ms = 10000): void {
+    this.ingameTarget = 0;
+    if (!this.bedsDucked) this.tweenIngame(0, ms);
+  }
+
+  /** Tension eased / rematch / theme released: bring the in-game bed back to its level. */
+  resumeIngameMusic(ms = 4000): void {
+    this.ingameTarget = this.ingameVolume;
+    if (!this.bedsDucked) this.tweenIngame(this.ingameVolume, ms);
+  }
+
+  /** Linear element-volume tween for the (still-attached) in-game bed.
+   *  `logicalTarget` is a pre-master level; actual element volume = logicalTarget * master. */
+  private tweenIngame(logicalTarget: number, ms: number): void {
+    const a = this.ingameAudio;
+    if (!a) return;
+    if (this.ingameFade) { clearInterval(this.ingameFade); this.ingameFade = null; }
+    const target = clamp01(logicalTarget * this.master);
+    const step = 50;
+    const delta = (target - a.volume) / Math.max(1, ms / step);
+    this.ingameFade = setInterval(() => {
+      const cur = this.ingameAudio;
+      if (!cur) { if (this.ingameFade) { clearInterval(this.ingameFade); this.ingameFade = null; } return; }
+      const scaledTarget = clamp01(logicalTarget * this.master);
+      const v = cur.volume + delta;
+      const done = (delta >= 0 && v >= scaledTarget) || (delta <= 0 && v <= scaledTarget);
+      cur.volume = clamp01(done ? scaledTarget : v);
+      if (done && this.ingameFade) { clearInterval(this.ingameFade); this.ingameFade = null; }
+    }, step);
   }
 
   startPieceTheme(url?: string): void {
@@ -265,16 +320,20 @@ export class AudioManager {
     this.themeAudio = a;
     void a.play().catch(() => {});
 
-    const target = this.themeVolume;
+    this.duckBeds(); // the Perfect-Piece theme takes over — duck the other beds out
+
+    const target = clamp01(this.themeVolume * this.master);
     this.themeFade = setInterval(() => {
       if (!this.themeAudio) { this.clearThemeFade(); return; }
-      const v = Math.min(target, this.themeAudio.volume + target / 14);
+      const scaledTarget = clamp01(this.themeVolume * this.master);
+      const v = Math.min(scaledTarget, this.themeAudio.volume + scaledTarget / 14);
       this.themeAudio.volume = v;
-      if (v >= target) this.clearThemeFade();
+      if (v >= scaledTarget) this.clearThemeFade();
     }, 50);
   }
 
   fadePieceTheme(): void {
+    this.unduckBeds(); // hand the mix back to the in-game / outro beds
     if (!this.themeAudio) return;
     if (this.themeFade) { clearInterval(this.themeFade); this.themeFade = null; }
     const startVol = this.themeAudio.volume || this.themeVolume;
@@ -297,45 +356,63 @@ export class AudioManager {
     if (this.themeFade) { clearInterval(this.themeFade); this.themeFade = null; }
   }
 
+  /** Perfect-Piece theme takes the spotlight: smoothly duck the in-game bed + outro
+   *  to silence (without stopping them) so nothing plays over the theme. */
+  private duckBeds(): void {
+    if (this.bedsDucked) return;
+    this.bedsDucked = true;
+    if (this.ingameAudio) this.tweenIngame(0, 900);
+    if (this.outroAudio) this.rampOutro(0.0001, 900);
+  }
+
+  /** Theme stopped: fade the beds back in to where they belong (the in-game bed to
+   *  its current resting target — which is 0 during the endgame outro). */
+  private unduckBeds(): void {
+    if (!this.bedsDucked) return;
+    this.bedsDucked = false;
+    if (this.ingameAudio) this.tweenIngame(this.ingameTarget, 2000);
+    if (this.outroAudio) this.rampOutro(this.outroMuffled ? this.outroVolume * 0.3 : this.outroVolume, 3000);
+  }
+
   // --- end-game suspense / outro --------------------------------------------
   // A separate music layer (independent of the SFX bus + the lobby/perfect themes).
   // It is routed through a lowpass biquad so we can roll off the highs and make it
   // sound like it's playing "behind a wall" once the match is decided.
 
-  /** Swell the outro track in (idempotent — safe to call every state update).
-   *  `intensity` 0..1 nudges the target loudness as the board thins out. */
-  startOutro(intensity = 0.5): void {
+  /** Start the end-game outro bed (idempotent — safe to call every state update).
+   *  The track enters on a slow 45-second linear fade-in (0 → full) while the
+   *  in-game bed is retired underneath it. Once playing, repeat calls are no-ops so
+   *  the long fade is never restarted. `intensity` is accepted for call-site compat. */
+  startOutro(_intensity = 0.5): void {
     const src = OUTRO_MUSIC_FILE;
     if (!src) return;
+    if (this.outroAudio) return; // already swelling — let the 45s fade run its course
     this.resume();
     const ctx = this.ctx;
-    const target = this.outroMuffled
-      ? this.outroVolume * 0.3
-      : this.outroVolume * (0.55 + 0.45 * clamp01(intensity));
-
-    if (!this.outroAudio) {
-      const a = new Audio(src);
-      a.loop = true;
-      this.outroAudio = a;
-      let routed = false;
-      if (ctx) {
-        try {
-          const node = ctx.createMediaElementSource(a);
-          const filt = ctx.createBiquadFilter();
-          filt.type = "lowpass";
-          filt.frequency.value = 20000; // wide open = present / clear
-          filt.Q.value = 0.6;
-          const g = ctx.createGain();
-          g.gain.value = 0.0001;
-          node.connect(filt).connect(g).connect(ctx.destination);
-          this.outroSource = node; this.outroFilter = filt; this.outroGain = g;
-          routed = true;
-        } catch { /* createMediaElementSource unsupported — fall back to element volume */ }
-      }
-      if (!routed) a.volume = 0;
-      void a.play().catch(() => {});
+    const a = new Audio(src);
+    a.loop = true;
+    this.outroAudio = a;
+    let routed = false;
+    if (ctx) {
+      try {
+        const node = ctx.createMediaElementSource(a);
+        const filt = ctx.createBiquadFilter();
+        filt.type = "lowpass";
+        filt.frequency.value = 20000; // wide open = present / clear
+        filt.Q.value = 0.6;
+        const g = ctx.createGain();
+        g.gain.value = 0.0001;
+        node.connect(filt).connect(g).connect(ctx.destination);
+        this.outroSource = node; this.outroFilter = filt; this.outroGain = g;
+        routed = true;
+      } catch { /* createMediaElementSource unsupported — fall back to element volume */ }
     }
-    this.rampOutro(target, 5000); // ~5s swell
+    if (!routed) a.volume = 0;
+    void a.play().catch(() => {});
+    // Hand the mix over: retire the in-game bed and swell the outro in very slowly.
+    // Both durations are tweakable via the OUTRO_* constants at the top of this file.
+    this.fadeIngameMusic(OUTRO_RETIRE_MS);
+    this.rampOutro(this.outroVolume, OUTRO_FADE_IN_MS); // slow linear fade-in (0 → 100%)
   }
 
   /** Duck the outro to a muffled, far-off version once the match is decided. */
@@ -373,16 +450,18 @@ export class AudioManager {
     }, 560);
   }
 
-  /** Ramp outro loudness toward `target` over `ms` — Web Audio gain when routed,
-   *  else a small interval on the element volume. */
-  private rampOutro(target: number, ms: number): void {
+  /** Ramp outro loudness toward `logicalTarget` over `ms` — Web Audio gain when routed,
+   *  else a small interval on the element volume. Actual level = logicalTarget * master. */
+  private rampOutro(logicalTarget: number, ms: number): void {
+    this.outroLogicalTarget = logicalTarget;
     if (this.outroFade) { clearInterval(this.outroFade); this.outroFade = null; }
+    const target = clamp01(logicalTarget * this.master);
     if (this.outroGain && this.ctx) {
       const now = this.ctx.currentTime;
       const g = this.outroGain.gain;
       g.cancelScheduledValues(now);
       g.setValueAtTime(Math.max(0.0001, g.value), now);
-      g.linearRampToValueAtTime(Math.max(0.0001, target), now + ms / 1000);
+      g.exponentialRampToValueAtTime(Math.max(0.0001, target), now + ms / 1000);
       return;
     }
     const a = this.outroAudio;
@@ -392,9 +471,10 @@ export class AudioManager {
     this.outroFade = setInterval(() => {
       const cur = this.outroAudio;
       if (!cur) { if (this.outroFade) { clearInterval(this.outroFade); this.outroFade = null; } return; }
+      const scaledTarget = clamp01(logicalTarget * this.master);
       const v = cur.volume + delta;
-      if ((delta >= 0 && v >= target) || (delta < 0 && v <= target)) {
-        cur.volume = clamp01(target);
+      if ((delta >= 0 && v >= scaledTarget) || (delta < 0 && v <= scaledTarget)) {
+        cur.volume = scaledTarget;
         if (this.outroFade) { clearInterval(this.outroFade); this.outroFade = null; }
       } else {
         cur.volume = clamp01(v);
@@ -425,12 +505,23 @@ export class AudioManager {
   /** Current master level, 0..1. */
   volume(): number { return this.master; }
 
-  /** Set the SFX master level (0..1). Music mix is intentionally left untouched.
+  /** Set the master level (0..1). Scales SFX bus AND all active music elements.
    *  Persisted so the choice survives reloads. */
   setVolume(v: number): void {
     this.master = clamp01(v);
     try { localStorage.setItem("qr.vol", String(this.master)); } catch { /* ignore */ }
     if (this.bus) this.bus.gain.value = this.sfxVolume * this.master;
+    if (this.lobbyAudio)  this.lobbyAudio.volume  = clamp01(0.03 * this.master);
+    if (this.ingameAudio) this.ingameAudio.volume  = clamp01(this.ingameTarget * this.master);
+    if (this.themeAudio)  this.themeAudio.volume   = clamp01(this.themeVolume  * this.master);
+    if (this.outroGain && this.ctx) {
+      const now = this.ctx.currentTime;
+      this.outroGain.gain.cancelScheduledValues(now);
+      this.outroGain.gain.setValueAtTime(
+        clamp01(this.outroLogicalTarget * this.master), now);
+    } else if (this.outroAudio) {
+      this.outroAudio.volume = clamp01(this.outroLogicalTarget * this.master);
+    }
   }
 
   private ensureCtx(): AudioContext | null {
@@ -619,6 +710,14 @@ const SYNTH: Record<string, Synth> = {
     const notes = [523, 659, 784, 1047, 1319];
     notes.forEach((f, i) => a.tone({ f, type: "triangle", dur: 0.42, gain: 0.1, at: i * 0.07 }));
     a.tone({ f: 900, f2: 2400, type: "sine", dur: 0.6, gain: 0.06, at: 0.02 });
+  },
+  orb_blink: (a, info) => { // a single orb popping out of thin air — tiny sparkle "pip"
+    const i = info.i ?? 0;
+    const at = i * 0.05;                       // batch spawns arpeggiate
+    const f = 1500 + (i % 4) * 160;
+    a.tone({ f, f2: f * 1.9, type: "sine", dur: 0.16, gain: 0.06, at, curve: "exp" });
+    a.tone({ f: f * 2, type: "triangle", dur: 0.09, gain: 0.03, at: at + 0.01 });
+    a.noise({ dur: 0.07, type: "highpass", f: 4200, f2: 9000, gain: 0.025, at, curve: "lin" });
   },
   turn: (a) => { // soft "you're up" perfect-fifth chime
     a.tone({ f: 440, type: "sine", dur: 0.14, gain: 0.14 });

@@ -134,6 +134,13 @@ class App {
         e.preventDefault();
         this.cyclePieceStyle();
       }
+      // Ctrl+Alt+O — toggle real-glass (refractive) orbs.
+      if (e.ctrlKey && e.altKey && (e.key === "o" || e.key === "O")) {
+        e.preventDefault();
+        const on = !this.view.orbRefractionId();
+        this.view.setOrbRefraction(on);
+        this.hud.toast(`Glass orbs: ${on ? "on" : "off"}`);
+      }
     });
   }
 
@@ -186,6 +193,7 @@ class App {
       case "error":
         this.hud.toast(m.message);
         this.audio.play("error");
+        this.panel.unlock(); // rejected intent sends no state update — re-arm the buttons
         break;
       case "roomJoined":
         this.youId = m.youId;
@@ -219,6 +227,7 @@ class App {
     this.inGame = false;
     this.outroActive = false;
     this.audio.stopOutro();
+    this.audio.stopIngameMusic(); // hard-stop the bed so it doesn't bleed into the lobby
     this.audio.fadePieceTheme();
     location.hash = "";
     this.results.hide();
@@ -287,6 +296,9 @@ class App {
     }
     if (!this.isMyTurn()) this.pending = null;
 
+    // Suck collected orbs into the grabbing piece — must run before setState so the
+    // static orb is handed off to the pickup cinematic instead of just fading.
+    this.view.consumeOrbPickups(events);
     this.view.setState(state);
     this.hud.update(state);
     this.panel.update(state, this.selectedId);
@@ -336,6 +348,7 @@ class App {
   private updateOutroMusic(state: ClientGameState): void {
     if (state.phase === "ended") {
       if (this.outroActive) this.audio.muffleOutro();
+      this.audio.fadeIngameMusic(3000); // results screen: retire the in-game bed
       return;
     }
     if (state.phase !== "playing") return;
@@ -348,6 +361,7 @@ class App {
     } else if (this.outroActive && fewest >= 4) {
       this.outroActive = false; // tension eased (pieces regained) — pull it back
       this.audio.stopOutro();
+      this.audio.resumeIngameMusic(); // and bring the in-game bed back up
     }
   }
 
@@ -362,6 +376,7 @@ class App {
     this.audio.fadePieceTheme(); // kill any Perfect-Piece theme left over from last match
     this.outroActive = false;
     this.audio.stopOutro();      // and the end-game suspense bed
+    this.audio.resumeIngameMusic(2500); // fresh match — bring the in-game bed back up
     this.view.setSelection(null);
     this.view.setHighlights([]);
   }

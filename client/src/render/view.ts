@@ -7,7 +7,8 @@ import { GTAOPass } from "three/addons/postprocessing/GTAOPass.js";
 import { TileKind, ELEV_MIN } from "@quadradius/shared";
 import type { ClientGameState, ClientPiece, GameEvent } from "@quadradius/shared";
 import { createShieldMaterial, applyDroidekaPreset } from "./shieldMaterial";
-import { createLavaSurfaceMaterial, createHeatHazeMaterial, createAbyssMaterial, createWallShimmerMaterial, createParticleMaterial } from "./tileFx";
+import { createLavaSurfaceMaterial, createHeatHazeMaterial, createAbyssMaterial, createWallShimmerMaterial, createTrenchPoolMaterial, createParticleMaterial } from "./tileFx";
+import { createOrbVisual, createOrbBodyMesh, setOrbRefraction, ORB_BODY_RADIUS, type OrbVisual } from "./orb";
 
 const TILE = 1.0; // tiles fill the whole cell so they sit flush/connected — clean grid
 const SLAB = 0.7;
@@ -115,18 +116,33 @@ export class View {
   private bloom: UnrealBloomPass;
   private gtaoEnabled = false; // heaviest pass — off until the quality-tier setting lands
   private gtao: GTAOPass | null = null;
+  // Real-glass orbs (MeshPhysical transmission) — premium but heavier; persisted toggle.
+  private orbRefractionEnabled = (() => {
+    try { return localStorage.getItem("qr.orbRefraction") !== "0"; } catch { return true; }
+  })();
   private raycaster = new THREE.Raycaster();
 
   private boardGroup = new THREE.Group();
   private tileMeshes: THREE.Mesh[] = [];
   private pieceMeshes = new Map<string, PieceView>();
-  private orbMeshes = new Map<string, THREE.Sprite>();
+  private orbMeshes = new Map<string, OrbVisual>();
+  private orbFading = new Set<OrbVisual>(); // collect-fade animations still playing out
+  private orbsSuppressSpawn = false;        // rehash handles its own landing pop
   private prevFlags = new Map<string, { outline: boolean; boosters: boolean; eyes: boolean; grow: number }>();
-  private obsidianPool = new Map<string, THREE.Mesh>(); // key = "x,y", obsidian piece for Scorched tiles
+  // Pieces a cinematic has ALREADY destroyed on-screen (lava sink, acid dissolve, …). When
+  // the post-cinematic state drops them, syncPieces removes them instantly instead of
+  // replaying the generic capture dissolve (which made the piece pop back for ~½s).
+  private cinematicKilled = new Set<string>();
+  // key = "x,y": the charred husk of the piece that burned here (Scorched / lava-bound
+  // tiles). A shaped replica of the current piece style, not a generic rock. Its ember
+  // MeshStandardMaterial is stashed in obj.userData.emberMat so the cool-down can drive it.
+  private obsidianPool = new Map<string, THREE.Object3D>();
+  private scorchCooling = new Set<string>(); // tiles mid lava→ash cool-down (effect owns their material)
   // Animated tile-surface FX, all keyed "x,y" and pooled like obsidianPool. See tileFx.ts.
-  private lavaPool = new Map<string, { group: THREE.Group; surfaceMat: THREE.ShaderMaterial; hazeMat: THREE.ShaderMaterial; glowMat: THREE.MeshBasicMaterial }>();
+  private lavaPool = new Map<string, { group: THREE.Group; surfaceMat: THREE.ShaderMaterial; hazeMat: THREE.ShaderMaterial; glowMat: THREE.MeshBasicMaterial; form: number }>();
   private holePool = new Map<string, { group: THREE.Group; abyssMat: THREE.ShaderMaterial }>();
-  private wallPool = new Map<string, { mesh: THREE.Mesh; mat: THREE.ShaderMaterial }>();
+  private wallPool = new Map<string, { group: THREE.Group; sides: THREE.Mesh[]; mat: THREE.ShaderMaterial }>();
+  private trenchPool = new Map<string, { mesh: THREE.Mesh; mat: THREE.ShaderMaterial }>(); // coolant pool on the deepest tiles
   private lavaCenters: { x: number; z: number; y: number }[] = []; // ember spawn anchors (rebuilt each sync)
   private holeCenters: { x: number; z: number }[] = [];            // falling-mote spawn anchors
   private embers: THREE.Points | null = null;   // shared rising-ember system over all lava tiles
@@ -194,6 +210,9 @@ export class View {
   private underglowGeo = new THREE.PlaneGeometry(1.5, 1.5);
   // Shared 1×1 plane lying flat (facing +Y), reused by every animated tile-surface overlay.
   private fxPlaneGeo = (() => { const g = new THREE.PlaneGeometry(TILE, TILE); g.rotateX(-Math.PI / 2); return g; })();
+  // Shared upright 1×1 plane (faces +Z, base at y=0) for wall SIDE-face overlays. Scaling
+  // its mesh on Y grows it up the wall column; rotating about Y aims it at each face.
+  private fxSidePlaneGeo = (() => { const g = new THREE.PlaneGeometry(TILE, 1); g.translate(0, 0.5, 0); return g; })();
   // Shared jump-proof shield sphere (demo radius 1.8 keeps the shader's noise/fade scales valid).
   private shieldGeo = new THREE.SphereGeometry(1.8, 64, 64);
 
@@ -225,6 +244,7 @@ export class View {
     this.camera.lookAt(0, 0, 0);
 
     this.makeEnvironment();
+    setOrbRefraction(this.orbRefractionEnabled); // orbs read this flag when created
 
     // Hemisphere fill tinted with nebula tones — cool blue "sky" from above, deep
     // violet "ground" bounce from below — so shadow cores stay coloured, never black.
@@ -461,8 +481,12 @@ export class View {
       ud.topMat?.dispose();
       ud.sideMat?.dispose();
     }
-    for (const m of this.obsidianPool.values()) { (m.material as THREE.Material).dispose(); m.geometry.dispose(); this.scene.remove(m); }
+    for (const o of this.obsidianPool.values()) {
+      o.traverse((c) => { const m = c as THREE.Mesh; (m.material as THREE.Material | undefined)?.dispose?.(); });
+      this.scene.remove(o);
+    }
     this.obsidianPool.clear();
+    this.scorchCooling.clear();
     this.boardGroup.clear();
     this.tileMeshes = [];
     this.w = state.width;
@@ -530,6 +554,7 @@ export class View {
     const seenLava = new Set<string>();
     const seenHole = new Set<string>();
     const seenWall = new Set<string>();
+    const seenTrench = new Set<string>();
     this.lavaCenters = [];
     this.holeCenters = [];
 
@@ -553,11 +578,19 @@ export class View {
         seenHole.add(x + "," + y);
         this.holeCenters.push({ x: this.worldX(x), z: this.worldZ(y) });
       } else if (tile.kind === TileKind.Scorched) {
-        topMat.color.set(0x7a7060);   // ashy grey-brown — light enough to contrast with the obsidian rock
-        topStd?.emissive.set(0x1a0800);
-        if (topStd) { topStd.emissiveIntensity = 0.2; topStd.roughness = 0.94; topStd.metalness = 0.03; }
-        sideMat.color.set(0x3e3830);
-        if (sideStd) sideStd.roughness = 0.96;
+        const key = x + "," + y;
+        const justCooled = !this.firstTileSync && (mesh.userData as { lastKind?: TileKind }).lastKind === TileKind.Lava;
+        if (justCooled && !this.scorchCooling.has(key)) {
+          // Lava just expired here — don't snap to ash; glow hot and cool over ~3s.
+          this.startScorchCooldown(mesh, topStd, sideStd, key);
+        } else if (!this.scorchCooling.has(key)) {
+          // Steady-state scorched ash (or initial board snap).
+          topMat.color.set(0x7a7060);   // ashy grey-brown — light enough to contrast with the husk
+          topStd?.emissive.set(0x1a0800);
+          if (topStd) { topStd.emissiveIntensity = 0.2; topStd.roughness = 0.94; topStd.metalness = 0.03; }
+          sideMat.color.set(0x3e3830);
+          if (sideStd) sideStd.roughness = 0.96;
+        }
         mesh.scale.y = SLAB + tile.elevation * ELEV_STEP;
         mesh.position.y = 0;
       } else if (tile.kind === TileKind.Lava) {
@@ -579,7 +612,8 @@ export class View {
         topStd?.emissive.set(0x000000);
         if (topStd) { topStd.emissiveIntensity = 0; topStd.roughness = 0.9; topStd.metalness = 0.05; }
         if (isTrench) {
-          topMat.color.set(0x222b3d); // deep dark blue-grey clay (recessed tiles)
+          topMat.color.set(0x0a0f18); // dark floor beneath the animated coolant pool
+          this.showTrenchFx(x, y); seenTrench.add(x + "," + y);
         } else {
           // Tint brightens with elevation (elev -1..+2) so tall tiles read as light clay.
           const t = (elev + 2) / 4;
@@ -590,8 +624,8 @@ export class View {
         if (sideStd) sideStd.roughness = 0.92;
         mesh.scale.y = SLAB + elev * ELEV_STEP;
         mesh.position.y = 0;
-        // Raised walls get an energised scanline overlay so they read as "active".
-        if (!isTrench && elev > 0) { this.showWallFx(x, y); seenWall.add(x + "," + y); }
+        // All non-trench tiles get the energised scanline overlay (always visible on sides).
+        if (!isTrench) { this.showWallFx(x, y); seenWall.add(x + "," + y); }
       }
 
       // --- transition animation -------------------------------------------------
@@ -622,39 +656,45 @@ export class View {
         }
       }
 
-      // Scorched tiles AND lava tiles with an obsidian piece (scorchOnExpire) both render
-      // an irregular black rock sitting on the tile surface.
+      // Scorched tiles AND lava tiles bound to scorch both render the charred husk of
+      // the piece that burned here — a blackened replica of the current piece style.
       const needsObsidian = tile.kind === TileKind.Scorched || (tile.kind === TileKind.Lava && tile.scorchOnExpire);
       if (needsObsidian) {
         const key = x + "," + y;
         seenObsidian.add(key);
         if (!this.obsidianPool.has(key)) {
-          const mat2 = new THREE.MeshStandardMaterial({
-            color: 0x100c1a, metalness: 0.55, roughness: 0.35, // glossy obsidian — reflects scene light against the ash tile
-            emissive: new THREE.Color(0x06000e), emissiveIntensity: 0.65,
-          });
-          const m = new THREE.Mesh(this.makeObsidianGeo(), mat2);
-          m.rotation.set(
-            (Math.random() - 0.5) * 0.35,
-            Math.random() * Math.PI * 2,
-            (Math.random() - 0.5) * 0.35,
-          );
-          this.scene.add(m);
-          this.obsidianPool.set(key, m);
+          const husk = this.makeBurntPiece();
+          husk.rotation.y = Math.random() * Math.PI * 2; // vary facing so they don't all line up
+          this.scene.add(husk);
+          this.obsidianPool.set(key, husk);
         }
         const om = this.obsidianPool.get(key)!;
-        om.position.set(this.worldX(x), this.tileTopY(tile.elevation) + 0.17, this.worldZ(y));
+        om.position.set(this.worldX(x), this.tileTopY(tile.elevation) + PIECE_LIFT, this.worldZ(y));
         om.visible = true;
+        // While the tile is still molten the husk glows hot; the cool-down (above) drives
+        // it back to dead-black once scorched. Don't fight an in-progress cool-down.
+        if (!this.scorchCooling.has(key)) {
+          const ember = om.userData.emberMat as THREE.MeshStandardMaterial | undefined;
+          if (ember) this.setHuskEmber(ember, tile.kind === TileKind.Lava ? 1 : 0);
+        }
       }
+
+      // Remember this tile's kind so the NEXT sync can detect a lava→scorched cool-down.
+      (mesh.userData as { lastKind?: TileKind }).lastKind = tile.kind;
     }
 
     for (const [key, om] of this.obsidianPool) {
       if (!seenObsidian.has(key)) om.visible = false;
     }
     // Hide animated overlays whose tile is no longer that kind (mirrors the obsidian pool).
-    for (const [key, e] of this.lavaPool) e.group.visible = seenLava.has(key);
+    for (const [key, e] of this.lavaPool) {
+      const on = seenLava.has(key);
+      e.group.visible = on;
+      if (!on) { e.form = 0; e.surfaceMat.uniforms.uForm.value = 0; } // re-form on next eruption
+    }
     for (const [key, e] of this.holePool) e.group.visible = seenHole.has(key);
-    for (const [key, e] of this.wallPool) e.mesh.visible = seenWall.has(key);
+    for (const [key, e] of this.wallPool) e.group.visible = seenWall.has(key);
+    for (const [key, e] of this.trenchPool) e.mesh.visible = seenTrench.has(key);
     this.firstTileSync = false; // subsequent syncs animate their transitions
   }
 
@@ -687,7 +727,7 @@ export class View {
       glow.renderOrder = 2;
       group.add(glow, surface, haze);
       this.scene.add(group);
-      e = { group, surfaceMat, hazeMat, glowMat };
+      e = { group, surfaceMat, hazeMat, glowMat, form: 0 };
       this.lavaPool.set(key, e);
     }
     e.group.position.set(this.worldX(x), 0, this.worldZ(y));
@@ -725,18 +765,53 @@ export class View {
     e.group.visible = true;
   }
 
-  /** Lazily build (and show) the energised scanline overlay for a raised wall top. */
+  /** Lazily build (and show) the energised scanline overlay for a raised wall's SIDE
+   *  faces (the top stays clean). Four upright quads — one per face — share one material;
+   *  their height is matched to the animated column each frame in animateTileFx(). */
   private showWallFx(x: number, y: number): void {
     const key = x + "," + y;
     let e = this.wallPool.get(key);
     if (!e) {
       const mat = createWallShimmerMaterial();
-      const mesh = new THREE.Mesh(this.fxPlaneGeo, mat);
-      mesh.renderOrder = 2;
-      this.scene.add(mesh);
-      e = { mesh, mat };
+      const group = new THREE.Group();
+      const out = 0.503; // sit a hair outside the clay face so it doesn't z-fight
+      // [rotationY, offsetX, offsetZ] for the four outward-facing sides.
+      const faces: [number, number, number][] = [
+        [0, 0, out],            // +Z (south)
+        [Math.PI, 0, -out],     // -Z (north)
+        [Math.PI / 2, out, 0],  // +X (east)
+        [-Math.PI / 2, -out, 0],// -X (west)
+      ];
+      const sides: THREE.Mesh[] = [];
+      for (const [ry, ox, oz] of faces) {
+        const m = new THREE.Mesh(this.fxSidePlaneGeo, mat);
+        m.rotation.y = ry;
+        m.position.set(ox, 0, oz);
+        m.renderOrder = 2;
+        group.add(m);
+        sides.push(m);
+      }
+      this.scene.add(group);
+      e = { group, sides, mat };
       this.wallPool.set(key, e);
     }
+    e.group.visible = true;
+  }
+
+  /** Lazily build (and show) the animated coolant-pool surface for a deepest-level
+   *  (trench) tile. Pooled by "x,y"; positioned in frame() to track the tile's top. */
+  private showTrenchFx(x: number, y: number): void {
+    const key = x + "," + y;
+    let e = this.trenchPool.get(key);
+    if (!e) {
+      const mat = createTrenchPoolMaterial();
+      const mesh = new THREE.Mesh(this.fxPlaneGeo, mat);
+      mesh.renderOrder = 1;
+      this.scene.add(mesh);
+      e = { mesh, mat };
+      this.trenchPool.set(key, e);
+    }
+    e.mesh.position.set(this.worldX(x), 0, this.worldZ(y));
     e.mesh.visible = true;
   }
 
@@ -795,17 +870,31 @@ export class View {
       const ci = key.indexOf(","); const x = +key.slice(0, ci), y = +key.slice(ci + 1);
       e.surfaceMat.uniforms.uTime.value = t;
       e.hazeMat.uniforms.uTime.value = t;
+      // Seamless heat-up: the molten look grows out of a dark crust (uForm 0→1) so the
+      // hand-off from the heating tile into the live shader has no hard pop.
+      e.form += (1 - e.form) * (1 - Math.exp(-2.2 * dt));
+      e.surfaceMat.uniforms.uForm.value = e.form;
       e.group.position.y = this.tileTopAt(x, y);
-      e.glowMat.opacity = 0.30 + 0.08 * Math.sin(t * 1.3); // breathing bounce wash
+      e.glowMat.opacity = (0.30 + 0.08 * Math.sin(t * 1.3)) * e.form; // breathing bounce wash, eased in
     }
     for (const [, e] of this.holePool) {
       if (e.group.visible) e.abyssMat.uniforms.uTime.value = t;
     }
-    for (const [key, e] of this.wallPool) {
+    for (const [key, e] of this.trenchPool) {
       if (!e.mesh.visible) continue;
       const ci = key.indexOf(","); const x = +key.slice(0, ci), y = +key.slice(ci + 1);
       e.mat.uniforms.uTime.value = t;
-      e.mesh.position.set(this.worldX(x), this.tileTopAt(x, y) + 0.013, this.worldZ(y));
+      e.mesh.position.y = this.tileTopAt(x, y) + 0.012; // sit just above the recessed floor
+    }
+    for (const [key, e] of this.wallPool) {
+      if (!e.group.visible) continue;
+      const ci = key.indexOf(","); const x = +key.slice(0, ci), y = +key.slice(ci + 1);
+      e.mat.uniforms.uTime.value = t;
+      // Anchor at the floor; stretch each side quad up to the (animated) column top so
+      // the scanline runs the full visible height of the wall's vertical faces.
+      const h = Math.max(0.01, this.tileTopAt(x, y));
+      e.group.position.set(this.worldX(x), 0, this.worldZ(y));
+      for (const s of e.sides) s.scale.y = h;
     }
     this.updateEmbers(dt);
     this.updateHoleMotes(dt);
@@ -860,13 +949,13 @@ export class View {
   /** Dust motes drifting + falling into hole tiles — shared, recycled particle pool. */
   private updateHoleMotes(dt: number): void {
     if (!this.holeMotes) {
-      const N = 40;
+      const N = 100; // swarm of dust falling into the void (shared across all holes)
       const geo = new THREE.BufferGeometry();
       geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(N * 3), 3));
       geo.setAttribute("aLife", new THREE.BufferAttribute(new Float32Array(N), 1));
       this.holeMoteVel = new Float32Array(N * 3);
       this.holeMoteLife = new Float32Array(N);
-      this.holeMotes = new THREE.Points(geo, createParticleMaterial(0x6f86b0, 0.34));
+      this.holeMotes = new THREE.Points(geo, createParticleMaterial(0x7e96c4, 0.4));
       this.holeMotes.frustumCulled = false;
       this.holeMotes.renderOrder = 6;
       this.scene.add(this.holeMotes);
@@ -874,7 +963,9 @@ export class View {
     const pa = (this.holeMotes.geometry.attributes.position as THREE.BufferAttribute);
     const la = (this.holeMotes.geometry.attributes.aLife as THREE.BufferAttribute);
     const pos = pa.array as Float32Array, lifeN = la.array as Float32Array;
-    const MAX = 1.3, centers = this.holeCenters;
+    // Drift VERY slowly down into the pit (~10% of the old speed), so they hang in the
+    // air and sink lazily; longer lifetimes let them traverse at the gentler pace.
+    const MAX = 5.0, centers = this.holeCenters;
     let anyAlive = false;
     for (let i = 0; i < this.holeMoteLife.length; i++) {
       if (this.holeMoteLife[i] <= 0) {
@@ -884,14 +975,14 @@ export class View {
         pos[i * 3] = c.x + Math.cos(a) * r;
         pos[i * 3 + 1] = 0.22 + Math.random() * 0.1;
         pos[i * 3 + 2] = c.z + Math.sin(a) * r;
-        // Drift inward and fall into the pit.
-        this.holeMoteVel[i * 3] = -Math.cos(a) * 0.12;
-        this.holeMoteVel[i * 3 + 1] = -0.18 - Math.random() * 0.2;
-        this.holeMoteVel[i * 3 + 2] = -Math.sin(a) * 0.12;
-        this.holeMoteLife[i] = 0.6 + Math.random() * (MAX - 0.6);
+        // Gentle inward drift + slow sink.
+        this.holeMoteVel[i * 3] = -Math.cos(a) * 0.018;
+        this.holeMoteVel[i * 3 + 1] = -0.025 - Math.random() * 0.025;
+        this.holeMoteVel[i * 3 + 2] = -Math.sin(a) * 0.018;
+        this.holeMoteLife[i] = 2.0 + Math.random() * (MAX - 2.0);
       } else {
         this.holeMoteLife[i] -= dt;
-        this.holeMoteVel[i * 3 + 1] -= 0.5 * dt;
+        this.holeMoteVel[i * 3 + 1] -= 0.06 * dt; // very light gravity
         pos[i * 3] += this.holeMoteVel[i * 3] * dt;
         pos[i * 3 + 1] += this.holeMoteVel[i * 3 + 1] * dt;
         pos[i * 3 + 2] += this.holeMoteVel[i * 3 + 2] * dt;
@@ -923,11 +1014,16 @@ export class View {
           this.deactivatePerfectPiece(pv);
           this.scene.remove(pv.group);
           for (const m of pv.disposables) m.dispose();
+        } else if (this.cinematicKilled.has(id)) {
+          // Already destroyed by a cinematic (lava/acid) — remove instantly, no re-dissolve.
+          this.scene.remove(pv.group);
+          for (const m of pv.disposables) m.dispose();
         } else {
           // Captured/removed pieces dissolve (shrink + spin + emissive flash + fade)
           // instead of vanishing — the payoff moment, synced to the capture burst.
           this.dissolvePiece(pv);
         }
+        this.cinematicKilled.delete(id);
       }
     }
   }
@@ -1015,41 +1111,13 @@ export class View {
     outline.visible = false;
     group.add(outline);
 
-    // Climb Tile: futuristic jet boosters with glowing arc reactor rings.
-    const boosters = new THREE.Group();
-    {
-      const boosterMat = new THREE.MeshStandardMaterial({ color: 0x101520, metalness: 0.94, roughness: 0.12 });
-      const reactorMat = new THREE.MeshStandardMaterial({ color: 0xe8f4ff, emissive: 0xe8f4ff, emissiveIntensity: 3.2 });
-      const nozzleMat = new THREE.MeshBasicMaterial({ color: 0x55ccff, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending });
-      for (const sx of [-1, 1]) {
-        const b = new THREE.Mesh(new THREE.CylinderGeometry(0.062, 0.072, 0.26, 14), boosterMat);
-        b.position.set(sx * 0.47, 0.07, 0);
-        // Arc reactor ring — glowing white band wrapping the cylinder body
-        const reactor = new THREE.Mesh(new THREE.TorusGeometry(0.068, 0.012, 8, 32), reactorMat);
-        reactor.rotation.x = Math.PI / 2;
-        reactor.position.set(sx * 0.47, 0.09, 0);
-        // Glowing nozzle exhaust cone at the bottom
-        const nozzle = new THREE.Mesh(new THREE.ConeGeometry(0.046, 0.09, 12), nozzleMat);
-        nozzle.position.set(sx * 0.47, -0.10, 0);
-        nozzle.rotation.x = Math.PI;
-        boosters.add(b, reactor, nozzle);
-      }
-    }
+    // Climb Tile: a pair of canted hover-thruster pods (see buildBoosters).
+    const boosters = this.buildBoosters();
     boosters.visible = false;
     group.add(boosters);
 
-    // Grow Quadradius: a thin antenna with a glowing tip. Built along local +Y from a
-    // mount at the group origin, then the whole group is tilted 45° toward the NE so that
-    // from the top-down camera it juts out to the top-right (reads as a line, not a dot).
-    const antenna = new THREE.Group();
-    const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.013, 0.013, 0.44, 8), new THREE.MeshStandardMaterial({ color: 0xb8c4d4, metalness: 0.9, roughness: 0.3 }));
-    mast.position.y = 0.22; // base at the group origin, tip end at y≈0.44
-    const tip = new THREE.Mesh(new THREE.SphereGeometry(0.055, 12, 12), new THREE.MeshStandardMaterial({ color: 0x6fff9d, emissive: 0x3bff9d, emissiveIntensity: 2.2 }));
-    tip.position.y = 0.47;
-    antenna.add(mast, tip);
-    antenna.position.y = 0.12; // mount just above the piece body
-    // Tilt 45° from vertical toward NE (+X, −Z). dir = (sin45·NE) + (cos45·up), |dir| = 1.
-    antenna.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0.5, Math.SQRT1_2, -0.5));
+    // Grow Quadradius: a telescoping radar mast with a sweeping dish (see buildGrowAntenna).
+    const antenna = this.buildGrowAntenna();
     antenna.visible = false;
     group.add(antenna);
 
@@ -1073,9 +1141,10 @@ export class View {
     stars.position.y = 0.3;
     group.add(stars);
 
-    // EMP: electrical spark arcs (positions randomized per-frame while disabled).
+    // EMP: two jagged electric bolts spiralling the body, refreshed per "zap" (animateSparks).
+    const SPARK_SEG = 16; // 2 bolts × 8 chained segments
     const sparkGeo = new THREE.BufferGeometry();
-    sparkGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(6 * 2 * 3), 3));
+    sparkGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(SPARK_SEG * 2 * 3), 3));
     const sparks = new THREE.LineSegments(
       sparkGeo,
       new THREE.LineBasicMaterial({ color: 0xaff0ff, transparent: true, opacity: 0.95, depthWrite: false, blending: THREE.AdditiveBlending }),
@@ -1194,6 +1263,101 @@ export class View {
     });
   }
 
+  /** Climb-Tile cue: a pair of canted hover-thruster pods that flank the piece. Each pod
+   *  is a tapered nozzle with a glowing intake ring, a hot exhaust plume and a mounting
+   *  strut — reads as a deliberate jet rig, not two bare cylinders. The deploy + idle
+   *  animations (see playPickupAnim / frame) drive the parts stashed in userData. */
+  private buildBoosters(): THREE.Group {
+    const boosters = new THREE.Group();
+    const CYAN = 0x6fdcff;
+    const shellMat = new THREE.MeshStandardMaterial({ color: 0x121826, metalness: 0.92, roughness: 0.18 });
+    const trimMat = new THREE.MeshStandardMaterial({ color: 0xcfeeff, emissive: CYAN, emissiveIntensity: 2.6, metalness: 0.6, roughness: 0.3 });
+    const exhausts: THREE.Mesh[] = [];
+    const intakes: THREE.Mesh[] = [];
+    const pods: THREE.Group[] = [];
+    for (const sx of [-1, 1]) {
+      const pod = new THREE.Group();
+      // Tapered nozzle body — wide intake at top, narrow throat at the bottom.
+      const body = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.05, 0.30, 20), shellMat);
+      body.castShadow = true;
+      // Glowing intake ring crowning the pod.
+      const intake = new THREE.Mesh(new THREE.TorusGeometry(0.083, 0.016, 10, 28), trimMat);
+      intake.rotation.x = Math.PI / 2;
+      intake.position.y = 0.15;
+      intakes.push(intake);
+      // A vertical emissive vent line down the outer face for a finished, paneled look.
+      const vent = new THREE.Mesh(new THREE.BoxGeometry(0.014, 0.2, 0.03), trimMat);
+      vent.position.set(sx * 0.075, 0.0, 0.0);
+      // Layered exhaust plume — additive cones spearing down out of the throat.
+      const plumeMat = new THREE.MeshBasicMaterial({ color: CYAN, transparent: true, opacity: 0.85, depthWrite: false, blending: THREE.AdditiveBlending });
+      const plume = new THREE.Mesh(new THREE.ConeGeometry(0.055, 0.22, 16), plumeMat);
+      plume.rotation.x = Math.PI; // point down
+      plume.position.y = -0.24;
+      exhausts.push(plume);
+      const innerMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.8, depthWrite: false, blending: THREE.AdditiveBlending });
+      const inner = new THREE.Mesh(new THREE.ConeGeometry(0.026, 0.13, 12), innerMat);
+      inner.rotation.x = Math.PI;
+      inner.position.y = -0.19;
+      // Strut anchoring the pod inward toward the piece body.
+      const strut = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.028, 0.028), shellMat);
+      strut.position.set(-sx * 0.085, 0.05, 0);
+      pod.add(body, intake, vent, plume, inner, strut);
+      pod.position.set(sx * 0.5, 0.08, 0.06);
+      pod.rotation.z = sx * 0.18; // cant the pods outward like real thrusters
+      boosters.add(pod);
+      pods.push(pod);
+    }
+    boosters.userData = { exhausts, intakes, pods };
+    return boosters;
+  }
+
+  /** Grow-Quadradius cue: a telescoping radar mast topped by a sweeping dish. The mast is
+   *  3 nested segments (so the deploy can extend them); the head pivot holds a tilted
+   *  parabolic dish + glowing feed that sweeps continuously (radar). The whole rig is
+   *  tilted 45° NE so it reads as a structure (not a dot) from the top-down camera. Parts
+   *  used by the deploy + idle sweep are stashed in userData. */
+  private buildGrowAntenna(): THREE.Group {
+    const antenna = new THREE.Group();
+    const GREEN = 0x3bff9d;
+    const metal = new THREE.MeshStandardMaterial({ color: 0xaebccc, metalness: 0.9, roughness: 0.26 });
+    const glowMat = new THREE.MeshStandardMaterial({ color: 0x9effc6, emissive: GREEN, emissiveIntensity: 2.6, metalness: 0.4, roughness: 0.3 });
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.038, 0.056, 0.056, 14), metal);
+    base.position.y = 0.028;
+    // Telescoping mast — 3 nested segments. Mid-size between old large and previous small.
+    const seg1 = new THREE.Mesh(new THREE.CylinderGeometry(0.023, 0.028, 0.16, 10), metal); seg1.position.y = 0.12;
+    const seg2 = new THREE.Mesh(new THREE.CylinderGeometry(0.017, 0.021, 0.145, 10), metal); seg2.position.y = 0.25;
+    const seg3 = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.016, 0.13, 10), metal); seg3.position.y = 0.37;
+    const segs = [seg1, seg2, seg3];
+    // Radar head: a pivot (spins) carrying a tilted parabolic dish. The dish + its glowing
+    // RIM live in one sub-group, both built in the cone's local frame (axis = +Y, open mouth
+    // at y = -h/2), so the rim wraps the mouth exactly — no clipping, correct angle. The
+    // sub-group is then tilted to aim the dish outward; spinning the head sweeps it.
+    const head = new THREE.Group();
+    head.position.y = 0.46;
+    const RAD = 0.09, H = 0.075;
+    const dishGroup = new THREE.Group();
+    const dish = new THREE.Mesh(new THREE.ConeGeometry(RAD, H, 20, 1, true), metal);
+    (dish.material as THREE.MeshStandardMaterial).side = THREE.DoubleSide;
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(RAD, 0.010, 8, 28), glowMat);
+    rim.rotation.x = Math.PI / 2;   // torus lies in the XZ plane = the cone's mouth plane
+    rim.position.y = -H / 2;        // sit exactly on the mouth circle
+    const feed = new THREE.Mesh(new THREE.SphereGeometry(0.022, 10, 10), glowMat);
+    feed.position.y = H / 2 - 0.005; // at the focus near the apex
+    dishGroup.add(dish, rim, feed);
+    dishGroup.rotation.z = -Math.PI * 0.34; // tilt the dish to aim out + up (scanning)
+    dishGroup.position.set(0.05, 0.04, 0);
+    const strut = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.11, 8), metal);
+    strut.rotation.z = Math.PI / 2; strut.position.set(0.04, 0.02, 0);
+    head.add(dishGroup, strut);
+    antenna.add(base, seg1, seg2, seg3, head);
+    // Halfway between piece centre and rim (~0.44 radius), so it juts out but doesn't overhang.
+    antenna.position.set(0.14, 0.05, -0.14);
+    // Tilt 45° from vertical toward NE (+X, −Z) so it juts to the top-right top-down.
+    antenna.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0.5, Math.SQRT1_2, -0.5));
+    antenna.userData = { head, segs };
+    return antenna;
+  }
+
   /** Soft team-colour disc projected onto the tile under the piece (top-down ID). */
   private makeUnderglow(color: THREE.Color, cfg: StyleConfig): THREE.Mesh {
     const mat = new THREE.MeshBasicMaterial({
@@ -1236,6 +1400,23 @@ export class View {
     this.rebuildPieces();
   }
 
+  /** Current glass-orb quality state. */
+  orbRefractionId(): boolean { return this.orbRefractionEnabled; }
+
+  /** Toggle real-glass (refractive) orbs. Persists and rebuilds every live orb. */
+  setOrbRefraction(on: boolean): void {
+    if (on === this.orbRefractionEnabled) return;
+    this.orbRefractionEnabled = on;
+    try { localStorage.setItem("qr.orbRefraction", on ? "1" : "0"); } catch { /* ignore */ }
+    setOrbRefraction(on);
+    // Rebuild live orbs so the new material applies immediately.
+    for (const [, ov] of this.orbMeshes) { this.scene.remove(ov.group); ov.dispose(); }
+    this.orbMeshes.clear();
+    this.orbsSuppressSpawn = true; // no pop on a settings swap
+    if (this.state) this.syncOrbs(this.state);
+    this.orbsSuppressSpawn = false;
+  }
+
   /** Tear down + recreate all piece views in the current style (used on restyle). */
   private rebuildPieces(): void {
     for (const [, pv] of this.pieceMeshes) {
@@ -1257,7 +1438,9 @@ export class View {
     const elev = state.tiles[p.y * state.width + p.x]?.elevation ?? 0;
     pv.target.set(this.worldX(p.x), this.tileTopY(elev) + PIECE_LIFT, this.worldZ(p.y));
     pv.halo.visible = false;
-    const moteCount = Math.min(p.powers?.length ?? p.powersCount ?? 0, 3);
+    // Carry motes = consumable inventory only (server already excludes permanent
+    // power-ups from powersCount; those show via shield / boosters / lens / antenna).
+    const moteCount = Math.min(p.powersCount ?? 0, 3);
     pv.motes.visible = moteCount > 0;
     pv.motes.children.forEach((c, i) => { c.visible = i < moteCount; });
     // EMP-disabled: power OFF (no glow) + electrical sparks, but keep the team
@@ -1311,7 +1494,7 @@ export class View {
     const grow = p.cueGrow ?? 0;
     if (!isPerfect) {
       pv.antenna.visible = grow > 0;
-      if (grow > 0) pv.antenna.scale.setScalar(1.2 + (grow - 1) * 0.5);
+      if (grow > 0) pv.antenna.scale.setScalar(1.5 * (0.85 + (grow - 1) * 0.35));
     }
     this.syncStars(pv, p.bugged ?? [], state);
 
@@ -1359,24 +1542,113 @@ export class View {
 
   private syncOrbs(state: ClientGameState): void {
     const seen = new Set<string>();
+    let blinkIdx = 0;
     for (const orb of state.orbs) {
       seen.add(orb.id);
       let s = this.orbMeshes.get(orb.id);
       if (!s) {
-        s = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color: 0xffe49a, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
-        s.scale.setScalar(0.7);
-        this.scene.add(s);
+        s = createOrbVisual();
+        this.scene.add(s.group);
         this.orbMeshes.set(orb.id, s);
+        if (!this.orbsSuppressSpawn) {
+          s.playSpawn(); // pop out of thin air above the tile
+          this.onCue?.("orb_blink", { i: blinkIdx++ }); // tiny per-orb sparkle, staggered
+        }
       }
       const elev = state.tiles[orb.y * state.width + orb.x]?.elevation ?? 0;
-      s.position.set(this.worldX(orb.x), this.tileTopY(elev) + 0.26, this.worldZ(orb.y));
+      s.group.position.set(this.worldX(orb.x), this.tileTopY(elev), this.worldZ(orb.y));
     }
     for (const [id, s] of this.orbMeshes) {
       if (!seen.has(id)) {
-        this.scene.remove(s);
         this.orbMeshes.delete(id);
+        // Collected/removed: play a quick suck-away fade, then dispose. If it was
+        // already hidden (e.g. mid-rehash), just drop it.
+        if (s.group.visible) {
+          this.orbFading.add(s);
+          s.playCollect(() => {
+            this.orbFading.delete(s);
+            this.scene.remove(s.group);
+            s.dispose();
+          });
+        } else {
+          this.scene.remove(s.group);
+          s.dispose();
+        }
       }
     }
+  }
+
+  /** Suck collected orbs into the piece that grabbed them (mini-pilfer). MUST be called
+   *  BEFORE setState: the static orb is removed here so syncOrbs won't also fade it. */
+  consumeOrbPickups(events: GameEvent[]): void {
+    if (!this.state) return;
+    for (const ev of events) {
+      if (ev.type !== "orbCollected") continue;
+      const orb = this.state.orbs.find((o) => o.x === ev.x && o.y === ev.y);
+      if (orb) {
+        const ov = this.orbMeshes.get(orb.id);
+        if (ov) { this.orbMeshes.delete(orb.id); this.scene.remove(ov.group); ov.dispose(); }
+      }
+      this.startOrbPickupEffect(ev.x, ev.y);
+    }
+  }
+
+  /** The collected jelly lifts, then dives + stretches into the piece, with an absorb flash. */
+  private startOrbPickupEffect(x: number, y: number): void {
+    const scene = this.scene;
+    const elev = this.state?.tiles[y * this.w + x]?.elevation ?? 0;
+    const wx = this.worldX(x), wz = this.worldZ(y);
+    const restY = this.tileTopY(elev) + 0.34;  // matches the resting orb body height
+    const pieceY = this.tileTopY(elev) + 0.22;  // sink into the piece body
+    const hopY = restY + 0.18;
+
+    const { mesh, material } = createOrbBodyMesh();
+    mesh.position.set(wx, restY, wz);
+    scene.add(mesh);
+
+    const flashMat = new THREE.SpriteMaterial({
+      map: this.glowTex, color: new THREE.Color(0xe45bff),
+      transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    const flash = new THREE.Sprite(flashMat);
+    flash.position.set(wx, pieceY + 0.05, wz);
+    flash.scale.setScalar(0.4);
+    scene.add(flash);
+
+    const DUR = 0.5;
+    let t = 0;
+    this.effects.push({
+      update(dt) {
+        t += dt;
+        const p = Math.min(t / DUR, 1);
+        material.uniforms.uTime.value += dt;
+        let yPos: number, scale: number, stretch: number;
+        if (p < 0.3) {
+          const a = p / 0.3;                       // anticipation hop
+          yPos = restY + a * (hopY - restY);
+          scale = 1 + a * 0.2;
+          stretch = 1;
+        } else {
+          const d = (p - 0.3) / 0.7;
+          const e = d * d;                         // accelerate down into the piece
+          yPos = hopY + (pieceY - hopY) * e;
+          scale = 1.2 * (1 - d);
+          stretch = 1 + d * 2.5;                   // squash-stretch along the dive
+        }
+        const sq = 1 / Math.sqrt(stretch);
+        mesh.position.y = yPos;
+        mesh.scale.set(sq * scale, stretch * scale, sq * scale);
+        material.uniforms.uOpacity.value = p < 0.7 ? 1 : Math.max(0, 1 - (p - 0.7) / 0.3);
+        // absorb flash blooms as it sinks in
+        flashMat.opacity = p > 0.55 ? Math.sin(Math.min((p - 0.55) / 0.45, 1) * Math.PI) * 0.8 : 0;
+        flash.scale.setScalar(0.4 + (p > 0.55 ? (p - 0.55) / 0.45 : 0) * 0.5);
+        return p < 1;
+      },
+      dispose() {
+        scene.remove(mesh); material.dispose();
+        scene.remove(flash); flashMat.dispose();
+      },
+    });
   }
 
   // --- highlights + selection ----------------------------------------------
@@ -1404,6 +1676,14 @@ export class View {
       (m.material as THREE.MeshBasicMaterial).color.setHex(item.color);
       m.visible = true;
     });
+
+    // Reactive telegraph: any orb sitting on a highlighted (reachable) tile lights up.
+    const hot = new Set(items.map((it) => it.x + "," + it.y));
+    if (this.state) {
+      for (const orb of this.state.orbs) {
+        this.orbMeshes.get(orb.id)?.setReachable(hot.has(orb.x + "," + orb.y));
+      }
+    }
   }
 
   setSelection(pieceId: string | null): void {
@@ -1432,8 +1712,10 @@ export class View {
   }
 
   setHover(pick: PickResult | null): void {
-    if (pick && this.state) {
-      const elev = this.state.tiles[pick.y * this.state.width + pick.x]?.elevation ?? 0;
+    const tile = pick && this.state ? this.state.tiles[pick.y * this.state.width + pick.x] : null;
+    // No hover highlight over the void — there's nothing to land on there.
+    if (pick && this.state && tile && tile.kind !== TileKind.Hole) {
+      const elev = tile.elevation ?? 0;
       this.hoverRing.visible = true;
       this.hoverRing.position.set(this.worldX(pick.x), this.tileTopY(elev) + 0.03, this.worldZ(pick.y));
     } else {
@@ -1506,6 +1788,23 @@ export class View {
         }
       }
 
+      // Climb thrusters: spin the intake rings and flicker the exhaust plumes while idle.
+      if (pv.boosters.visible) {
+        const ud = pv.boosters.userData as { exhausts?: THREE.Mesh[]; intakes?: THREE.Mesh[] };
+        ud.intakes?.forEach((r, i) => { r.rotation.z = t * (3 + i * 0.6); });
+        ud.exhausts?.forEach((p, i) => {
+          const f = 0.85 + Math.sin(t * 22 + i * 2.1) * 0.18;
+          (p.material as THREE.MeshBasicMaterial).opacity = 0.6 * f;
+          p.scale.set(1, f, 1);
+        });
+      }
+
+      // Grow radar: sweep the dish head VERY slowly while idle (~10% of the old speed).
+      if (pv.antenna.visible) {
+        const head = (pv.antenna.userData as { head?: THREE.Object3D }).head;
+        if (head) head.rotation.y = t * 0.16;
+      }
+
       // Jump-proof shield dissolve: ease uReveal toward 0 (formed) / 1 (gone), demo-style.
       if (pv.shieldMat) {
         const target = pv.shieldVisible ? 0 : 1;
@@ -1518,7 +1817,7 @@ export class View {
           pv.shieldMat.uniforms.uTime.value = t;
         }
       }
-      if (pv.disabled) this.animateSparks(pv);
+      if (pv.disabled) this.animateSparks(pv, t);
       if (pv.perfectCell) this.animatePerfectLightning(pv, t);
     }
     // Ease tile columns toward their target height/lift — rise/sink/erupt transitions.
@@ -1534,7 +1833,8 @@ export class View {
       }
     }
     this.animateTileFx(t, dt);
-    for (const s of this.orbMeshes.values()) s.scale.setScalar(0.62 + Math.sin(t * 4 + s.position.x) * 0.1);
+    for (const s of this.orbMeshes.values()) s.update(t, dt);
+    for (const s of this.orbFading) s.update(t, dt); // collect-fade outlives the map entry
     this.selectionRing.rotation.z += dt * 1.6;
     if (this.sharedSelectionOutline.visible) {
       (this.sharedSelectionOutline.material as THREE.LineBasicMaterial).opacity = 0.7 + Math.sin(t * 5) * 0.3;
@@ -1893,24 +2193,40 @@ export class View {
   }
 
   /** Random flickering electric arcs around a powered-down (EMP'd) piece. */
-  private animateSparks(pv: PieceView): void {
-    const show = Math.random() > 0.4;
-    pv.sparks.visible = show;
-    if (!show) return;
+  /** EMP-disabled idle: two jagged electric bolts spiral down the piece, regenerated each
+   *  "zap" (so the shape is stable within a zap, not per-frame chaos) with a sharp flash →
+   *  decay envelope, plus a fast micro-flicker. Reads as a coherent powered-down arc. */
+  private animateSparks(pv: PieceView, t: number): void {
     const pos = pv.sparks.geometry.attributes.position as THREE.BufferAttribute;
     const arr = pos.array as Float32Array;
-    for (let i = 0; i < arr.length; i += 6) {
-      const a = Math.random() * Math.PI * 2;
-      const r = 0.28 + Math.random() * 0.16;
-      const y0 = 0.12 + Math.random() * 0.1;
-      arr[i] = Math.cos(a) * r * 0.45;
-      arr[i + 1] = y0;
-      arr[i + 2] = Math.sin(a) * r * 0.45;
-      arr[i + 3] = Math.cos(a) * r;
-      arr[i + 4] = y0 + 0.06 + Math.random() * 0.16;
-      arr[i + 5] = Math.sin(a) * r;
+    const SEG = 8;          // segments per bolt
+    const BOLTS = 2;
+    const ZAP_HZ = 1.7;
+    const zap = Math.floor(t * ZAP_HZ);
+    const within = t * ZAP_HZ - zap;                 // 0..1 across this zap
+    // hash: stable per (zap, index), changes each zap → bolt re-forms on every discharge.
+    const hash = (n: number) => { const s = Math.sin(n * 127.1 + zap * 311.7) * 43758.5453; return s - Math.floor(s); };
+    let w = 0;
+    for (let b = 0; b < BOLTS; b++) {
+      let px = (hash(b * 3) - 0.5) * 0.1, py = 0.46, pz = (hash(b * 3 + 1) - 0.5) * 0.1;
+      const baseA = hash(b * 5) * Math.PI * 2 + b * Math.PI;
+      for (let s = 0; s < SEG; s++) {
+        const fy = 0.46 - ((s + 1) / SEG) * 0.5;       // spiral from the top down past the base
+        const ang = baseA + (s + 1) * 1.15 + (hash(b * 17 + s) - 0.5) * 1.6;
+        const rad = 0.30 + hash(b * 31 + s) * 0.13;
+        const nx = Math.cos(ang) * rad, nz = Math.sin(ang) * rad;
+        arr[w++] = px; arr[w++] = py; arr[w++] = pz;
+        arr[w++] = nx; arr[w++] = fy; arr[w++] = nz;
+        px = nx; py = fy; pz = nz;
+      }
     }
     pos.needsUpdate = true;
+    // Sharp flash at each zap onset, decaying, with a fast crackle flicker between.
+    const env = Math.max(0.12, 1 - within * 1.3);
+    const flicker = 0.7 + 0.3 * Math.sin(t * 55);
+    const mat = pv.sparks.material as THREE.LineBasicMaterial;
+    mat.opacity = env * flicker;
+    pv.sparks.visible = true;
   }
 
   private resize(): void {
@@ -2083,8 +2399,10 @@ export class View {
     }
 
     if (baseId === "orbic_rehash") {
-      if (!prevState.orbs.length) return false;
-      this.startOrbicRehashEffect(prevState, onComplete, onAudio);
+      const spawnEv = events.find((e) => e.type === "orbsSpawned");
+      const dests = spawnEv && spawnEv.type === "orbsSpawned" ? spawnEv.positions : [];
+      if (!prevState.orbs.length && !dests.length) return false;
+      this.startOrbicRehashEffect(prevState, dests, onComplete, onAudio);
       return true;
     }
 
@@ -2438,6 +2756,7 @@ export class View {
     const scene       = this.scene;
     const pieceMeshes = this.pieceMeshes;
     const glowTex     = this.glowTex;
+    const cinematicKilled = this.cinematicKilled; // local ref (effect callbacks rebind `this`)
 
     // Capture each piece's group so we can shake it
     const pvs     = pieces.map((p) => pieceMeshes.get(p.id) ?? null);
@@ -2523,6 +2842,7 @@ export class View {
           if (p >= 1) {
             phase = "pop"; t = 0;
             for (const pv of pvs) { if (pv) pv.group.visible = false; }
+            for (const pc of pieces) cinematicKilled.add(pc.id); // suppress the re-dissolve
             onAudio("acid_pop");
           }
           return true;
@@ -2539,13 +2859,15 @@ export class View {
           pops[i].scale.setScalar(fp * 5.2);
           popMats[i].opacity = fp * 0.92;
         }
-        if (p >= 1) { setTimeout(onComplete, 100); return false; }
+        if (p >= 1) { setTimeout(onComplete, 40); return false; } // snappier hand-off to the void
         return true;
       },
       dispose() {
         for (let i = 0; i < pvs.length; i++) {
           const pv = pvs[i]; if (!pv) continue;
-          pv.group.visible = true;
+          // These pieces are dead (the void replaces them) — leave them HIDDEN so they
+          // don't flash back before syncPieces removes them. Reset glow only as a safety.
+          pv.group.visible = cinematicKilled.has(pieces[i].id) ? false : true;
           pv.group.position.copy(basePos[i]);
           pv.target.copy(basePos[i]);
           pv.glowMat.emissive.setHex(0x000000);
@@ -2574,6 +2896,139 @@ export class View {
     pos.needsUpdate = true;
     geo.computeVertexNormals();
     return geo;
+  }
+
+  // --- Burnt husks: charred replicas of the piece that died here -------------
+
+  /** A blackened, slightly slumped replica of the current piece style — the husk left
+   *  after a piece burns in lava. Its single charred material (returned via
+   *  userData.emberMat) carries an emissive ember the cool-down fades molten → black. */
+  private makeBurntPiece(): THREE.Object3D {
+    const g = new THREE.Group();
+    // Glossy black obsidian: low-ish roughness + envMap sheen so it catches the skybox
+    // as sharp highlights (reads as volcanic glass, not a flat black disc). The ember
+    // (emissive) is driven molten→black by the cool-down.
+    const charMat = new THREE.MeshStandardMaterial({
+      color: 0x0b0a11, metalness: 0.55, roughness: 0.24,
+      emissive: new THREE.Color(0x000000), emissiveIntensity: 0, envMapIntensity: 1.35,
+    });
+    if (this.pieceStyle === "crystal") {
+      const shell = new THREE.Mesh(this.crystalShellGeo, charMat);
+      shell.scale.set(0.92, 0.74, 0.92); // slumped — the gem cracked + collapsed
+      shell.position.y = 0.42;           // rest the fallen crystal on the tile
+      g.add(shell);
+    } else if (this.pieceStyle === "totem") {
+      const body = new THREE.Mesh(this.totemBodyGeo, charMat);
+      body.scale.set(1.0, 0.84, 1.0);    // sagged monolith
+      const cap = new THREE.Mesh(this.totemCapGeo, charMat);
+      cap.scale.setScalar(0.9);
+      g.add(body, cap);
+    } else {
+      const body = new THREE.Mesh(this.coinBodyGeo, charMat);
+      const tier = new THREE.Mesh(this.coinTierGeo, charMat);
+      tier.position.y = 0.085;
+      body.add(tier);
+      g.add(body);
+    }
+    // Craggy obsidian shards jutting up from the husk — breaks the flat silhouette so it
+    // has real depth from the top-down camera (no more "black circle").
+    const shards = 5 + ((Math.random() * 3) | 0);
+    for (let i = 0; i < shards; i++) {
+      const shard = new THREE.Mesh(this.makeObsidianGeo(), charMat);
+      const a = (i / shards) * Math.PI * 2 + Math.random() * 0.8;
+      const r = 0.05 + Math.random() * 0.18;
+      shard.position.set(Math.cos(a) * r, 0.12 + Math.random() * 0.18, Math.sin(a) * r);
+      shard.scale.set(0.32 + Math.random() * 0.5, 0.5 + Math.random() * 0.8, 0.32 + Math.random() * 0.5);
+      shard.rotation.set(Math.random() * 1.2, Math.random() * Math.PI * 2, Math.random() * 1.2);
+      g.add(shard);
+    }
+    // A little random lean + squash so the husks read as melted, not minted.
+    g.rotation.x = (Math.random() - 0.5) * 0.22;
+    g.rotation.z = (Math.random() - 0.5) * 0.22;
+    g.scale.set(0.92, 0.82, 0.92);
+    g.traverse((c) => { (c as THREE.Mesh).castShadow = true; });
+    g.userData.emberMat = charMat;
+    return g;
+  }
+
+  /** Drive a husk's ember by hotness `h` (0 = dead-black char, 1 = molten orange). */
+  private setHuskEmber(mat: THREE.MeshStandardMaterial, h: number): void {
+    const k = Math.max(0, Math.min(1, h));
+    mat.emissive.setRGB(1.0 * k, 0.26 * k, 0.03 * k);
+    mat.emissiveIntensity = 1.7 * k;
+    mat.color.setRGB(0.04 + 0.16 * k, 0.04 + 0.04 * k, 0.045); // warms slightly while hot
+  }
+
+  /** Lava expired on this tile: instead of snapping to ash, glow hot and cool over ~3s —
+   *  the tile material lerps lava → scorched while the husk's ember dies out. */
+  private startScorchCooldown(
+    mesh: THREE.Mesh,
+    topStd: THREE.MeshStandardMaterial | null,
+    sideStd: THREE.MeshStandardMaterial | null,
+    key: string,
+  ): void {
+    this.scorchCooling.add(key);
+    const ud = mesh.userData as { topMat: { color: THREE.Color }; sideMat: { color: THREE.Color } };
+    const top = ud.topMat, side = ud.sideMat;
+    const fromTop = new THREE.Color(0xff5a2a), toTop = new THREE.Color(0x7a7060);
+    const fromEmis = new THREE.Color(0xff2200), toEmis = new THREE.Color(0x1a0800);
+    const fromSide = new THREE.Color(0x2c0d03), toSide = new THREE.Color(0x3e3830);
+    // Snap to the molten start so the cool-down begins from full heat.
+    top.color.copy(fromTop);
+    if (topStd) { topStd.emissive.copy(fromEmis); topStd.emissiveIntensity = 1.5; topStd.roughness = 0.55; topStd.metalness = 0.0; }
+    side.color.copy(fromSide);
+    if (sideStd) sideStd.roughness = 0.85;
+    const ember = this.obsidianPool.get(key)?.userData.emberMat as THREE.MeshStandardMaterial | undefined;
+    if (ember) this.setHuskEmber(ember, 1);
+    // Rising smoke wisps so the cooling reads as a soft, pretty exhale of heat.
+    const ci = key.indexOf(","); const tx = +key.slice(0, ci), ty = +key.slice(ci + 1);
+    const wx = this.worldX(tx), wz = this.worldZ(ty), wy = this.tileTopAt(tx, ty);
+    const smoke: THREE.Sprite[] = [], smokeMat: THREE.SpriteMaterial[] = [], smokeVX: number[] = [], smokeVZ: number[] = [], smokeSeed: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      const m = new THREE.SpriteMaterial({ map: this.glowTex, color: new THREE.Color(0x4a4640), transparent: true, opacity: 0, depthWrite: false, blending: THREE.NormalBlending });
+      const s = new THREE.Sprite(m);
+      s.position.set(wx + (Math.random() - 0.5) * 0.5, wy + 0.1 + Math.random() * 0.1, wz + (Math.random() - 0.5) * 0.5);
+      s.scale.setScalar(0.3);
+      this.scene.add(s);
+      smoke.push(s); smokeMat.push(m); smokeVX.push((Math.random() - 0.5) * 0.12); smokeVZ.push((Math.random() - 0.5) * 0.12); smokeSeed.push(Math.random() * 6.28);
+    }
+    const DUR = 3.0; let t = 0;
+    this.effects.push({
+      update: (dt) => {
+        t += dt;
+        const p = Math.min(t / DUR, 1);
+        const e = p * p * (3 - 2 * p); // smoothstep
+        top.color.lerpColors(fromTop, toTop, e);
+        if (topStd) {
+          topStd.emissive.lerpColors(fromEmis, toEmis, e);
+          topStd.emissiveIntensity = 1.5 + (0.2 - 1.5) * e;
+          topStd.roughness = 0.55 + (0.94 - 0.55) * e;
+          topStd.metalness = 0.0 + (0.03 - 0.0) * e;
+        }
+        side.color.lerpColors(fromSide, toSide, e);
+        if (ember) this.setHuskEmber(ember, 1 - e);
+        // Smoke rises, drifts and swells while fading — densest early (hottest), gone by the end.
+        for (let i = 0; i < smoke.length; i++) {
+          const s = smoke[i];
+          s.position.x += (smokeVX[i] + Math.sin(t * 1.5 + smokeSeed[i]) * 0.05) * dt;
+          s.position.z += (smokeVZ[i] + Math.cos(t * 1.3 + smokeSeed[i]) * 0.05) * dt;
+          s.position.y += (0.35 + i * 0.04) * dt;
+          s.scale.setScalar(0.3 + p * 0.9);
+          smokeMat[i].opacity = Math.sin(Math.min(1, p * 1.1) * Math.PI) * 0.32;
+        }
+        return p < 1;
+      },
+      dispose: () => {
+        this.scorchCooling.delete(key);
+        top.color.copy(toTop);
+        if (topStd) { topStd.emissive.copy(toEmis); topStd.emissiveIntensity = 0.2; topStd.roughness = 0.94; topStd.metalness = 0.03; }
+        side.color.copy(toSide);
+        if (sideStd) sideStd.roughness = 0.96;
+        if (ember) this.setHuskEmber(ember, 0);
+        smoke.forEach((s) => this.scene.remove(s));
+        smokeMat.forEach((m) => m.dispose());
+      },
+    });
   }
 
   // --- Lava: tiles shake, pieces heat to red then obsidianify ----------------
@@ -2619,6 +3074,12 @@ export class View {
       const elev = this.state?.tiles[lavaCaps[i].y * this.w + lavaCaps[i].x]?.elevation ?? 0;
       return new THREE.Vector3(this.worldX(lavaCaps[i].x), this.tileTopY(elev) + PIECE_LIFT, this.worldZ(lavaCaps[i].y));
     });
+    // Capture body materials + their colours so the piece can CHAR to black as it burns.
+    const BLACK = new THREE.Color(0x07060a);
+    const capBodyMat  = capPVs.map((pv) => pv ? (pv.body.material as THREE.MeshStandardMaterial) : null);
+    const capBodyOrig = capBodyMat.map((m) => m && m.color ? m.color.clone() : null);
+    // The lava already destroys these on-screen — suppress the post-state capture dissolve.
+    for (const c of lavaCaps) this.cinematicKilled.add(c.id);
 
     // Flash sprites — one per dying piece (fires as they are consumed)
     const capFlashes: THREE.Sprite[] = [], capFlashMats: THREE.SpriteMaterial[] = [];
@@ -2676,7 +3137,8 @@ export class View {
           tmData[i].sideMat.color.lerpColors(origSideCol[i], lavaSideCol, cpEase);
         }
 
-        // Pieces sink into the rising lava (no orange — the TILE is what turns orange)
+        // Pieces sink into the rising lava, CHARRING black as they burn off (the team
+        // glow flares molten then dies; the body darkens to obsidian as it goes under).
         for (let i = 0; i < lavaCaps.length; i++) {
           const pv = capPVs[i]; if (!pv) continue;
           const sinkP  = Math.min(cpEase * 1.7, 1);
@@ -2685,6 +3147,12 @@ export class View {
           pv.group.scale.setScalar(scale);
           pv.group.position.set(capInitPos[i].x, sinkY, capInitPos[i].z);
           pv.target.set(capInitPos[i].x, sinkY, capInitPos[i].z);
+          // Burn-off: body chars to black; the glow flares hot orange then dies out.
+          const bm = capBodyMat[i], bo = capBodyOrig[i];
+          if (bm && bo) bm.color.copy(bo).lerp(BLACK, Math.min(1, sinkP * 1.25));
+          const flare = Math.sin(Math.min(1, sinkP * 1.3) * Math.PI);
+          pv.glowMat.emissive.setRGB(1.0, 0.35 * (1 - sinkP), 0.04 * (1 - sinkP));
+          pv.glowMat.emissiveIntensity = Math.max(0, 0.85 + flare * 2.8) * (1 - sinkP * 0.9);
           if (scale <= 0.01) pv.group.visible = false;
           // Flash as piece is fully consumed
           const fp = cp < 0.35 ? cp / 0.35 : Math.max(0, 1 - (cp - 0.35) / 0.65);
@@ -2704,8 +3172,8 @@ export class View {
         capFlashMats.forEach((m) => m.dispose());
         for (let i = 0; i < capPVs.length; i++) {
           const pv = capPVs[i]; if (!pv) continue;
-          pv.group.scale.setScalar(1);
-          pv.group.visible = true;
+          // Leave the consumed pieces HIDDEN (they're dead — syncPieces removes them); don't
+          // pop them back to full size for a frame before the void/scorch takes over.
           pv.group.position.copy(capInitPos[i]);
           pv.target.copy(capInitPos[i]);
         }
@@ -2726,43 +3194,59 @@ export class View {
       // pv.shieldVisible; the only thing to do on pickup is the SFX cue fired above.
 
     } else if (kind === "boosters") {
-      // Boosters drop in from above with a heavy slam + impact dust ring.
-      pv.boosters.position.y = 0.5;
-      pv.boosters.scale.setScalar(0);
-      const dustMat = new THREE.MeshBasicMaterial({ color: 0x8ab4d4, transparent: true, opacity: 0.7, depthWrite: false, blending: THREE.AdditiveBlending });
-      const dust = new THREE.Mesh(new THREE.TorusGeometry(0.38, 0.04, 6, 36), dustMat);
-      dust.rotation.x = Math.PI / 2;
-      dust.position.y = 0.02;
-      dust.scale.setScalar(0.4);
-      pv.group.add(dust);
-      const DROP = 1.1;
+      // Deploy: the pods unfold OUTWARD from beside the piece and ignite — a smooth,
+      // confident extension (ease-out), staggered L→R, with a cyan thrust ring pulsing
+      // across the tile on ignition. No slam-from-above.
+      const ud = pv.boosters.userData as { pods?: THREE.Group[]; exhausts?: THREE.Mesh[] };
+      const pods = ud.pods ?? [];
+      const rest = pods.map((p) => ({ x: p.position.x, y: p.position.y, rz: p.rotation.z }));
+      // Tucked start: pulled toward centre, slightly low, un-canted, small + exhaust dark.
+      pods.forEach((p, i) => {
+        p.position.set(rest[i].x * 0.25, rest[i].y - 0.05, p.position.z);
+        p.rotation.z = 0;
+        p.scale.setScalar(0.35);
+      });
+      ud.exhausts?.forEach((e) => ((e.material as THREE.MeshBasicMaterial).opacity = 0));
+      const ringMat = new THREE.MeshBasicMaterial({ color: 0x6fdcff, transparent: true, opacity: 0.85, depthWrite: false, blending: THREE.AdditiveBlending });
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.3, 0.03, 8, 40), ringMat);
+      ring.rotation.x = Math.PI / 2;
+      ring.position.y = -PIECE_LIFT + 0.02;
+      ring.scale.setScalar(0.3);
+      pv.group.add(ring);
+      const restore = () => {
+        pods.forEach((p, i) => { p.position.x = rest[i].x; p.position.y = rest[i].y; p.rotation.z = rest[i].rz; p.scale.setScalar(1); });
+      };
+      const DUR = 0.95;
       let t = 0;
       this.effects.push({
         update(dt) {
           t += dt;
-          const p = Math.min(t / DROP, 1);
-          // Cubic ease-in — slow at first, slams down
-          const ep = p * p * p;
-          pv.boosters.position.y = 0.5 * (1 - ep);
-          pv.boosters.scale.setScalar(0.2 + ep * 0.9);
-          // Impact ring expands on landing
-          if (p > 0.85) {
-            const ip = (p - 0.85) / 0.15;
-            dust.scale.setScalar(0.4 + ip * 1.8);
-            dustMat.opacity = 0.7 * (1 - ip);
-          }
+          const p = Math.min(t / DUR, 1);
+          const e = 1 - Math.pow(1 - p, 3); // ease-out cubic
+          pods.forEach((pod, i) => {
+            const lead = i * 0.12; // stagger the second pod slightly behind the first
+            const sp = Math.max(0, Math.min(1, (p - lead) / (1 - lead)));
+            const se = 1 - Math.pow(1 - sp, 3);
+            pod.position.x = rest[i].x * (0.25 + 0.75 * se);
+            pod.position.y = (rest[i].y - 0.05) + 0.05 * se;
+            pod.rotation.z = rest[i].rz * se;
+            pod.scale.setScalar(0.35 + 0.65 * se + Math.sin(sp * Math.PI) * 0.08); // springy settle
+            const ex = ud.exhausts?.[i];
+            if (ex) (ex.material as THREE.MeshBasicMaterial).opacity = Math.max(0, (sp - 0.5) / 0.5) * 0.7; // ignite on the way out
+          });
+          ring.scale.setScalar(0.3 + e * 1.8);
+          ringMat.opacity = 0.85 * (1 - e);
           if (p >= 1) {
-            pv.boosters.position.y = 0;
-            pv.boosters.scale.setScalar(1);
-            pv.group.remove(dust); dust.geometry.dispose(); dustMat.dispose();
+            restore();
+            pv.group.remove(ring); ring.geometry.dispose(); ringMat.dispose();
             return false;
           }
           return true;
         },
         dispose() {
-          pv.boosters.position.y = 0; pv.boosters.scale.setScalar(1);
-          if (dust.parent) { dust.parent.remove(dust); }
-          dust.geometry.dispose(); dustMat.dispose();
+          restore();
+          if (ring.parent) ring.parent.remove(ring);
+          ring.geometry.dispose(); ringMat.dispose();
         },
       });
 
@@ -2790,22 +3274,52 @@ export class View {
       });
 
     } else {
-      // Antenna shoots up fast then settles with a spring bounce, impact dust ring at top.
-      const ts = pv.antenna.scale.x;
-      pv.antenna.scale.set(ts, 0, ts);
-      const SHOOT = 1.0;
-      let t = 0;
+      // Radar deploy: the telescoping mast extends segment-by-segment, the dish head
+      // unfolds, then a green radar "ping" ring expands across the tile.
+      const ud = pv.antenna.userData as { head?: THREE.Object3D; segs?: THREE.Mesh[] };
+      const segs = ud.segs ?? [];
+      const head = ud.head;
+      const segRest = segs.map((s) => s.position.y);
+      const headRest = head ? head.position.y : 0;
+      // Collapsed start: segments telescoped down into the base, head hidden.
+      segs.forEach((s) => { s.position.y = 0.04; s.scale.y = 0.15; });
+      if (head) { head.position.y = 0.1; head.scale.setScalar(0); }
+      const ringMat = new THREE.MeshBasicMaterial({ color: 0x6fffb0, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.3, 0.03, 8, 40), ringMat);
+      ring.rotation.x = Math.PI / 2; ring.position.y = -PIECE_LIFT + 0.02; ring.scale.setScalar(0.2);
+      pv.group.add(ring);
+      const restore = () => {
+        segs.forEach((s, i) => { s.position.y = segRest[i]; s.scale.y = 1; });
+        if (head) { head.position.y = headRest; head.scale.setScalar(1); }
+      };
+      const DUR = 1.1; let t = 0;
       this.effects.push({
         update(dt) {
           t += dt;
-          const p = Math.min(t / SHOOT, 1);
-          // Fast shoot with overshoot spring
-          const ep = p < 0.6 ? (p / 0.6) * 1.25 : 1.25 - ((p - 0.6) / 0.4) * 0.25;
-          pv.antenna.scale.set(ts, Math.max(0, ep) * ts, ts);
-          if (p >= 1) { pv.antenna.scale.setScalar(ts); return false; }
+          const p = Math.min(t / DUR, 1);
+          // Segments extend in sequence (telescope) over the first 65%.
+          segs.forEach((s, i) => {
+            const lead = i * 0.16;
+            const sp = Math.max(0, Math.min(1, (p / 0.65 - lead) / (1 - lead)));
+            const se = 1 - Math.pow(1 - sp, 3);
+            s.position.y = 0.04 + (segRest[i] - 0.04) * se;
+            s.scale.y = 0.15 + 0.85 * se;
+          });
+          // Head unfolds + lifts during the back half.
+          if (head) {
+            const hp = Math.max(0, Math.min(1, (p - 0.55) / 0.35));
+            const he = 1 - Math.pow(1 - hp, 3);
+            head.position.y = 0.1 + (headRest - 0.1) * he;
+            head.scale.setScalar(he);
+          }
+          // Radar ping expands once near the end.
+          const rp = Math.max(0, (p - 0.7) / 0.3);
+          ring.scale.setScalar(0.2 + rp * 2.0);
+          ringMat.opacity = 0.85 * (1 - rp);
+          if (p >= 1) { restore(); pv.group.remove(ring); ring.geometry.dispose(); ringMat.dispose(); return false; }
           return true;
         },
-        dispose() { pv.antenna.scale.setScalar(ts); },
+        dispose() { restore(); if (ring.parent) ring.parent.remove(ring); ring.geometry.dispose(); ringMat.dispose(); },
       });
     }
   }
@@ -2927,39 +3441,46 @@ export class View {
     const scene = this.scene;
     const pieceMeshes = this.pieceMeshes;
 
-    const metalMat = new THREE.MeshStandardMaterial({ color: 0x445566, metalness: 0.95, roughness: 0.15 });
-    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.048, 0.46, 8), metalMat);
-    body.position.y = 0.23;
-    const scopeBody = new THREE.Mesh(new THREE.CylinderGeometry(0.052, 0.052, 0.26, 12), metalMat);
-    scopeBody.rotation.z = Math.PI / 2;
-    scopeBody.position.y = 0.39;
-    const muzzleGeo = new THREE.ConeGeometry(0.032, 0.09, 8);
-    const muzzleMat = new THREE.MeshBasicMaterial({ color: 0xff8800, blending: THREE.AdditiveBlending, transparent: true, opacity: 0, depthWrite: false });
-    const muzzle = new THREE.Mesh(muzzleGeo, muzzleMat);
-    muzzle.position.y = 0.5;
+    // --- a proper rifle, barrel pointing local +Z (muzzle at the far end) ----
+    const dark   = new THREE.MeshStandardMaterial({ color: 0x2a2f3a, metalness: 0.85, roughness: 0.3 });
+    const accent = new THREE.MeshStandardMaterial({ color: 0x9fe8ff, emissive: 0x2aa0ff, emissiveIntensity: 2.2, metalness: 0.5, roughness: 0.3 });
+    const geos: THREE.BufferGeometry[] = [];
+    const part = (geo: THREE.BufferGeometry, mat: THREE.Material, x: number, y: number, z: number, rotX = 0): THREE.Mesh => {
+      geos.push(geo); const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); if (rotX) m.rotation.x = rotX; return m;
+    };
+    const rifle = new THREE.Group();
+    const receiver = part(new THREE.BoxGeometry(0.07, 0.07, 0.22), dark, 0, 0, 0);
+    const barrel   = part(new THREE.CylinderGeometry(0.022, 0.022, 0.34, 12), dark, 0, 0, 0.27, Math.PI / 2);
+    const brake    = part(new THREE.CylinderGeometry(0.034, 0.03, 0.05, 12), dark, 0, 0, 0.46, Math.PI / 2);
+    const stock    = part(new THREE.BoxGeometry(0.05, 0.07, 0.16), dark, 0, -0.005, -0.17);
+    const scopeT   = part(new THREE.CylinderGeometry(0.026, 0.026, 0.15, 12), dark, 0, 0.07, 0.0, Math.PI / 2);
+    const lens     = part(new THREE.CylinderGeometry(0.028, 0.028, 0.012, 12), accent, 0, 0.07, 0.085, Math.PI / 2);
+    const railGlow = part(new THREE.BoxGeometry(0.014, 0.012, 0.18), accent, 0, 0.042, 0.0);
+    const mag      = part(new THREE.BoxGeometry(0.03, 0.11, 0.055), dark, 0, -0.075, -0.04);
+    rifle.add(receiver, barrel, brake, stock, scopeT, lens, railGlow, mag);
+    const muzzleMat = new THREE.MeshBasicMaterial({ color: 0xffd07a, blending: THREE.AdditiveBlending, transparent: true, opacity: 0, depthWrite: false });
+    const muzzleFlashGeo = new THREE.ConeGeometry(0.05, 0.14, 10); geos.push(muzzleFlashGeo);
+    const muzzle = new THREE.Mesh(muzzleFlashGeo, muzzleMat);
+    muzzle.rotation.x = -Math.PI / 2; // flare pointing +Z
+    muzzle.position.set(0, 0, 0.55);
+    rifle.add(muzzle);
 
-    const sniperGroup = new THREE.Group();
-    sniperGroup.add(body, scopeBody, muzzle);
-    sniperGroup.position.set(fWX, fWY - 0.4, fWZ);
-    sniperGroup.scale.setScalar(0);
-    scene.add(sniperGroup);
+    // Orbit pivot centred on the shooter; rifle rides at radius R, barrel facing outward.
+    const R = 0.66;
+    rifle.position.set(0, 0, R);
+    const pivot = new THREE.Group();
+    pivot.add(rifle);
+    pivot.position.set(fWX, fWY, fWZ);
+    pivot.scale.setScalar(0);
+    scene.add(pivot);
 
-    // Red aim-line
-    const aimBuf = new Float32Array([fWX, fWY, fWZ, fWX, fWY, fWZ]);
-    const aimAttr = new THREE.BufferAttribute(aimBuf, 3);
-    aimAttr.setUsage(THREE.DynamicDrawUsage);
-    const aimGeo = new THREE.BufferGeometry();
-    aimGeo.setAttribute("position", aimAttr);
-    const aimMat = new THREE.LineBasicMaterial({ color: 0xff2200, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
-    const aimLine = new THREE.Line(aimGeo, aimMat);
-    scene.add(aimLine);
-
-    // Projectile + impact
-    const projMat = new THREE.SpriteMaterial({ map: this.glowTex, color: new THREE.Color(0xffcc44), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
-    const proj = new THREE.Sprite(projMat);
-    proj.scale.setScalar(0.4);
-    proj.position.set(fWX, fWY, fWZ);
-    scene.add(proj);
+    // One reusable beam line (scan sweep during orbit → lock laser → tracer).
+    const beamBuf = new Float32Array(6);
+    const beamAttr = new THREE.BufferAttribute(beamBuf, 3); beamAttr.setUsage(THREE.DynamicDrawUsage);
+    const beamGeo = new THREE.BufferGeometry(); beamGeo.setAttribute("position", beamAttr);
+    const beamMat = new THREE.LineBasicMaterial({ color: 0xff2a2a, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+    const beam = new THREE.Line(beamGeo, beamMat);
+    scene.add(beam);
 
     const impactMat = new THREE.SpriteMaterial({ map: this.glowTex, color: new THREE.Color(0xff5500), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
     const impactSprite = new THREE.Sprite(impactMat);
@@ -2968,9 +3489,17 @@ export class View {
     scene.add(impactSprite);
 
     const aimAngle = Math.atan2(tWX - fWX, tWZ - fWZ);
-    const EMERGE = 0.45, SPIN = 0.7, AIM = 0.35, FIRE = 0.22, IMPACT = 0.55;
-    let phase: "emerge" | "spin" | "aim" | "fire" | "impact" = "emerge";
+    const TURNS = 2; // full revolutions around the piece before locking on
+    const muzzleWorld = new THREE.Vector3();
+    const setBeam = (toX: number, toY: number, toZ: number) => {
+      muzzle.getWorldPosition(muzzleWorld);
+      beamBuf[0] = muzzleWorld.x; beamBuf[1] = muzzleWorld.y; beamBuf[2] = muzzleWorld.z;
+      beamBuf[3] = toX; beamBuf[4] = toY; beamBuf[5] = toZ; beamAttr.needsUpdate = true;
+    };
+    const EMERGE = 0.4, ORBIT = 1.15, AIM = 0.34, FIRE = 0.2, IMPACT = 0.55;
+    let phase: "emerge" | "orbit" | "aim" | "fire" | "impact" = "emerge";
     let t = 0;
+    const proj = new THREE.Vector3();
     onAudio("sniper_deploy");
 
     this.effects.push({
@@ -2979,42 +3508,50 @@ export class View {
         if (phase === "emerge") {
           const p = Math.min(t / EMERGE, 1);
           const ep = 1 - Math.pow(1 - p, 2);
-          sniperGroup.scale.setScalar(ep);
-          sniperGroup.position.y = fWY - 0.4 + 0.4 * ep;
-          if (p >= 1) { phase = "spin"; t = 0; }
+          pivot.scale.setScalar(ep);
+          pivot.rotation.y = aimAngle + TURNS * Math.PI * 2; // start fully wound
+          if (p >= 1) { phase = "orbit"; t = 0; }
           return true;
         }
-        if (phase === "spin") {
-          const p = Math.min(t / SPIN, 1);
-          // Two full rotations ease-out, landing on aimAngle
-          sniperGroup.rotation.y = aimAngle + Math.PI * 4 * (1 - (1 - p) * (1 - p));
-          // Aim line appears in last 30%
-          const lp = Math.max(0, (p - 0.7) / 0.3);
-          aimBuf[3] = fWX + (tWX - fWX) * lp;
-          aimBuf[4] = fWY + (tWY - fWY) * lp;
-          aimBuf[5] = fWZ + (tWZ - fWZ) * lp;
-          aimAttr.needsUpdate = true;
-          aimMat.opacity = lp * 0.75;
-          if (p >= 1) { sniperGroup.rotation.y = aimAngle; phase = "aim"; t = 0; onAudio("sniper_lock"); }
+        if (phase === "orbit") {
+          const p = Math.min(t / ORBIT, 1);
+          const eo = 1 - Math.pow(1 - p, 3); // ease-out: fast scan, settles onto the target
+          pivot.rotation.y = aimAngle + (1 - eo) * TURNS * Math.PI * 2;
+          // A short scanning beam fires outward from the muzzle as it sweeps.
+          pivot.updateMatrixWorld(true);
+          const ang = pivot.rotation.y;
+          setBeam(fWX + Math.sin(ang) * 2.4, fWY, fWZ + Math.cos(ang) * 2.4);
+          beamMat.color.setHex(0x33ddff);
+          beamMat.opacity = 0.18 + 0.12 * Math.sin(t * 30);
+          if (p >= 1) { pivot.rotation.y = aimAngle; phase = "aim"; t = 0; onAudio("sniper_lock"); }
           return true;
         }
         if (phase === "aim") {
-          aimMat.opacity = 0.4 + Math.sin(t * 28) * 0.35;
-          muzzleMat.opacity = Math.min(t / AIM, 1) * 0.7;
-          muzzle.scale.setScalar(1 + Math.min(t / AIM, 1) * 0.6);
-          if (t >= AIM) { phase = "fire"; t = 0; aimMat.opacity = 0; projMat.opacity = 1; onAudio("sniper_fire"); }
+          pivot.updateMatrixWorld(true);
+          beamMat.color.setHex(0xff2a2a);
+          setBeam(tWX, tWY, tWZ);
+          beamMat.opacity = 0.45 + Math.sin(t * 30) * 0.35;
+          muzzleMat.opacity = Math.min(t / AIM, 1) * 0.5;
+          if (t >= AIM) { phase = "fire"; t = 0; beamMat.opacity = 0; muzzleMat.opacity = 1; onAudio("sniper_fire"); }
           return true;
         }
         if (phase === "fire") {
           const p = Math.min(t / FIRE, 1);
-          proj.position.set(fWX + (tWX - fWX) * p, fWY + (tWY - fWY) * p, fWZ + (tWZ - fWZ) * p);
-          muzzleMat.opacity = Math.max(0, 0.7 - p * 2);
+          pivot.updateMatrixWorld(true);
+          muzzle.getWorldPosition(muzzleWorld);
+          proj.set(muzzleWorld.x + (tWX - muzzleWorld.x) * p, muzzleWorld.y + (tWY - muzzleWorld.y) * p, muzzleWorld.z + (tWZ - muzzleWorld.z) * p);
+          // Hot tracer from muzzle → projectile head.
+          beamMat.color.setHex(0xffcc55);
+          beamBuf[0] = muzzleWorld.x; beamBuf[1] = muzzleWorld.y; beamBuf[2] = muzzleWorld.z;
+          beamBuf[3] = proj.x; beamBuf[4] = proj.y; beamBuf[5] = proj.z; beamAttr.needsUpdate = true;
+          beamMat.opacity = 0.95;
+          muzzleMat.opacity = Math.max(0, 1 - p * 2.5);
           if (p >= 1) {
-            projMat.opacity = 0;
+            beamMat.opacity = 0;
             const pv = pieceMeshes.get(target.id);
             if (pv) pv.group.visible = false;
             phase = "impact"; t = 0;
-            sniperGroup.scale.setScalar(0);
+            pivot.scale.setScalar(0);
             onAudio("sniper_hit");
           }
           return true;
@@ -3028,11 +3565,10 @@ export class View {
         return true;
       },
       dispose() {
-        [body, scopeBody, muzzle].forEach((m) => m.geometry.dispose());
-        metalMat.dispose(); muzzleMat.dispose();
-        scene.remove(sniperGroup);
-        aimGeo.dispose(); aimMat.dispose(); scene.remove(aimLine);
-        projMat.dispose(); scene.remove(proj);
+        geos.forEach((g) => g.dispose());
+        dark.dispose(); accent.dispose(); muzzleMat.dispose();
+        scene.remove(pivot);
+        beamGeo.dispose(); beamMat.dispose(); scene.remove(beam);
         impactMat.dispose(); scene.remove(impactSprite);
       },
     });
@@ -3297,23 +3833,19 @@ export class View {
     const cWZ = this.worldZ(caster.y);
 
     const orbs: THREE.Mesh[] = [];
-    const orbGeos: THREE.SphereGeometry[] = [];
-    const orbMats: THREE.MeshStandardMaterial[] = [];
+    const orbMats: THREE.ShaderMaterial[] = [];
     const orbSrc: { wx: number; wy: number; wz: number }[] = [];
     const yUp = new THREE.Vector3(0, 1, 0);
+    const BASE = 0.62; // jelly-blob size relative to a full orb body
 
     for (const p of sources) {
       const elev = this.state?.tiles[p.y * this.w + p.x]?.elevation ?? 0;
-      const geo = new THREE.SphereGeometry(0.12, 8, 6);
-      const mat = new THREE.MeshStandardMaterial({
-        color: 0xffe49a, emissive: new THREE.Color(0xffcc44), emissiveIntensity: 2.2,
-        transparent: true, opacity: 0.9, depthWrite: false, roughness: 0.4, metalness: 0,
-      });
-      const mesh = new THREE.Mesh(geo, mat);
+      const { mesh, material } = createOrbBodyMesh();
       const wx = this.worldX(p.x), wy = this.tileTopY(elev) + 0.3, wz = this.worldZ(p.y);
       mesh.position.set(wx, wy, wz);
+      mesh.scale.setScalar(BASE);
       scene.add(mesh);
-      orbs.push(mesh); orbGeos.push(geo); orbMats.push(mat); orbSrc.push({ wx, wy, wz });
+      orbs.push(mesh); orbMats.push(material); orbSrc.push({ wx, wy, wz });
     }
 
     if (!orbs.length) { onComplete(); return; }
@@ -3331,14 +3863,15 @@ export class View {
         const ep = p * p * p;
         for (let i = 0; i < orbs.length; i++) {
           const s = orbSrc[i];
+          orbMats[i].uniforms.uTime.value += dt; // keep the jelly wobbling as it's drawn out
           const arcY = Math.sin(p * Math.PI) * 0.9;
           const nx = s.wx + (cWX - s.wx) * ep;
           const ny = s.wy + (cWY - s.wy) * ep + arcY;
           const nz = s.wz + (cWZ - s.wz) * ep;
           orbs[i].position.set(nx, ny, nz);
-          orbMats[i].opacity = p < 0.88 ? 0.9 : 0.9 * (1 - (p - 0.88) / 0.12);
+          orbMats[i].uniforms.uOpacity.value = p < 0.88 ? 1 : (1 - (p - 0.88) / 0.12);
 
-          // Squash-stretch: elongate along the velocity direction
+          // Squash-stretch: elongate along the velocity direction (sucked-out goo)
           dirVec.set(cWX - nx, cWY - ny, cWZ - nz);
           const dist = dirVec.length();
           if (dist > 1e-4) {
@@ -3347,14 +3880,13 @@ export class View {
           }
           const stretch = 1 + p * 3.5;
           const squash = 1 / Math.sqrt(stretch);
-          orbs[i].scale.set(squash * 0.12, stretch * 0.12, squash * 0.12);
+          orbs[i].scale.set(squash * BASE, stretch * BASE, squash * BASE);
         }
         if (p >= 1) { setTimeout(onComplete, 80); return false; }
         return true;
       },
       dispose() {
         orbs.forEach((m) => scene.remove(m));
-        orbGeos.forEach((g) => g.dispose());
         orbMats.forEach((m) => m.dispose());
       },
     });
@@ -3524,211 +4056,281 @@ export class View {
     onComplete: () => void,
     onAudio: AudioCb,
   ): void {
-    // A single flat glow strip covers the entire row or column (visible from
-    // the top-down camera), replacing the old two-blade approach that caused
-    // z-fighting and didn't span the full board. Shocked pieces flash in
-    // sequence based on their distance from the caster.
-    const FLASH = 0.12, HOLD = 0.72, FADE = 0.45;
+    // Signature: a charge-up at the caster bursts into JAGGED LIGHTNING BOLTS that arc out
+    // to each shocked piece (crackling, re-jittered per frame), timed by distance. The
+    // orientation adds its own read: radial = concentric shock rings; row/column = a bright
+    // core beam along the axis. Each struck piece flashes white-blue and starts sparking.
     const scene       = this.scene;
     const glowTex     = this.glowTex;
     const pieceMeshes = this.pieceMeshes;
     const boardW      = this.w, boardH = this.h;
+    const CYAN = 0x6fd6ff;
 
     const casterElev = this.state?.tiles[caster.y * this.w + caster.x]?.elevation ?? 0;
     const cx = this.worldX(caster.x), cz = this.worldZ(caster.y);
-    const cy = this.tileTopY(casterElev);
+    const cy = this.tileTopY(casterElev) + 0.22;
+    const center = new THREE.Vector3(cx, cy, cz);
 
-    // ---- shocked-piece flash sprites (timed by distance) --------------------
-    const flashes: THREE.Sprite[] = [], flashMats: THREE.SpriteMaterial[] = [];
-    const hitTimes: number[] = [];
-    let maxDist = 0.5;
-    for (const sp of shocked) {
-      let d = 0;
-      if      (orient === "row")    d = Math.abs(this.worldX(sp.x) - cx);
-      else if (orient === "column") d = Math.abs(this.worldZ(sp.y) - cz);
-      else { const dx = this.worldX(sp.x) - cx, dz = this.worldZ(sp.y) - cz; d = Math.sqrt(dx * dx + dz * dz); }
-      if (d > maxDist) maxDist = d;
-    }
-    for (const sp of shocked) {
-      const selev = this.state?.tiles[sp.y * this.w + sp.x]?.elevation ?? 0;
-      const fm = new THREE.SpriteMaterial({ map: glowTex, color: new THREE.Color(0x44ccff), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
-      const fs = new THREE.Sprite(fm);
-      fs.scale.setScalar(0.1);
-      fs.position.set(this.worldX(sp.x), this.tileTopY(selev) + 0.35, this.worldZ(sp.y));
-      scene.add(fs); flashes.push(fs); flashMats.push(fm);
-      let d = 0;
-      if      (orient === "row")    d = Math.abs(this.worldX(sp.x) - cx);
-      else if (orient === "column") d = Math.abs(this.worldZ(sp.y) - cz);
-      else { const dx = this.worldX(sp.x) - cx, dz = this.worldZ(sp.y) - cz; d = Math.sqrt(dx * dx + dz * dz); }
-      hitTimes.push(FLASH + (d / maxDist) * HOLD * 0.55);
-    }
-
-    // ---- main beam geometry -------------------------------------------------
     const geos: THREE.BufferGeometry[] = [];
-    const waveMeshes: THREE.Mesh[] = [];
-    const waveMats: THREE.MeshBasicMaterial[] = [];
+    const mats: THREE.Material[] = [];
+    const track = <T extends THREE.Object3D>(o: T): T => { scene.add(o); return o; };
 
+    const CHARGE = 0.16, SPREAD = 0.5, BOLT_LIFE = 0.42;
+
+    // ---- jagged lightning bolt per shocked piece ----------------------------
+    const SEG = 7;
+    type Bolt = { line: THREE.Line; buf: Float32Array; attr: THREE.BufferAttribute; mat: THREE.LineBasicMaterial; from: THREE.Vector3; to: THREE.Vector3; ax1: THREE.Vector3; ax2: THREE.Vector3; hit: number; fired: boolean; pieceId: string };
+    const bolts: Bolt[] = [];
+    let maxDist = 0.5;
+    const targets = shocked.map((sp) => {
+      const selev = this.state?.tiles[sp.y * this.w + sp.x]?.elevation ?? 0;
+      const to = new THREE.Vector3(this.worldX(sp.x), this.tileTopY(selev) + 0.2, this.worldZ(sp.y));
+      maxDist = Math.max(maxDist, center.distanceTo(to));
+      return { sp, to };
+    });
+    const flashes: THREE.Sprite[] = [], flashMats: THREE.SpriteMaterial[] = [];
+    for (const { sp, to } of targets) {
+      const dir = to.clone().sub(center).normalize();
+      const up = Math.abs(dir.y) > 0.9 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
+      const ax1 = new THREE.Vector3().crossVectors(dir, up).normalize();
+      const ax2 = new THREE.Vector3().crossVectors(dir, ax1).normalize();
+      const buf = new Float32Array((SEG + 1) * 3);
+      const attr = new THREE.BufferAttribute(buf, 3); attr.setUsage(THREE.DynamicDrawUsage);
+      const geo = new THREE.BufferGeometry(); geo.setAttribute("position", attr); geos.push(geo);
+      const mat = new THREE.LineBasicMaterial({ color: CYAN, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }); mats.push(mat);
+      const line = track(new THREE.Line(geo, mat));
+      const d = center.distanceTo(to);
+      bolts.push({ line, buf, attr, mat, from: center.clone(), to, ax1, ax2, hit: CHARGE + (d / maxDist) * SPREAD, fired: false, pieceId: sp.id });
+      // impact flash sprite at the struck piece
+      const fm = new THREE.SpriteMaterial({ map: glowTex, color: new THREE.Color(0xbfeaff), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+      const fs = track(new THREE.Sprite(fm)); fs.scale.setScalar(0.1); fs.position.copy(to);
+      flashes.push(fs); flashMats.push(fm);
+    }
+    const jitterBolt = (b: Bolt, amp: number) => {
+      for (let i = 0; i <= SEG; i++) {
+        const f = i / SEG;
+        const p = b.from.clone().lerp(b.to, f);
+        if (i > 0 && i < SEG) {
+          const env = Math.sin(f * Math.PI) * amp; // pinned at both ends
+          p.addScaledVector(b.ax1, (Math.random() - 0.5) * 2 * env);
+          p.addScaledVector(b.ax2, (Math.random() - 0.5) * 2 * env);
+        }
+        b.buf[i * 3] = p.x; b.buf[i * 3 + 1] = p.y; b.buf[i * 3 + 2] = p.z;
+      }
+      b.attr.needsUpdate = true;
+    };
+
+    // ---- caster discharge core ----------------------------------------------
+    const coreMat = new THREE.SpriteMaterial({ map: glowTex, color: new THREE.Color(0xcdeeff), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+    const core = track(new THREE.Sprite(coreMat)); core.position.copy(center); core.scale.setScalar(0.1); mats.push(coreMat);
+
+    // ---- orientation-specific layer -----------------------------------------
+    const rings: THREE.Mesh[] = [];
+    const ringMats: THREE.MeshBasicMaterial[] = [];
+    let coreBeam: THREE.Line | null = null;
+    let coreBeamMat: THREE.LineBasicMaterial | null = null;
     if (orient === "radial") {
-      const geo = new THREE.TorusGeometry(0.3, 0.1, 8, 48);
-      const mat = new THREE.MeshBasicMaterial({ color: 0x44ccff, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending });
-      const ring = new THREE.Mesh(geo, mat);
-      ring.rotation.x = Math.PI / 2;
-      ring.position.set(cx, cy + 0.4, cz);
-      scene.add(ring); waveMeshes.push(ring); waveMats.push(mat); geos.push(geo);
-    } else if (orient === "row") {
-      // Flat strip lying on the ground, spanning the full row width.
-      // PlaneGeometry(W, H) + rotation.x=-PI/2 → W along world-X, H along world-Z.
-      const geo = new THREE.PlaneGeometry(boardW + 0.6, 0.88);
-      const mat = new THREE.MeshBasicMaterial({ color: 0x22aaee, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
-      const strip = new THREE.Mesh(geo, mat);
-      strip.rotation.x = -Math.PI / 2;
-      strip.position.set(0, cy + 0.18, cz); // board-centered X, caster's row Z
-      scene.add(strip); waveMeshes.push(strip); waveMats.push(mat); geos.push(geo);
+      for (let k = 0; k < 2; k++) {
+        const geo = new THREE.TorusGeometry(0.3, 0.06, 8, 56); geos.push(geo);
+        const mat = new THREE.MeshBasicMaterial({ color: CYAN, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }); mats.push(mat);
+        const ring = track(new THREE.Mesh(geo, mat)); ring.rotation.x = Math.PI / 2; ring.position.set(cx, cy - 0.05, cz);
+        rings.push(ring); ringMats.push(mat);
+      }
     } else {
-      // Column: flat strip, spanning the full column depth (world-Z direction).
-      const geo = new THREE.PlaneGeometry(0.88, boardH + 0.6);
-      const mat = new THREE.MeshBasicMaterial({ color: 0x22aaee, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
-      const strip = new THREE.Mesh(geo, mat);
-      strip.rotation.x = -Math.PI / 2;
-      strip.position.set(cx, cy + 0.18, 0); // caster's column X, board-centered Z
-      scene.add(strip); waveMeshes.push(strip); waveMats.push(mat); geos.push(geo);
+      // Bright core beam line along the full row / column through the caster.
+      const a = new THREE.Vector3(), b = new THREE.Vector3();
+      if (orient === "row") { a.set(this.worldX(0) - 0.5, cy, cz); b.set(this.worldX(boardW - 1) + 0.5, cy, cz); }
+      else                  { a.set(cx, cy, this.worldZ(0) - 0.5); b.set(cx, cy, this.worldZ(boardH - 1) + 0.5); }
+      const geo = new THREE.BufferGeometry(); geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array([a.x, a.y, a.z, b.x, b.y, b.z]), 3)); geos.push(geo);
+      coreBeamMat = new THREE.LineBasicMaterial({ color: CYAN, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }); mats.push(coreBeamMat);
+      coreBeam = track(new THREE.Line(geo, coreBeamMat));
     }
 
-    const hitFired = shocked.map(() => false);
+    const END = CHARGE + SPREAD + BOLT_LIFE + 0.15;
     onAudio("emp_discharge");
     let t = 0;
 
     this.effects.push({
       update(dt) {
         t += dt;
+        // Caster core: charges up, then a bright burst that decays.
+        if (t < CHARGE) { coreMat.opacity = (t / CHARGE) * 0.9; core.scale.setScalar(0.15 + (t / CHARGE) * 0.5); }
+        else { const d = (t - CHARGE) / (END - CHARGE); coreMat.opacity = Math.max(0, 0.9 * (1 - d * 1.4)); core.scale.setScalar(0.65 + d * 0.6); }
 
+        // Orientation layer.
         if (orient === "radial") {
-          const rp = Math.min(t / (FLASH + HOLD), 1);
-          const ep = 1 - Math.pow(1 - rp, 2);
-          const maxExt = Math.sqrt(boardW * boardW + boardH * boardH) * 0.6;
-          waveMeshes[0].scale.setScalar(1 + ep * maxExt * 2);
-          waveMats[0].opacity = 0.9 * (1 - rp);
-        } else if (t < FLASH) {
-          // Quick flash-in
-          waveMats[0].opacity = (t / FLASH) * 1.05;
-        } else if (t < FLASH + HOLD) {
-          // Electric crackle — two sine waves of different frequencies
-          const hp      = (t - FLASH) / HOLD;
-          const flicker = 0.60 + Math.sin(t * 47) * 0.27 + Math.sin(t * 73 + 1.2) * 0.13;
-          waveMats[0].opacity = flicker * (1 - hp * 0.55);
-        } else {
-          // Fade out
-          const fp = (t - FLASH - HOLD) / FADE;
-          waveMats[0].opacity = Math.max(0, 0.38 * (1 - fp));
+          const maxExt = Math.sqrt(boardW * boardW + boardH * boardH) * 0.55;
+          rings.forEach((ring, k) => {
+            const rp = Math.min(Math.max(0, (t - CHARGE - k * 0.12) / (SPREAD + 0.2)), 1);
+            const ep = 1 - Math.pow(1 - rp, 2);
+            ring.scale.setScalar(1 + ep * maxExt * 2);
+            ringMats[k].opacity = rp > 0 ? 0.85 * (1 - rp) : 0;
+          });
+        } else if (coreBeamMat) {
+          if (t < CHARGE) coreBeamMat.opacity = (t / CHARGE) * 0.9;
+          else { const d = (t - CHARGE) / (END - CHARGE); coreBeamMat.opacity = Math.max(0, (0.55 + Math.sin(t * 50) * 0.25) * (1 - d)); }
         }
 
-        for (let i = 0; i < shocked.length; i++) {
-          if (!hitFired[i] && t >= hitTimes[i]) {
-            hitFired[i] = true;
-            flashMats[i].opacity = 0.95; flashes[i].scale.setScalar(0.95);
-            const pv = pieceMeshes.get(shocked[i].id);
-            if (pv) pv.sparks.visible = true;
-            onAudio("emp_hit", { i, n: shocked.length });
+        // Lightning bolts crackle out, timed by distance.
+        for (let i = 0; i < bolts.length; i++) {
+          const b = bolts[i];
+          if (t < b.hit) continue;
+          if (!b.fired) {
+            b.fired = true;
+            flashMats[i].opacity = 0.95; flashes[i].scale.setScalar(0.9);
+            const pv = pieceMeshes.get(b.pieceId); if (pv) pv.sparks.visible = true;
+            onAudio("emp_hit", { i, n: bolts.length });
           }
-          if (hitFired[i]) {
-            const lp = Math.max(0, 1 - (t - hitTimes[i]) / (FADE + 0.1));
-            flashMats[i].opacity = lp * 0.95;
-            flashes[i].scale.setScalar(lp * 0.95 + 0.05);
+          const age = (t - b.hit) / BOLT_LIFE;
+          if (age <= 1) {
+            jitterBolt(b, 0.16 * (1 - age * 0.5));
+            b.mat.opacity = (0.55 + Math.random() * 0.45) * (1 - age);
+          } else {
+            b.mat.opacity = 0;
           }
+          const lp = Math.max(0, 1 - (t - b.hit) / (BOLT_LIFE + 0.1));
+          flashMats[i].opacity = lp * 0.95;
+          flashes[i].scale.setScalar(lp * 1.1 + 0.05);
         }
 
-        if (t >= FLASH + HOLD + FADE) { setTimeout(onComplete, 60); return false; }
+        if (t >= END) { setTimeout(onComplete, 60); return false; }
         return true;
       },
       dispose() {
         geos.forEach((g) => g.dispose());
-        waveMeshes.forEach((m) => scene.remove(m));
-        waveMats.forEach((m) => m.dispose());
+        mats.forEach((m) => m.dispose());
+        bolts.forEach((b) => scene.remove(b.line));
         flashes.forEach((s) => scene.remove(s));
-        flashMats.forEach((m) => m.dispose());
+        scene.remove(core);
+        rings.forEach((r) => scene.remove(r));
+        if (coreBeam) scene.remove(coreBeam);
       },
     });
   }
 
-  // --- Orbic Rehash: orbs lift → converge → scatter ---------------------------
+  // --- Orbic Rehash: gather old orbs → implode → fling new orbs to their tiles --
 
   private startOrbicRehashEffect(
     prevState: ClientGameState,
+    dests: { x: number; y: number }[],
     onComplete: () => void,
     onAudio: AudioCb,
   ): void {
-    const LIFT_DUR = 0.4, CONVERGE_DUR = 0.5, SCATTER_DUR = 0.5;
+    const GATHER_DUR = 0.7, FLASH_DUR = 0.12, BURST_DUR = 0.8;
     const scene = this.scene;
-    const glowTex = this.glowTex;
-    const orbMeshes = this.orbMeshes;
+    const view = this;
+    const pivot = new THREE.Vector3(0, 3.0, 0); // above board centre
 
-    const pivotY = 3.5;
-
+    // Existing orbs — gathered (imploded) into the pivot. Hide the real ones meanwhile.
     const srcOrbs = prevState.orbs.map((orb) => {
       const elev = prevState.tiles[orb.y * prevState.width + orb.x]?.elevation ?? 0;
-      return { wx: this.worldX(orb.x), wy: this.tileTopY(elev) + 0.26, wz: this.worldZ(orb.y) };
+      const m = createOrbBodyMesh();
+      m.mesh.position.set(this.worldX(orb.x), this.tileTopY(elev) + ORB_BODY_RADIUS + 0.1, this.worldZ(orb.y));
+      scene.add(m.mesh);
+      return { mesh: m.mesh, mat: m.material, sx: m.mesh.position.x, sy: m.mesh.position.y, sz: m.mesh.position.z };
+    });
+    for (const o of this.orbMeshes.values()) o.setVisible(false);
+
+    // New orbs — flung from the pivot, each lobbed to its real landing tile.
+    const burst = dests.map((d) => {
+      const elev = prevState.tiles[d.y * prevState.width + d.x]?.elevation ?? 0;
+      const m = createOrbBodyMesh();
+      m.mesh.visible = false;
+      scene.add(m.mesh);
+      // Random sideways bulge so they appear flung in random directions before landing.
+      const perpAng = Math.random() * Math.PI * 2;
+      return {
+        mesh: m.mesh, mat: m.material,
+        dx: this.worldX(d.x), dy: this.tileTopY(elev) + 0.34, dz: this.worldZ(d.y),
+        delay: Math.random() * 0.18,
+        arc: 1.0 + Math.random() * 1.4,
+        bulge: 0.8 + Math.random() * 1.2,
+        bx: Math.cos(perpAng), bz: Math.sin(perpAng),
+      };
     });
 
-    const sprites: THREE.Sprite[] = [], spriteMats: THREE.SpriteMaterial[] = [];
-    for (const src of srcOrbs) {
-      const mat = new THREE.SpriteMaterial({
-        map: glowTex, color: new THREE.Color(0xffe49a),
-        transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending,
-      });
-      const sp = new THREE.Sprite(mat);
-      sp.scale.setScalar(0.7); sp.position.set(src.wx, src.wy, src.wz);
-      scene.add(sp); sprites.push(sp); spriteMats.push(mat);
-    }
-    for (const [, s] of orbMeshes) s.visible = false;
+    // Pivot flash sprite.
+    const flashMat = new THREE.SpriteMaterial({
+      map: this.glowTex, color: new THREE.Color(0xe45bff),
+      transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending,
+    });
+    const flash = new THREE.Sprite(flashMat);
+    flash.position.copy(pivot); flash.scale.setScalar(0.5);
+    scene.add(flash);
 
     let t = 0;
-    let phase: "lift" | "converge" | "scatter" = "lift";
-    const scatterAngles = srcOrbs.map((_, i) => (i / Math.max(srcOrbs.length, 1)) * Math.PI * 2 + Math.random() * 0.5);
+    let phase: "gather" | "flash" | "burst" = srcOrbs.length ? "gather" : "flash";
+    let finished = false;
     onAudio("orbic_gather");
 
     this.effects.push({
       update(dt) {
         t += dt;
-        if (phase === "lift") {
-          const p = Math.min(t / LIFT_DUR, 1);
-          for (let i = 0; i < sprites.length; i++) {
-            sprites[i].position.y = srcOrbs[i].wy + p * 1.1;
-            sprites[i].scale.setScalar(0.7 + p * 0.2);
+        for (const s of srcOrbs) s.mat.uniforms.uTime.value += dt;
+        for (const b of burst) b.mat.uniforms.uTime.value += dt;
+
+        if (phase === "gather") {
+          const p = Math.min(t / GATHER_DUR, 1);
+          const ep = p * p; // accelerate inward
+          for (const s of srcOrbs) {
+            // Spiral inward + up to the pivot, shrinking as they go.
+            const ang = Math.atan2(s.sz, s.sx) + p * Math.PI * 3;
+            const rad = Math.hypot(s.sx, s.sz) * (1 - ep);
+            s.mesh.position.set(
+              pivot.x + Math.cos(ang) * rad,
+              s.sy + (pivot.y - s.sy) * ep,
+              pivot.z + Math.sin(ang) * rad,
+            );
+            s.mesh.scale.setScalar(Math.max(0.05, 1 - p * 0.85));
           }
-          if (p >= 1) { phase = "converge"; t = 0; }
+          flashMat.opacity = p * 0.5;
+          flash.scale.setScalar(0.5 + p * 1.2);
+          if (p >= 1) { phase = "flash"; t = 0; onAudio("orbic_scatter"); }
           return true;
         }
-        if (phase === "converge") {
-          const p = Math.min(t / CONVERGE_DUR, 1);
-          const ep = 1 - Math.pow(1 - p, 2);
-          for (let i = 0; i < sprites.length; i++) {
-            const s = srcOrbs[i];
-            const liftedY = s.wy + 1.1;
-            const angle = Math.atan2(s.wz, s.wx) + p * Math.PI * 2.5;
-            const radius = Math.sqrt(s.wx * s.wx + s.wz * s.wz) * (1 - ep) * 0.8;
-            sprites[i].position.set(Math.cos(angle) * radius, liftedY + (pivotY - liftedY) * ep, Math.sin(angle) * radius);
-            spriteMats[i].opacity = 0.9; sprites[i].scale.setScalar(0.9 - p * 0.5);
-          }
-          if (p >= 1) { phase = "scatter"; t = 0; onAudio("orbic_scatter"); }
+
+        if (phase === "flash") {
+          const p = Math.min(t / FLASH_DUR, 1);
+          for (const s of srcOrbs) s.mesh.visible = false;
+          flashMat.opacity = (1 - p) * 1.0;
+          flash.scale.setScalar(1.7 + p * 1.0);
+          if (p >= 1) { phase = "burst"; t = 0; for (const b of burst) b.mesh.visible = true; }
           return true;
         }
-        const p = Math.min(t / SCATTER_DUR, 1);
-        for (let i = 0; i < sprites.length; i++) {
-          const angle = scatterAngles[i];
-          const r = p * 4;
-          sprites[i].position.set(Math.cos(angle) * r, pivotY + p * 0.5, Math.sin(angle) * r);
-          spriteMats[i].opacity = Math.max(0, 0.9 - p * 1.1);
-          sprites[i].scale.setScalar(Math.max(0.05, 0.4 - p * 0.4));
+
+        // burst: each new orb is lobbed from the pivot to its tile, popping on landing.
+        let allDown = true;
+        for (const b of burst) {
+          const local = Math.min(Math.max((t - b.delay) / BURST_DUR, 0), 1);
+          if (local < 1) allDown = false;
+          if (local <= 0) { b.mesh.position.copy(pivot); continue; }
+          const e = 1 - Math.pow(1 - local, 2); // ease-out toward the tile
+          const x = pivot.x + (b.dx - pivot.x) * e + b.bx * b.bulge * Math.sin(local * Math.PI);
+          const z = pivot.z + (b.dz - pivot.z) * e + b.bz * b.bulge * Math.sin(local * Math.PI);
+          const y = pivot.y + (b.dy - pivot.y) * e + b.arc * Math.sin(local * Math.PI);
+          b.mesh.position.set(x, y, z);
+          // Squash-stretch in flight, then a small landing overshoot pop.
+          const pop = local > 0.8 ? 1 + Math.sin((local - 0.8) / 0.2 * Math.PI) * 0.25 : 1;
+          b.mesh.scale.setScalar(pop);
         }
-        if (p >= 1) {
-          for (const [, s] of orbMeshes) s.visible = true;
-          setTimeout(onComplete, 50); return false;
+        flashMat.opacity *= 0.85;
+
+        if (allDown && !finished) {
+          finished = true;
+          // Hand off to the real orbs: suppress their spawn-pop so the landed
+          // projectiles swap seamlessly into the synced orbs.
+          view.orbsSuppressSpawn = true;
+          onComplete();
+          view.orbsSuppressSpawn = false;
+          return false;
         }
         return true;
       },
       dispose() {
-        sprites.forEach((s) => scene.remove(s)); spriteMats.forEach((m) => m.dispose());
-        for (const [, s] of orbMeshes) s.visible = true;
+        for (const s of srcOrbs) { scene.remove(s.mesh); s.mat.dispose(); }
+        for (const b of burst) { scene.remove(b.mesh); b.mat.dispose(); }
+        scene.remove(flash); flashMat.dispose();
+        for (const o of view.orbMeshes.values()) o.setVisible(true); // safety on interrupt
       },
     });
   }

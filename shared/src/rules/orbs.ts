@@ -50,10 +50,15 @@ export function territoryLeader(state: GameState): string | null {
   return leader;
 }
 
-/** Spawns a batch of orbs in empty tiles, biased toward the territory leader. */
-export function spawnOrbs(state: GameState, events: GameEvent[]): void {
+/**
+ * Spawns a batch of orbs in empty tiles, biased toward the territory leader.
+ * `minCount` lets a caller (e.g. Orbic Rehash) keep the board's orb population from
+ * shrinking — the wipe-and-respawn should refresh positions, not thin the pool.
+ */
+export function spawnOrbs(state: GameState, events: GameEvent[], minCount = 0): void {
   const total = state.width * state.height;
-  const count = Math.max(ORB_MIN_PER_SPAWN, Math.round(total / ORB_SPAWN_DIVISOR));
+  const batch = Math.max(ORB_MIN_PER_SPAWN, Math.round(total / ORB_SPAWN_DIVISOR));
+  const count = Math.max(batch, minCount);
   const leader = territoryLeader(state);
 
   const empties: Vec2[] = [];

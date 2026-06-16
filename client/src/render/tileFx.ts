@@ -59,10 +59,21 @@ const SNOISE = /* glsl */ `
   }
 `;
 
+// Passes per-tile uv (for edge fades) AND the world XZ position (for noise sampling),
+// so a patch of connected tiles shares ONE continuous noise field instead of each tile
+// repeating the same 0..1 pattern. World units are 1 per tile, so noise scales read the
+// same as the old per-tile ones while flowing seamlessly across neighbours.
+// vWorldY carries the world-space Y so side-face shaders can drive scanlines in world
+// units (constant physical size regardless of tile height).
 const UV_VERT = /* glsl */ `
   varying vec2 vUv;
+  varying vec2 vWorld;
+  varying float vWorldY;
   void main(){
     vUv = uv;
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorld = wp.xz;
+    vWorldY = wp.y;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
   }
 `;
@@ -72,13 +83,16 @@ const UV_VERT = /* glsl */ `
 // white-hot gradient; ridged noise carves pulsing cracks; the whole thing breathes.
 const LAVA_FRAG = /* glsl */ `
   uniform float uTime;
+  uniform float uForm;   // 0 = freshly-erupted crust, 1 = fully-formed molten flow
   varying vec2 vUv;
+  varying vec2 vWorld;
   ${SNOISE}
   void main(){
     float t = uTime * 0.55;
+    vec2 P = vWorld; // world-space: one continuous flow across all connected lava tiles
     // Flowing molten base — two octaves drifting in different directions.
-    float n1 = snoise(vec3(vUv * 3.0,            t * 0.35));
-    float n2 = snoise(vec3(vUv * 6.4 - 11.0,    -t * 0.55));
+    float n1 = snoise(vec3(P * 3.0,            t * 0.35));
+    float n2 = snoise(vec3(P * 6.4 - 11.0,    -t * 0.55));
     float heat = clamp((n1 * 0.6 + n2 * 0.4) * 0.5 + 0.5, 0.0, 1.0);
 
     vec3 crust = vec3(0.22, 0.02, 0.0);
@@ -88,13 +102,20 @@ const LAVA_FRAG = /* glsl */ `
     col = mix(col, hot, smoothstep(0.62, 0.96, heat));
 
     // Glowing cracks — ridged noise, advected by the flow, pulsing over time.
-    float ridge = 1.0 - abs(snoise(vec3(vUv * 4.2 + heat * 0.4, t * 0.25)));
+    float ridge = 1.0 - abs(snoise(vec3(P * 4.2 + heat * 0.4, t * 0.25)));
     ridge = pow(clamp(ridge, 0.0, 1.0), 6.0);
     float pulse = 0.55 + 0.45 * sin(t * 3.1 + heat * 7.0);
     col += hot * ridge * pulse * 1.6;
 
     // Slow whole-surface "breathing".
     col *= 0.82 + 0.18 * sin(uTime * 1.3);
+
+    // uForm seamlessly grows the molten look out of a dark crust: while forming, the
+    // crust dominates and only the brightest cracks bleed through, so the hand-off from
+    // the heating tile into the live shader has no hard pop.
+    float form = clamp(uForm, 0.0, 1.0);
+    vec3 darkCrust = vec3(0.10, 0.012, 0.0);
+    col = mix(mix(darkCrust, col, smoothstep(0.55, 1.0, heat)), col, form);
 
     // Melt the square plane into the tile edges so the grid seam doesn't cut it hard.
     vec2 e = smoothstep(0.0, 0.14, vUv) * smoothstep(0.0, 0.14, 1.0 - vUv);
@@ -111,11 +132,12 @@ const LAVA_FRAG = /* glsl */ `
 const HAZE_FRAG = /* glsl */ `
   uniform float uTime;
   varying vec2 vUv;
+  varying vec2 vWorld;
   ${SNOISE}
   void main(){
     float t = uTime * 0.9;
-    float w = snoise(vec3(vUv * 5.0, t)) * 0.5 + 0.5;
-    w *= snoise(vec3(vUv * 9.0 + 5.0, t * 1.3)) * 0.5 + 0.5;
+    float w = snoise(vec3(vWorld * 5.0, t)) * 0.5 + 0.5;
+    w *= snoise(vec3(vWorld * 9.0 + 5.0, t * 1.3)) * 0.5 + 0.5;
     vec2 e = smoothstep(0.0, 0.25, vUv) * smoothstep(0.0, 0.25, 1.0 - vUv);
     float a = w * e.x * e.y * 0.22;
     gl_FragColor = vec4(vec3(1.0, 0.45, 0.15) * a * 1.4, a);
@@ -146,30 +168,97 @@ const ABYSS_FRAG = /* glsl */ `
   }
 `;
 
-// ── Wall shimmer scanline ─────────────────────────────────────────────────────
-// Additive overlay on raised wall tops: a cool energised line scrolls across, with a
-// faint static micro-grid, so walls feel active/powered rather than inert clay.
+// ── Wall shimmer scanline (SIDE faces) ────────────────────────────────────────
+// Additive overlay on the VERTICAL side faces of raised tiles (top face stays clean).
+// The board camera is near top-down, so a plain side scanline reads almost edge-on;
+// to keep walls always legible we add (a) a BRIGHT glowing top-edge rim that traces the
+// wall's perimeter from above, and (b) a faint constant base glow so even a foreshortened
+// sliver shows the wall colour. vUv.y: 0 = floor, 1 = the top edge. World-aligned grid +
+// rim flicker keep adjacent walls connected.
 const WALL_FRAG = /* glsl */ `
   uniform float uTime;
   uniform vec3  uColor;
   varying vec2 vUv;
+  varying vec2 vWorld;
+  varying float vWorldY;
   void main(){
-    // A bright band sweeping along V, wrapping; plus a couple of fainter trailing lines.
-    float sweep = fract(vUv.y - uTime * 0.22);
-    float line = smoothstep(0.0, 0.05, sweep) * (1.0 - smoothstep(0.05, 0.13, sweep));
-    // A fainter trailing line for a "scanned" feel.
-    float sweep2 = fract(vUv.y - uTime * 0.22 + 0.5);
-    line += 0.4 * smoothstep(0.0, 0.04, sweep2) * (1.0 - smoothstep(0.04, 0.09, sweep2));
-    float micro = 0.06 * (0.5 + 0.5 * sin(vUv.x * 38.0)) * (0.5 + 0.5 * sin(vUv.y * 38.0));
-    vec2 e = smoothstep(0.0, 0.1, vUv) * smoothstep(0.0, 0.1, 1.0 - vUv);
-    float a = (line * 0.9 + micro) * e.x * e.y;
-    gl_FragColor = vec4(uColor * a * 2.2, a);
+    // Scanlines driven by WORLD Y so they are always the same physical size and connect
+    // seamlessly across neighbouring tiles regardless of individual tile height.
+    float sweep = fract(vWorldY * 2.2 - uTime * 0.16);
+    float line = smoothstep(0.0, 0.06, sweep) * (1.0 - smoothstep(0.06, 0.16, sweep));
+    float sweep2 = fract(vWorldY * 2.2 - uTime * 0.16 + 0.5);
+    line += 0.5 * smoothstep(0.0, 0.05, sweep2) * (1.0 - smoothstep(0.05, 0.11, sweep2));
+    // Glowing top-edge rim — the part that reads from the steep top-down camera.
+    // Narrowed to the top 20% of height so it's "not big" on tall walls, but a sharp
+    // topCap line right at vUv.y→1 ensures even a thin moat wall always shows an edge.
+    float rim = smoothstep(0.80, 1.0, vUv.y);
+    rim *= 0.88 + 0.12 * sin(uTime * 1.0 + (vWorld.x + vWorld.y) * 2.0);
+    float topCap = smoothstep(0.96, 1.0, vUv.y); // sharp bright cap at the very top
+    // Faint constant base glow + a world-aligned hairline grid (powered-panel feel).
+    float base = 0.1;
+    float micro = 0.07 * (0.5 + 0.5 * sin(vWorld.x * 25.0)) * (0.5 + 0.5 * sin(vWorld.y * 25.0));
+    // Fade only the LEFT/RIGHT edges (vUv.x) so neighbouring walls connect and the top
+    // rim stays lit; the bottom is occluded by neighbours anyway.
+    float fadeX = smoothstep(0.0, 0.06, vUv.x) * smoothstep(0.0, 0.06, 1.0 - vUv.x);
+    float a = (line * 0.6 + rim * 1.0 + topCap + micro + base) * fadeX;
+    gl_FragColor = vec4(uColor * a * 1.5, min(a, 0.9));
   }
 `;
 
-export function createLavaSurfaceMaterial(): THREE.ShaderMaterial {
+// ── Trench coolant pool ───────────────────────────────────────────────────────
+// The deepest tiles read as a recessed pool of cold energy "coolant" — the cool
+// counterpart to lava. A dark teal base with drifting caustic veins (ridged noise),
+// a faint lattice grid and a slow breathing shimmer. The brightest caustics push
+// past 1.0 so they bloom faintly, giving the pit some life instead of dead black.
+const TRENCH_FRAG = /* glsl */ `
+  uniform float uTime;
+  varying vec2 vUv;
+  varying vec2 vWorld;
+  ${SNOISE}
+  void main(){
+    float t = uTime * 0.22;
+    vec2 P = vWorld; // world-space so the pool reads as one connected body of coolant
+    // Caustic veins — light refracting through deep liquid, two drifting octaves.
+    float n1 = snoise(vec3(P * 3.4,        t));
+    float n2 = snoise(vec3(P * 7.2 + 4.0, -t * 1.3));
+    float caustic = 1.0 - abs(n1 * 0.6 + n2 * 0.4);
+    caustic = pow(clamp(caustic, 0.0, 1.0), 4.0);
+    float depth = 0.5 + 0.5 * snoise(vec3(P * 1.6, t * 0.5));
+
+    // Kept EXTREMELY dark — barely perceptible, just a hint of cold shimmer in the pit.
+    vec3 deep = vec3(0.006, 0.015, 0.026);
+    vec3 mid  = vec3(0.009, 0.032, 0.05);
+    vec3 glow = vec3(0.03,  0.11, 0.15);   // very dim cyan caustic
+    vec3 col = mix(deep, mid, depth);
+    col += glow * caustic * (0.5 + 0.5 * sin(t * 2.0 + depth * 6.0));
+
+    // Barely-there cool lattice (world-aligned so it tiles seamlessly).
+    float grid = smoothstep(0.95, 1.0, max(sin(P.x * 12.566), sin(P.y * 12.566)));
+    col += vec3(0.012, 0.04, 0.06) * grid * 0.18;
+
+    // Slow whole-surface breathing.
+    col *= 0.85 + 0.15 * sin(uTime * 0.9);
+
+    // Melt into the tile edges so the grid seam doesn't cut it hard.
+    vec2 e = smoothstep(0.0, 0.13, vUv) * smoothstep(0.0, 0.13, 1.0 - vUv);
+    col *= mix(0.5, 1.0, e.x * e.y);
+
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
+
+export function createTrenchPoolMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     uniforms: { uTime: { value: 0 } },
+    vertexShader: UV_VERT,
+    fragmentShader: TRENCH_FRAG,
+    depthWrite: true,
+  });
+}
+
+export function createLavaSurfaceMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    uniforms: { uTime: { value: 0 }, uForm: { value: 1 } },
     vertexShader: UV_VERT,
     fragmentShader: LAVA_FRAG,
     depthWrite: true,

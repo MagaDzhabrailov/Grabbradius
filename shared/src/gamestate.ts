@@ -186,11 +186,15 @@ function doActivate(
   const resolver = POWER_RESOLVERS[intent.power];
   if (!resolver) return { events, error: "That power isn't available yet" };
 
+  // Snapshot the orb count BEFORE the resolver wipes them, so Orbic Rehash can respawn
+  // at least as many as it cleared (refresh positions, don't shrink the pool).
+  const prevOrbCount = intent.power === PowerId.OrbicRehash ? Object.keys(state.orbs).length : 0;
+
   const error = resolver({ state, piece, target: intent.target, now, events });
   if (error) return { events, error };
 
   piece.powers.splice(slot, 1); // consume one instance
-  if (intent.power === PowerId.OrbicRehash) spawnOrbs(state, events); // respawn a fresh set
+  if (intent.power === PowerId.OrbicRehash) spawnOrbs(state, events, prevOrbCount); // respawn a fresh set
   events.push({ type: "powerActivated", pieceId: piece.id, power: intent.power, player: playerId });
   pushLog(state, "power", `${playerName(state, playerId)} activated ${def.name}`, playerId);
 
