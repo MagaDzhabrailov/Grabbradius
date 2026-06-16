@@ -89,6 +89,8 @@ const raiseLowerTile: PowerResolver = ({ state, piece, target, events }) => {
   if (delta !== 1 && delta !== -1) return "Choose raise or lower";
   const t = tileAt(state, piece.x, piece.y);
   if (t.kind === TileKind.Hole || t.kind === TileKind.Scorched) return "Can't change this tile";
+  if (delta === 1 && t.elevation >= ELEV_MAX) return "Already at maximum elevation";
+  if (delta === -1 && t.elevation <= ELEV_MIN) return "Already at minimum elevation";
   t.elevation = clampElevation(t.elevation + delta);
   events.push({ type: "tilesChanged", tiles: [{ x: piece.x, y: piece.y }] });
   return null;
@@ -274,7 +276,7 @@ const kamikaze: PowerResolver = ({ state, piece, target, events }) => {
 
 const lava: PowerResolver = ({ state, piece, target, events }) => {
   const { orientation } = target;
-  if (orientation !== "row" && orientation !== "column") return "Pick row or column";
+  if (orientation !== "row" && orientation !== "column" && orientation !== "radial") return "Pick row, column or radial";
   const expiry = state.ply + LAVA_TURNS + 1;
   const changed: { x: number; y: number }[] = [];
   for (const c of rcrTiles(state, piece, orientation, piece.flags.growLevel)) {
@@ -639,7 +641,7 @@ const SPLITS: SplitSpec[] = [
   { id: PowerId.Pilfer, name: "Pilfer", category: "Synergy", rarity: "uncommon", resolver: pilfer, orientations: O3, desc: (a) => `Steals all powers from enemies in the ${a}, leaving them empty.` },
   { id: PowerId.Scramble, name: "Scramble", category: "Mobility", rarity: "rare", resolver: scramble, orientations: O3, desc: (a) => `Randomly redistributes all pieces in the ${a}.` },
   { id: PowerId.FaultLine, name: "Fault Line", category: "Terrain", rarity: "uncommon", resolver: faultLine, orientations: O2, desc: (a) => `Forces the ${a} to the lowest elevation.` },
-  { id: PowerId.Lava, name: "Lava", category: "Combat", rarity: "rare", resolver: lava, orientations: O2, desc: (a) => `Turns the ${a} into lava — instant death to anything entering, for a few turns.` },
+  { id: PowerId.Lava, name: "Lava", category: "Combat", rarity: "rare", resolver: lava, orientations: O3, desc: (a) => `Turns the ${a} into lava — instant death to anything entering, for a few turns.` },
   { id: PowerId.Wall, name: "Wall", category: "Terrain", rarity: "common", resolver: wallTrench, orientations: O2, delta: 1, desc: (a) => `Snaps the entire ${a} to maximum height — impassable without Climb Tile.` },
   { id: PowerId.Trench, name: "Trench", category: "Terrain", rarity: "common", resolver: wallTrench, orientations: O2, delta: -1, desc: (a) => `Snaps the entire ${a} to minimum depth — impassable without Climb Tile.` },
 ];

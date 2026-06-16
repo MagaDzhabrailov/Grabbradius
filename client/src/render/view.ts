@@ -3,6 +3,7 @@ import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
+import { ShaderPass } from "three/addons/postprocessing/ShaderPass.js";
 import { GTAOPass } from "three/addons/postprocessing/GTAOPass.js";
 import { TileKind, ELEV_MIN } from "@quadradius/shared";
 import type { ClientGameState, ClientPiece, GameEvent } from "@quadradius/shared";
@@ -114,8 +115,12 @@ export class View {
   private camera: THREE.PerspectiveCamera;
   private composer: EffectComposer;
   private bloom: UnrealBloomPass;
+  private gradePass: ShaderPass; // final display-space colour grade (teal-orange split-tone)
   private gtaoEnabled = false; // heaviest pass — off until the quality-tier setting lands
   private gtao: GTAOPass | null = null;
+  // Rim lights stored so frame() can drift them almost-imperceptibly (highlights crawl).
+  private rimCyan: THREE.DirectionalLight;
+  private rimViolet: THREE.DirectionalLight;
   // Real-glass orbs (MeshPhysical transmission) — premium but heavier; persisted toggle.
   private orbRefractionEnabled = (() => {
     try { return localStorage.getItem("qr.orbRefraction") !== "0"; } catch { return true; }
@@ -145,12 +150,16 @@ export class View {
   private trenchPool = new Map<string, { mesh: THREE.Mesh; mat: THREE.ShaderMaterial }>(); // coolant pool on the deepest tiles
   private lavaCenters: { x: number; z: number; y: number }[] = []; // ember spawn anchors (rebuilt each sync)
   private holeCenters: { x: number; z: number }[] = [];            // falling-mote spawn anchors
+  private ashCenters:  { x: number; z: number; y: number }[] = []; // ash-wisp spawn anchors (scorched tiles)
   private embers: THREE.Points | null = null;   // shared rising-ember system over all lava tiles
   private emberVel = new Float32Array(0);
   private emberLife = new Float32Array(0);
   private holeMotes: THREE.Points | null = null; // shared particles falling into holes
   private holeMoteVel = new Float32Array(0);
   private holeMoteLife = new Float32Array(0);
+  private ashMotes: THREE.Points | null = null;  // shared gently-rising ash wisps over scorched tiles
+  private ashMoteVel = new Float32Array(0);
+  private ashMoteLife = new Float32Array(0);
   private highlightPool: THREE.Mesh[] = [];
   private selectionRing: THREE.Mesh;
   private hoverRing: THREE.Mesh;
@@ -248,13 +257,13 @@ export class View {
 
     // Hemisphere fill tinted with nebula tones — cool blue "sky" from above, deep
     // violet "ground" bounce from below — so shadow cores stay coloured, never black.
-    // (Most of the diffuse light is image-based via scene.environment.)
-    this.scene.add(new THREE.HemisphereLight(0x6a86b8, 0x1b1230, 0.85));
+    // Dialed down (0.85 → 0.55) so the key actually models the forms: a clear lit side
+    // and a shadowed side instead of the old flat, evenly-lit look.
+    this.scene.add(new THREE.HemisphereLight(0x6a86b8, 0x1b1230, 0.55));
 
-    // Key light — softened for the matte aesthetic: low-intensity, warm, just enough
-    // to model the clay forms and lay a soft grounding shadow (the hemisphere fill does
-    // most of the lighting now).
-    const key = new THREE.DirectionalLight(0xfff1dd, 1.0);
+    // Key light — pushed up (1.0 → 1.4) to win the key/fill ratio against the softened
+    // hemisphere, so forms have real lit/shadow contrast and lay a confident shadow.
+    const key = new THREE.DirectionalLight(0xfff1dd, 1.4);
     key.position.set(6, 18, 7);
     key.castShadow = true;
     key.shadow.mapSize.setScalar(2048);
@@ -271,12 +280,13 @@ export class View {
 
     // Dual rim lights raking from behind: cyan on one flank, violet on the other,
     // so the glass cube edges catch coloured highlights against the dark backdrop.
-    const rimCyan = new THREE.DirectionalLight(0x3fe6ff, 0.5);
-    rimCyan.position.set(-12, 5, -11);
-    this.scene.add(rimCyan);
-    const rimViolet = new THREE.DirectionalLight(0x9d6bff, 0.4);
-    rimViolet.position.set(12, 4, -12);
-    this.scene.add(rimViolet);
+    // Stored as fields so frame() can drift them — highlights crawl, scene never freezes.
+    this.rimCyan = new THREE.DirectionalLight(0x3fe6ff, 0.5);
+    this.rimCyan.position.set(-12, 5, -11);
+    this.scene.add(this.rimCyan);
+    this.rimViolet = new THREE.DirectionalLight(0x9d6bff, 0.4);
+    this.rimViolet.position.set(12, 4, -12);
+    this.scene.add(this.rimViolet);
 
     this.scene.add(this.boardGroup);
 
@@ -342,6 +352,42 @@ export class View {
 
     // OutputPass applies tone mapping + sRGB → LDR.
     this.composer.addPass(new OutputPass());
+
+    // Cinematic colour grade — runs LAST, in display space (after tone-map + sRGB), so
+    // it behaves like a film LUT. A gentle teal-orange split-tone: cool the shadows, warm
+    // the highlights, nudge saturation. This is the "directed palette" pass — deliberately
+    // subtle (no grain/CA, those read as buzz). Tune lift/gain/sat to taste.
+    const ColorGradeShader = {
+      uniforms: {
+        tDiffuse: { value: null },
+        lift: { value: new THREE.Vector3(0.0, 0.010, 0.026) }, // cool tint pushed into shadows
+        gain: { value: new THREE.Vector3(1.05, 1.0, 0.95) },   // warm highlights, cooled blue
+        sat: { value: 1.1 },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform sampler2D tDiffuse;
+        uniform vec3 lift;
+        uniform vec3 gain;
+        uniform float sat;
+        varying vec2 vUv;
+        void main() {
+          vec3 c = texture2D(tDiffuse, vUv).rgb;
+          c = c * gain + lift * (1.0 - c);              // warm highs, cool shadows
+          float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+          c = mix(vec3(l), c, sat);                     // gentle saturation lift
+          gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+        }
+      `,
+    };
+    this.gradePass = new ShaderPass(ColorGradeShader);
+    this.composer.addPass(this.gradePass);
 
     window.addEventListener("resize", () => this.resize());
     new ResizeObserver(() => this.resize()).observe(container);
@@ -557,6 +603,7 @@ export class View {
     const seenTrench = new Set<string>();
     this.lavaCenters = [];
     this.holeCenters = [];
+    this.ashCenters  = [];
 
     for (const mesh of this.tileMeshes) {
       const { x, y } = mesh.userData as { x: number; y: number };
@@ -593,6 +640,7 @@ export class View {
         }
         mesh.scale.y = SLAB + tile.elevation * ELEV_STEP;
         mesh.position.y = 0;
+        this.ashCenters.push({ x: this.worldX(x), z: this.worldZ(y), y: this.tileTopY(tile.elevation) });
       } else if (tile.kind === TileKind.Lava) {
         topMat.color.set(0xff5a2a);
         topStd?.emissive.set(0xff2200);
@@ -898,6 +946,7 @@ export class View {
     }
     this.updateEmbers(dt);
     this.updateHoleMotes(dt);
+    this.updateAshMotes(dt);
   }
 
   private static readonly EMBER_MAX = 1.7; // ember lifetime ceiling (s)
@@ -992,6 +1041,50 @@ export class View {
     }
     pa.needsUpdate = true; la.needsUpdate = true;
     this.holeMotes.visible = anyAlive;
+  }
+
+  /** Gentle ash wisps drifting upward from every steady-state scorched tile — shared recycled pool. */
+  private updateAshMotes(dt: number): void {
+    if (!this.ashMotes) {
+      const N = 48;
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(N * 3), 3));
+      geo.setAttribute("aLife", new THREE.BufferAttribute(new Float32Array(N), 1));
+      this.ashMoteVel = new Float32Array(N * 3);
+      this.ashMoteLife = new Float32Array(N);
+      // Warm grey ash — NormalBlending so they don't blow out against the dark board.
+      this.ashMotes = new THREE.Points(geo, createParticleMaterial(0x8a8070, 0.28));
+      this.ashMotes.frustumCulled = false;
+      this.ashMotes.renderOrder = 5;
+      this.scene.add(this.ashMotes);
+    }
+    const pa = this.ashMotes.geometry.attributes.position as THREE.BufferAttribute;
+    const la = this.ashMotes.geometry.attributes.aLife as THREE.BufferAttribute;
+    const pos = pa.array as Float32Array, lifeN = la.array as Float32Array;
+    const MAX = 5.5, centers = this.ashCenters;
+    let anyAlive = false;
+    for (let i = 0; i < this.ashMoteLife.length; i++) {
+      if (this.ashMoteLife[i] <= 0) {
+        if (centers.length === 0) { lifeN[i] = 0; continue; }
+        const c = centers[(Math.random() * centers.length) | 0];
+        pos[i * 3]     = c.x + (Math.random() - 0.5) * 0.7;
+        pos[i * 3 + 1] = c.y + 0.05 + Math.random() * 0.1;
+        pos[i * 3 + 2] = c.z + (Math.random() - 0.5) * 0.7;
+        this.ashMoteVel[i * 3]     = (Math.random() - 0.5) * 0.06;  // slow lateral drift
+        this.ashMoteVel[i * 3 + 1] = 0.08 + Math.random() * 0.10;   // very gentle rise
+        this.ashMoteVel[i * 3 + 2] = (Math.random() - 0.5) * 0.06;
+        this.ashMoteLife[i] = 2.5 + Math.random() * (MAX - 2.5);
+      } else {
+        this.ashMoteLife[i] -= dt;
+        pos[i * 3]     += this.ashMoteVel[i * 3]     * dt;
+        pos[i * 3 + 1] += this.ashMoteVel[i * 3 + 1] * dt;
+        pos[i * 3 + 2] += this.ashMoteVel[i * 3 + 2] * dt;
+      }
+      lifeN[i] = Math.max(0, Math.min(1, this.ashMoteLife[i] / MAX));
+      if (lifeN[i] > 0) anyAlive = true;
+    }
+    pa.needsUpdate = true; la.needsUpdate = true;
+    this.ashMotes.visible = anyAlive;
   }
 
   private colorOf(state: ClientGameState, owner: string): string {
@@ -1841,6 +1934,9 @@ export class View {
     }
     if (this.effects.length)
       this.effects = this.effects.filter((e) => { const a = e.update(dt); if (!a) e.dispose(); return a; });
+    // Almost-imperceptible rim-light drift so highlights crawl and the scene never freezes.
+    this.rimCyan.position.x = -12 + Math.sin(t * 0.07) * 2.5;
+    this.rimViolet.position.x = 12 + Math.cos(t * 0.05) * 2.5;
     this.composer.render();
   }
 
@@ -2757,6 +2853,7 @@ export class View {
     const pieceMeshes = this.pieceMeshes;
     const glowTex     = this.glowTex;
     const cinematicKilled = this.cinematicKilled; // local ref (effect callbacks rebind `this`)
+    const tileMeshesRef = this.tileMeshes;
 
     // Capture each piece's group so we can shake it
     const pvs     = pieces.map((p) => pieceMeshes.get(p.id) ?? null);
@@ -2788,6 +2885,63 @@ export class View {
       const pop = new THREE.Sprite(pMat);
       pop.scale.setScalar(0.1); pop.position.copy(basePos[i]); // exact piece centre, not tile origin
       scene.add(pop); pops.push(pop); popMats.push(pMat);
+    }
+
+    // === Acid crater overlays — irregular void holes burnt into the tile surface ===
+    const CRATER_VS = `varying vec2 vUv; void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}`;
+    const CRATER_FS = `
+      varying vec2 vUv;
+      uniform float uForm;
+      uniform float uSeed;
+      float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
+      float noise(vec2 p){
+        vec2 i=floor(p);vec2 f=fract(p);
+        f=f*f*(3.0-2.0*f);
+        return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);
+      }
+      void main(){
+        vec2 uv=vUv*2.0-1.0;
+        float dist=length(uv);
+        if(dist>1.06)discard;
+        float angle=atan(uv.y,uv.x);
+        float n1=noise(vec2(cos(angle)*2.9+uSeed,     sin(angle)*2.9+uSeed*0.8));
+        float n2=noise(vec2(cos(angle*2.3)*5.2+uSeed*0.6, sin(angle*2.1)*5.2));
+        float n3=noise(vec2(cos(angle*4.2)*8.6+uSeed*1.4, sin(angle*3.9)*8.6));
+        float n4=noise(vec2(cos(angle*7.1)*13.0,          sin(angle*6.8)*13.0+uSeed*2.1));
+        float edgeMod=0.50+0.23*n1+0.14*n2+0.09*n3+0.04*n4;
+        float craterR=uForm*edgeMod*0.93;
+        float edge=smoothstep(craterR+0.05,craterR-0.028,dist);
+        if(edge<0.004)discard;
+        float tC=clamp(dist/max(craterR,0.001),0.0,1.0);
+        vec3 col=mix(vec3(0.0),vec3(0.06,0.013,0.001),pow(tC,2.8));
+        float ring=smoothstep(craterR*0.70,craterR*0.83,dist)*smoothstep(craterR+0.012,craterR-0.018,dist);
+        col+=vec3(0.22,0.07,0.01)*ring*(1.0-uForm*0.4);
+        gl_FragColor=vec4(col,edge*0.97);
+      }
+    `;
+    type AcidTM = { topMat: THREE.MeshStandardMaterial };
+    const acidTileData  = pieces.map((pc) => {
+      const m = tileMeshesRef.find((tm) => { const ud = tm.userData as { x: number; y: number }; return ud.x === pc.x && ud.y === pc.y; });
+      return m ? m.userData as AcidTM : null;
+    });
+    const origTileColors = acidTileData.map((d) => d?.topMat?.color?.clone() ?? null);
+    const CHARRED_COL = new THREE.Color(0x080402);
+    const craterMeshes: THREE.Mesh[] = [];
+    const craterMats: THREE.ShaderMaterial[] = [];
+    for (let i = 0; i < pieces.length; i++) {
+      const pos = toWorld(pieces[i]); // y = tileTopY(elev) + 0.2
+      const geo = new THREE.PlaneGeometry(1.0, 1.0);
+      const mat = new THREE.ShaderMaterial({
+        uniforms: { uForm: { value: 0.0 }, uSeed: { value: Math.random() * 13.0 } },
+        vertexShader: CRATER_VS, fragmentShader: CRATER_FS,
+        transparent: true, depthWrite: false, side: THREE.DoubleSide,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.set(pos.x, pos.y - 0.2 + 0.016, pos.z);
+      mesh.renderOrder = 5;
+      scene.add(mesh);
+      craterMeshes.push(mesh); craterMats.push(mat);
     }
 
     let phase: "bubble" | "pop" = "bubble";
@@ -2859,7 +3013,13 @@ export class View {
           pops[i].scale.setScalar(fp * 5.2);
           popMats[i].opacity = fp * 0.92;
         }
-        if (p >= 1) { setTimeout(onComplete, 40); return false; } // snappier hand-off to the void
+        // Crater eats into the tile surface; top face chars dark as the hole grows
+        for (const mat of craterMats) mat.uniforms.uForm.value = Math.min(1.0, p / 0.42);
+        for (let i = 0; i < acidTileData.length; i++) {
+          const d = acidTileData[i]; if (!d?.topMat || !origTileColors[i]) continue;
+          d.topMat.color.lerpColors(origTileColors[i]!, CHARRED_COL, Math.min(1.0, p * 2.4));
+        }
+        if (p >= 1) { setTimeout(onComplete, 40); return false; }
         return true;
       },
       dispose() {
@@ -2876,6 +3036,12 @@ export class View {
         bubbles.forEach((bd) => { bd.mesh.geometry.dispose(); scene.remove(bd.mesh); bd.mat.dispose(); });
         pops.forEach((s) => scene.remove(s));
         popMats.forEach((m) => m.dispose());
+        craterMeshes.forEach((m) => { scene.remove(m); m.geometry.dispose(); });
+        craterMats.forEach((m) => m.dispose());
+        for (let i = 0; i < acidTileData.length; i++) {
+          const d = acidTileData[i];
+          if (d?.topMat && origTileColors[i]) d.topMat.color.copy(origTileColors[i]!);
+        }
       },
     });
   }
@@ -2992,6 +3158,20 @@ export class View {
       this.scene.add(s);
       smoke.push(s); smokeMat.push(m); smokeVX.push((Math.random() - 0.5) * 0.12); smokeVZ.push((Math.random() - 0.5) * 0.12); smokeSeed.push(Math.random() * 6.28);
     }
+    // Charred scorch decal — a dark ring that expands outward from the tile center
+    // as the lava dies, then fades. Sells the "surface just burned" moment.
+    const scorchDecalGeo = new THREE.PlaneGeometry(TILE * 1.35, TILE * 1.35);
+    scorchDecalGeo.rotateX(-Math.PI / 2);
+    const scorchDecalMat = new THREE.MeshBasicMaterial({
+      color: 0x0d0b09, transparent: true, opacity: 0, depthWrite: false,
+      blending: THREE.NormalBlending,
+    });
+    const scorchDecal = new THREE.Mesh(scorchDecalGeo, scorchDecalMat);
+    scorchDecal.position.set(wx, wy + 0.015, wz);
+    scorchDecal.scale.setScalar(0);
+    scorchDecal.renderOrder = 2;
+    this.scene.add(scorchDecal);
+
     const DUR = 3.0; let t = 0;
     this.effects.push({
       update: (dt) => {
@@ -3016,6 +3196,9 @@ export class View {
           s.scale.setScalar(0.3 + p * 0.9);
           smokeMat[i].opacity = Math.sin(Math.min(1, p * 1.1) * Math.PI) * 0.32;
         }
+        // Decal: expand in the first 25% then fade the rest.
+        scorchDecal.scale.setScalar(Math.min(1, p / 0.25));
+        scorchDecalMat.opacity = p < 0.25 ? p / 0.25 * 0.55 : Math.max(0, 0.55 * (1 - (p - 0.25) / 0.75));
         return p < 1;
       },
       dispose: () => {
@@ -3027,6 +3210,8 @@ export class View {
         if (ember) this.setHuskEmber(ember, 0);
         smoke.forEach((s) => this.scene.remove(s));
         smokeMat.forEach((m) => m.dispose());
+        this.scene.remove(scorchDecal);
+        scorchDecalGeo.dispose(); scorchDecalMat.dispose();
       },
     });
   }
@@ -3054,6 +3239,9 @@ export class View {
       .filter((m): m is THREE.Mesh => !!m);
     const origPos = shakeMeshes.map((m) => m.position.clone());
 
+    const showLavaFxFn = this.showLavaFx.bind(this);
+    const lavaPoolRef  = this.lavaPool;
+
     // Capture current tile material state so we can lerp smoothly to lava colors
     type TM = { topMat: any; sideMat: any };
     const tmData         = shakeMeshes.map((m) => m.userData as TM);
@@ -3074,7 +3262,8 @@ export class View {
       const elev = this.state?.tiles[lavaCaps[i].y * this.w + lavaCaps[i].x]?.elevation ?? 0;
       return new THREE.Vector3(this.worldX(lavaCaps[i].x), this.tileTopY(elev) + PIECE_LIFT, this.worldZ(lavaCaps[i].y));
     });
-    // Capture body materials + their colours so the piece can CHAR to black as it burns.
+    // Capture body materials + their colours so the piece heats orange then chars to black.
+    const ORANGE_COL = new THREE.Color(0xff5500);
     const BLACK = new THREE.Color(0x07060a);
     const capBodyMat  = capPVs.map((pv) => pv ? (pv.body.material as THREE.MeshStandardMaterial) : null);
     const capBodyOrig = capBodyMat.map((m) => m && m.color ? m.color.clone() : null);
@@ -3115,6 +3304,12 @@ export class View {
           if (sp >= 1) {
             phase = 1;
             for (let i = 0; i < shakeMeshes.length; i++) shakeMeshes[i].position.copy(origPos[i]);
+            // Start lava FX shader (caustics + heat haze) now so it ramps up with the animation.
+            for (const lt of lavaTiles) {
+              showLavaFxFn(lt.x, lt.y);
+              const fe = lavaPoolRef.get(lt.x + "," + lt.y);
+              if (fe) fe.form = 0;
+            }
             if (lavaCaps.length) onAudio("lava_consume");
           }
           return true;
@@ -3147,9 +3342,14 @@ export class View {
           pv.group.scale.setScalar(scale);
           pv.group.position.set(capInitPos[i].x, sinkY, capInitPos[i].z);
           pv.target.set(capInitPos[i].x, sinkY, capInitPos[i].z);
-          // Burn-off: body chars to black; the glow flares hot orange then dies out.
+          // Burn-off: body heats original → orange (first 35%) then chars orange → black.
           const bm = capBodyMat[i], bo = capBodyOrig[i];
-          if (bm && bo) bm.color.copy(bo).lerp(BLACK, Math.min(1, sinkP * 1.25));
+          if (bm && bo) {
+            const orangeP = Math.min(1, sinkP / 0.35);
+            const blackP  = Math.max(0, (sinkP - 0.35) / 0.65);
+            if (blackP > 0) bm.color.lerpColors(ORANGE_COL, BLACK, Math.min(1, blackP * 1.3));
+            else            bm.color.lerpColors(bo, ORANGE_COL, orangeP);
+          }
           const flare = Math.sin(Math.min(1, sinkP * 1.3) * Math.PI);
           pv.glowMat.emissive.setRGB(1.0, 0.35 * (1 - sinkP), 0.04 * (1 - sinkP));
           pv.glowMat.emissiveIntensity = Math.max(0, 0.85 + flare * 2.8) * (1 - sinkP * 0.9);
@@ -3680,6 +3880,14 @@ export class View {
     const pieceMeshes = this.pieceMeshes;
     const scene = this.scene;
 
+    const ORANGE_D = new THREE.Color(0xff5500);
+    const BLACK_D  = new THREE.Color(0x07060a);
+    const capBodyMats = caps.map((c) => {
+      const pv = pieceMeshes.get(c.id);
+      return pv ? (pv.body.material as THREE.MeshStandardMaterial) : null;
+    });
+    const capBodyOrigs = capBodyMats.map((m) => m?.color.clone() ?? null);
+
     const flashes: THREE.Sprite[] = [];
     const flashMats: THREE.SpriteMaterial[] = [];
     for (const c of caps) {
@@ -3699,13 +3907,15 @@ export class View {
         t += dt;
         if (phase === 0) {
           const hp = Math.min(t / HEAT, 1);
-          for (const c of caps) {
-            const pv = pieceMeshes.get(c.id);
+          for (let i = 0; i < caps.length; i++) {
+            const pv = pieceMeshes.get(caps[i].id);
             if (!pv) continue;
             const heat = new THREE.Color(0xff8800).lerp(new THREE.Color(0xff1100), hp);
             pv.glowMat.color.copy(heat); pv.glowMat.emissive.copy(heat);
             pv.glowMat.emissiveIntensity = 1.5 + hp * 4;
             pv.group.scale.setScalar(1 + Math.sin(t * 28) * 0.035);
+            const bm = capBodyMats[i], bo = capBodyOrigs[i];
+            if (bm && bo) bm.color.lerpColors(bo, ORANGE_D, hp);
           }
           if (hp >= 1) { phase = 1; t = 0; }
           return true;
@@ -3718,6 +3928,8 @@ export class View {
           pv.glowMat.color.copy(bl); pv.glowMat.emissive.copy(bl);
           pv.glowMat.emissiveIntensity = Math.max(0, 2.5 - op * 3.5);
           pv.group.scale.setScalar(Math.max(0, 1 - op * 0.9));
+          const bm = capBodyMats[i];
+          if (bm) bm.color.lerpColors(ORANGE_D, BLACK_D, op);
           const fp = op < 0.45 ? op / 0.45 : Math.max(0, 1 - (op - 0.45) / 0.55);
           flashMats[i].opacity = fp * 0.9; flashes[i].scale.setScalar(fp * 3);
           if (op >= 1) pv.group.visible = false;
@@ -4065,6 +4277,9 @@ export class View {
     const pieceMeshes = this.pieceMeshes;
     const boardW      = this.w, boardH = this.h;
     const CYAN = 0x6fd6ff;
+    // For radial, rings should only expand to the edge of the AOE, not the full board.
+    // TILE = 1.0, chebyshev radius = 1 + growLevel.
+    const radialAoeExt = orient === "radial" ? (1 + (caster.flags?.growLevel ?? 0) + 0.65) : 0;
 
     const casterElev = this.state?.tiles[caster.y * this.w + caster.x]?.elevation ?? 0;
     const cx = this.worldX(caster.x), cz = this.worldZ(caster.y);
@@ -4129,9 +4344,16 @@ export class View {
     const ringMats: THREE.MeshBasicMaterial[] = [];
     let coreBeam: THREE.Line | null = null;
     let coreBeamMat: THREE.LineBasicMaterial | null = null;
+    let radialDisc: THREE.Mesh | null = null;
+    let radialDiscMat: THREE.MeshBasicMaterial | null = null;
     if (orient === "radial") {
-      for (let k = 0; k < 2; k++) {
-        const geo = new THREE.TorusGeometry(0.3, 0.06, 8, 56); geos.push(geo);
+      const discGeo = new THREE.CircleGeometry(0.5, 48); geos.push(discGeo);
+      radialDiscMat = new THREE.MeshBasicMaterial({ color: CYAN, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide }); mats.push(radialDiscMat);
+      radialDisc = track(new THREE.Mesh(discGeo, radialDiscMat));
+      (radialDisc as THREE.Mesh).rotation.x = -Math.PI / 2;
+      (radialDisc as THREE.Mesh).position.set(cx, cy - 0.06, cz);
+      for (let k = 0; k < 3; k++) {
+        const geo = new THREE.TorusGeometry(0.3, 0.022, 8, 64); geos.push(geo);
         const mat = new THREE.MeshBasicMaterial({ color: CYAN, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }); mats.push(mat);
         const ring = track(new THREE.Mesh(geo, mat)); ring.rotation.x = Math.PI / 2; ring.position.set(cx, cy - 0.05, cz);
         rings.push(ring); ringMats.push(mat);
@@ -4159,12 +4381,18 @@ export class View {
 
         // Orientation layer.
         if (orient === "radial") {
-          const maxExt = Math.sqrt(boardW * boardW + boardH * boardH) * 0.55;
+          if (radialDisc && radialDiscMat) {
+            const dp = Math.min(Math.max(0, (t - CHARGE) / (SPREAD + 0.2)), 1);
+            // disc radius at ep=1: scale * 0.5 geo radius = radialAoeExt world units
+            (radialDisc as THREE.Mesh).scale.setScalar(1 + dp * radialAoeExt * 2);
+            radialDiscMat.opacity = dp > 0 ? 0.28 * (1 - dp * dp) : 0;
+          }
           rings.forEach((ring, k) => {
-            const rp = Math.min(Math.max(0, (t - CHARGE - k * 0.12) / (SPREAD + 0.2)), 1);
+            const rp = Math.min(Math.max(0, (t - CHARGE - k * 0.10) / (SPREAD + 0.2)), 1);
             const ep = 1 - Math.pow(1 - rp, 2);
-            ring.scale.setScalar(1 + ep * maxExt * 2);
-            ringMats[k].opacity = rp > 0 ? 0.85 * (1 - rp) : 0;
+            // ring radius at ep=1: scale * 0.3 geo radius = radialAoeExt world units
+            ring.scale.setScalar(1 + ep * (radialAoeExt / 0.3));
+            ringMats[k].opacity = rp > 0 ? 1.0 * (1 - rp * rp) : 0;
           });
         } else if (coreBeamMat) {
           if (t < CHARGE) coreBeamMat.opacity = (t / CHARGE) * 0.9;
@@ -4204,6 +4432,7 @@ export class View {
         scene.remove(core);
         rings.forEach((r) => scene.remove(r));
         if (coreBeam) scene.remove(coreBeam);
+        if (radialDisc) scene.remove(radialDisc);
       },
     });
   }

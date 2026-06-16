@@ -52,10 +52,15 @@ rough effort tag (🟢 small / 🟡 medium / 🔴 big). Sprints are roughly 1–
   first — it gates everything heavy.* (VISUALS §11.1)
 - 🟡 **Pick the art direction + limit the palette** (VISUALS §9, PIECES §8). Neon Holo:
   brighter emissive seams, kill remaining matte, team-colour-only saturation.
-- 🟡 **Color-grade LUT pass** (`LUTPass`) — one cinematic palette; the "why does AAA look
-  graded" secret sauce. (VISUALS §2)
-- 🟡 **Scorched terrain polish** — completes the lava/hole/scorched trio: glow-then-cool on
-  fresh scorch + drifting ash wisps + a spreading scorch decal. (VISUALS §4)
+- ~~🟡 **Color-grade LUT pass** (`LUTPass`) — one cinematic palette; the "why does AAA look
+  graded" secret sauce. (VISUALS §2)~~ **✅ shipped** — procedural display-space ShaderPass
+  (teal-orange split-tone: `lift/gain/sat` uniforms, no asset needed); also tightened
+  key/fill ratio (key 1.0→1.4, hemi 0.85→0.55) + slow rim-light drift so highlights crawl.
+- ~~🟡 **Scorched terrain polish** — completes the lava/hole/scorched trio: glow-then-cool on
+  fresh scorch + drifting ash wisps + a spreading scorch decal. (VISUALS §4)~~ **✅ shipped** —
+  persistent `ashMotes` particle pool (warm grey, rising, shared across all scorched tiles,
+  mirrors the ember/holeMote pattern); expanding charred decal ring added to `startScorchCooldown`
+  on the lava→ash transition.
 - 🟢 **Material upgrade** — piece body → `MeshPhysicalMaterial` clearcoat so highlights mill
   the metal; subtle tile roughness variation. (VISUALS §6, §11.7)
 
