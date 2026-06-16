@@ -18,6 +18,8 @@ import { LobbyUI } from "./ui/lobby";
 import { PowerPanel } from "./ui/powerpanel";
 import type { PowerActions } from "./ui/powercontrols";
 import { ResultsUI } from "./ui/results";
+import { Jukebox } from "./ui/jukebox";
+import { JUKEBOX_TRACKS } from "./jukebox/tracks";
 import { AudioManager } from "./audio/audio";
 import { clientLegalMoves } from "./input/rules";
 
@@ -33,8 +35,14 @@ class App {
   private lobby: LobbyUI;
   private panel: PowerPanel;
   private results: ResultsUI;
+  private jukebox: Jukebox;
   private audio = new AudioManager();
   private pingAt = 0;
+
+  // Jukebox (host-controlled in-game music) mirror of the server's authoritative state.
+  private jukeIndex = 0;
+  private jukePlaying = false;
+  private jukeLoadedUrl: string | null = null;
 
   private state: ClientGameState | null = null;
   private youId = "";
@@ -95,6 +103,11 @@ class App {
       clearPreview: () => this.recomputeHighlights(),
     };
     this.panel = new PowerPanel(ui, powerActions);
+    this.jukebox = new Jukebox(ui, {
+      onPrev: () => this.jukeboxSkip(-1),
+      onNext: () => this.jukeboxSkip(1),
+      onToggle: () => this.jukeboxToggle(),
+    });
 
     this.wireConnection();
     this.wirePointer();
@@ -210,6 +223,9 @@ class App {
       case "state":
         this.onState(m.state, m.events);
         break;
+      case "jukebox":
+        this.onJukebox(m.index, m.playing);
+        break;
       case "pong":
         this.hud.setLatency(Math.max(0, Date.now() - this.pingAt));
         break;
@@ -229,6 +245,8 @@ class App {
     this.audio.stopOutro();
     this.audio.stopIngameMusic(); // hard-stop the bed so it doesn't bleed into the lobby
     this.audio.fadePieceTheme();
+    this.jukebox.hide();
+    this.jukeLoadedUrl = null;
     location.hash = "";
     this.results.hide();
     this.hud.clearBanner();
@@ -248,9 +266,11 @@ class App {
       this.inGame = true;
       this.lobby.hide();
       this.audio.fadeLobbyMusic();
-      this.audio.startIngameMusic();
+      // The in-game bed is now driven by the jukebox: the server sends a "jukebox"
+      // message right after this first state, which starts track 0 (see onJukebox).
       this.hud.show();
       this.panel.show();
+      this.jukebox.show();
       this.state = state;
       this.applyViewUpdate(state, events, prevTurn, false);
       return;
@@ -302,6 +322,7 @@ class App {
     this.view.setState(state);
     this.hud.update(state);
     this.panel.update(state, this.selectedId);
+    this.jukebox.setHost(this.isHost()); // only the host gets transport controls
 
     // Shared spotlight: prefer the server-broadcast selection (visible to all players)
     // so every observer sees the same spinning ring. Fall back to local selection when
@@ -403,6 +424,50 @@ class App {
       this.audio.play("turn");
       this.hud.flashYourTurn();
     }
+  }
+
+  // --- jukebox (host-controlled in-game music) ----------------------------
+  private isHost(): boolean {
+    return !!this.state && this.state.hostId === this.youId;
+  }
+
+  /** Host: advance/rewind the playlist (wraps). Server validates host + relays to all. */
+  private jukeboxSkip(dir: number): void {
+    if (!this.isHost()) return;
+    const n = JUKEBOX_TRACKS.length;
+    if (!n) return;
+    const index = (((this.jukeIndex + dir) % n) + n) % n;
+    this.conn.send({ type: "jukebox", index, playing: true });
+  }
+
+  /** Host: play/pause the current track for everyone. */
+  private jukeboxToggle(): void {
+    if (!this.isHost()) return;
+    this.conn.send({ type: "jukebox", index: this.jukeIndex, playing: !this.jukePlaying });
+  }
+
+  /** Authoritative jukebox state from the server — mirror it into the bed + the UI.
+   *  A genuine track change (different URL) (re)starts playback and pops the card;
+   *  a same-track message just resumes/pauses. */
+  private onJukebox(index: number, playing: boolean): void {
+    const n = JUKEBOX_TRACKS.length;
+    const idx = n ? (((index % n) + n) % n) : 0;
+    const track = JUKEBOX_TRACKS[idx] ?? null;
+    this.jukeIndex = idx;
+    this.jukePlaying = playing;
+
+    if (playing && track) {
+      if (this.jukeLoadedUrl !== track.url) {
+        this.audio.playJukeboxTrack(track.url);
+        this.jukeLoadedUrl = track.url;
+        this.jukebox.announce(track); // "Now Playing" card slides up for a few seconds
+      } else {
+        this.audio.resumeJukebox();
+      }
+    } else if (!playing) {
+      this.audio.pauseJukebox();
+    }
+    this.jukebox.update(track, idx, n, playing);
   }
 
   // --- interaction --------------------------------------------------------

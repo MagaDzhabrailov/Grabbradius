@@ -45,6 +45,12 @@ export class Room {
   private startedAt = 0;
   private rematchVotes = new Set<string>();
 
+  // Host-controlled in-game jukebox. The track LIST lives client-side (assets); the
+  // server is only authoritative about which index is selected + whether it's playing,
+  // and relays the host's choice to everyone. `nonce` bumps on every change so clients
+  // can tell a fresh "play this track now" apart from a mere play/pause toggle.
+  private jukebox = { index: 0, playing: false, nonce: 0 };
+
   constructor(code: string, playerCount: number) {
     this.code = code;
     this.playerCount = playerCount;
@@ -100,6 +106,7 @@ export class Room {
     this.beginGame(seats);
     this.broadcastLobby();
     this.broadcastState([]);
+    this.broadcastJukebox(); // start the in-game bed at track 0
     this.syncClock();
     return null;
   }
@@ -114,6 +121,30 @@ export class Room {
     this.rematchVotes.clear();
     this.stats.clear();
     for (const m of seats) this.stats.set(m.id, { captures: 0, orbs: 0, powers: 0, lost: 0 });
+    // Kick the in-game bed off at the first track each fresh match (clients fall back to
+    // a default playlist if the host hasn't added their own). The host can skip from here.
+    this.jukebox = { index: 0, playing: true, nonce: this.jukebox.nonce + 1 };
+  }
+
+  // --- jukebox (host-controlled in-game music) ----------------------------
+  /** Host picks a track / toggles playback. Index bounds are resolved client-side
+   *  (only the client knows how many tracks exist), so we just store + relay. */
+  setJukebox(requesterId: string, index: number, playing: boolean): void {
+    if (requesterId !== this.hostId) return; // only the host drives the music
+    const idx = Math.max(0, Math.floor(Number(index) || 0));
+    this.jukebox = { index: idx, playing: !!playing, nonce: this.jukebox.nonce + 1 };
+    this.broadcastJukebox();
+  }
+
+  broadcastJukebox(): void {
+    const { index, playing, nonce } = this.jukebox;
+    for (const m of this.members.values()) send(m.ws, { type: "jukebox", index, playing, nonce });
+  }
+
+  /** Sync one socket (a rejoiner) to the current track. */
+  sendJukebox(ws: WebSocket): void {
+    const { index, playing, nonce } = this.jukebox;
+    send(ws, { type: "jukebox", index, playing, nonce });
   }
 
   // --- host controls ------------------------------------------------------
@@ -149,6 +180,7 @@ export class Room {
     if (connected.length >= MIN_PLAYERS && connected.every((m) => this.rematchVotes.has(m.id))) {
       this.beginGame(connected);
       this.broadcastState([]);
+      this.broadcastJukebox(); // fresh match → restart the bed at track 0
       this.syncClock();
     }
   }
@@ -303,7 +335,7 @@ export class Room {
     const rematchReady = [...this.rematchVotes];
     for (const m of this.members.values()) {
       if (!m.ws) continue;
-      send(m.ws, { type: "state", state: buildClientState(this.game, m.id, { summary, rematchReady }), events });
+      send(m.ws, { type: "state", state: buildClientState(this.game, m.id, { summary, rematchReady, hostId: this.hostId }), events });
     }
   }
 }

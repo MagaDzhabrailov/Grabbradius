@@ -66,6 +66,8 @@ export class Hub {
         });
       case "rematch":
         return this.withRoom(ctx, (room) => room.setRematch(ctx.playerId!, msg.vote));
+      case "jukebox":
+        return this.withRoom(ctx, (room) => room.setJukebox(ctx.playerId!, msg.index, msg.playing));
       case "intent":
         return this.withRoom(ctx, (room) => room.handleIntent(ctx.playerId!, msg.intent));
       case "debugGivePowers":
@@ -118,7 +120,7 @@ export class Hub {
     ctx.roomCode = room.code;
     ctx.playerId = m.id;
     send(ws, { type: "roomJoined", code: room.code, youId: m.id, token: m.token, lobby: room.lobbyView() });
-    if (room.game) room.broadcastState([]);
+    if (room.game) { room.broadcastState([]); room.sendJukebox(ws); } // re-sync the current track
     else room.broadcastLobby();
   }
 }

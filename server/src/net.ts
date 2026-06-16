@@ -14,6 +14,7 @@ import type {
 export interface StateExtras {
   summary?: MatchSummary | null;
   rematchReady?: string[];
+  hostId?: string;
 }
 
 export function send(ws: WebSocket | null, msg: ServerMessage): void {
@@ -91,6 +92,7 @@ export function buildClientState(game: GameState, recipientId: string, extras: S
     turnDeadline: game.turnDeadline,
     winner: game.winner,
     youId: recipientId,
+    hostId: extras.hostId ?? "",
     log: game.log,
     summary: extras.summary ?? null,
     rematchReady: extras.rematchReady ?? [],

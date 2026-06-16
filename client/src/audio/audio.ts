@@ -273,6 +273,40 @@ export class AudioManager {
     this.ingameAudio = null;
   }
 
+  // --- jukebox (host-driven in-game track) ----------------------------------
+  // The jukebox IS the in-game bed: it reuses the `ingameAudio` slot so all the
+  // existing ducking (Perfect-Piece theme, end-game outro) keeps working. The host
+  // picks the track; every client calls playJukeboxTrack with the same URL.
+
+  /** Swap the in-game bed to `url` and (re)start it from the top, fading in to the
+   *  bed level. The track loops until the host changes it. */
+  playJukeboxTrack(url: string): void {
+    if (!url) return;
+    if (this.ingameFade) { clearInterval(this.ingameFade); this.ingameFade = null; }
+    this.ingameAudio?.pause();
+    const a = new Audio(url);
+    a.loop = true;
+    a.volume = 0.001;
+    this.ingameAudio = a;
+    this.ingameTarget = this.ingameVolume;
+    void a.play().catch(() => {});
+    // If a Perfect-Piece theme currently owns the mix, stay ducked; otherwise swell in.
+    if (!this.bedsDucked) this.tweenIngame(this.ingameVolume, 1200);
+  }
+
+  /** Host hit pause — silence the bed without tearing it down. */
+  pauseJukebox(): void {
+    this.ingameAudio?.pause();
+  }
+
+  /** Host hit play — resume the current bed (no track change). */
+  resumeJukebox(): void {
+    const a = this.ingameAudio;
+    if (!a) return;
+    void a.play().catch(() => {});
+    if (!this.bedsDucked) this.tweenIngame(this.ingameTarget, 600);
+  }
+
   /** Endgame approaches: retire the in-game bed over `ms` so the outro can take over.
    *  The element stays attached + looping (just silent) so it can be brought back if the
    *  tension eases, a rematch starts, or a Perfect-Piece theme ducks then un-ducks it. */

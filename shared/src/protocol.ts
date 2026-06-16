@@ -101,6 +101,7 @@ export interface ClientGameState {
   turnDeadline: number | null;
   winner: string | null;
   youId: string;
+  hostId: string; // the room host — only they may drive the jukebox / start / kick
   log: LogEntry[];
   // Present once the game has ended (phase === "ended"):
   summary?: MatchSummary | null;
@@ -137,6 +138,7 @@ export type ClientMessage =
   | { type: "startGame" }
   | { type: "kickPlayer"; playerId: string } // host removes a member from the lobby
   | { type: "rematch"; vote: boolean }       // vote (or un-vote) to replay after a game ends
+  | { type: "jukebox"; index: number; playing: boolean } // host-only in-game music control
   | { type: "intent"; intent: Intent }
   | { type: "debugGivePowers" }
   | { type: "debugGivePower"; powerId: string; pieceId?: string }
@@ -148,5 +150,6 @@ export type ServerMessage =
   | { type: "roomJoined"; code: string; youId: string; token: string; lobby: LobbyView }
   | { type: "lobby"; lobby: LobbyView }
   | { type: "state"; state: ClientGameState; events: GameEvent[] }
+  | { type: "jukebox"; index: number; playing: boolean; nonce: number } // current in-game track
   | { type: "kicked" } // you were removed from the room by the host
   | { type: "pong" };
