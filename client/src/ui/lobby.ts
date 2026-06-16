@@ -1,9 +1,11 @@
-import { BOARD_SPECS, MAX_PLAYERS, MIN_PLAYERS } from "@quadradius/shared";
+import { DEFAULT_MAP_ID, MAP_BY_ID, MIN_PLAYERS, PLAYER_COUNTS, resolveBoard } from "@quadradius/shared";
 import type { LobbyView } from "@quadradius/shared";
 import { avatar, clear, h } from "./dom";
+import { MapBrowser } from "./mapbrowser";
+import { mapThumbSvg } from "./mapthumb";
 
 export interface LobbyCallbacks {
-  onCreate: (name: string, playerCount: number) => void;
+  onCreate: (name: string, mapId: string, playerCount: number) => void;
   onJoin: (code: string, name: string) => void;
   onReady: (ready: boolean) => void;
   onStart: () => void;
@@ -31,10 +33,18 @@ export class LobbyUI {
   private roomDyn: RoomDyn | null = null;
   private myReady = false;
 
+  // New-game selection (player count + map), chosen on the entry screen.
+  private mapBrowser: MapBrowser;
+  private createMapId = DEFAULT_MAP_ID;
+  private createCount = MIN_PLAYERS;
+  // Patchable bits of the New-game card (count pills + map summary tile).
+  private newGame: { segBtns: Map<number, HTMLElement>; summary: HTMLElement } | null = null;
+
   constructor(parent: HTMLElement, cb: LobbyCallbacks) {
     this.cb = cb;
     this.root = h("div", { class: "lobby panel" });
     parent.append(this.root);
+    this.mapBrowser = new MapBrowser(parent);
   }
 
   private savedName(): string {
@@ -45,26 +55,29 @@ export class LobbyUI {
     this.root.style.display = "";
     this.roomSig = "";        // returning to entry invalidates any built room
     this.roomDyn = null;
+    this.mapBrowser.close();
     clear(this.root);
+
     const name = h("input", { class: "field", placeholder: "Your name", value: this.savedName(), maxlength: "16" }) as HTMLInputElement;
-    const count = h("select", { class: "field" }) as HTMLSelectElement;
-    for (let n = MIN_PLAYERS; n <= MAX_PLAYERS; n++) count.append(h("option", { value: n }, [`${n} players`]));
     const code = h("input", { class: "field", placeholder: "Room code", value: prefillCode, maxlength: "4" }) as HTMLInputElement;
 
-    // Live board preview for the chosen player count.
-    const spec = h("p", { class: "specline" });
-    const refreshSpec = () => {
-      const s = BOARD_SPECS[Number(count.value)];
-      spec.textContent = s ? `${s.width}×${s.height} board · ${s.piecesPerPlayer} pieces each` : "";
-    };
-    count.addEventListener("change", refreshSpec);
-    refreshSpec();
+    // Player-count segmented control.
+    const seg = h("div", { class: "segmented" });
+    const segBtns = new Map<number, HTMLElement>();
+    for (const n of PLAYER_COUNTS) {
+      const b = h("button", { type: "button", class: "seg", onclick: () => this.pickCount(n) }, [String(n)]);
+      segBtns.set(n, b);
+      seg.append(b);
+    }
+
+    // Selected-map summary tile → opens the map browser.
+    const summary = h("button", { type: "button", class: "map-summary", onclick: () => this.openMapBrowser() });
 
     const create = h("button", {
       class: "btn primary",
       onclick: () => {
         localStorage.setItem("qr.name", name.value.trim());
-        this.cb.onCreate(name.value.trim() || "Player", Number(count.value));
+        this.cb.onCreate(name.value.trim() || "Player", this.createMapId, this.createCount);
       },
     }, ["Create game"]);
     const join = h("button", {
@@ -75,16 +88,59 @@ export class LobbyUI {
       },
     }, ["Join game"]);
 
+    this.newGame = { segBtns, summary };
+    this.refreshNewGame();
+
     this.root.append(
       h("h1", { class: "logo" }, ["GRABBRADIUS"]),
       h("p", { class: "tagline" }, ["It's finally here."]),
       h("div", { class: "form" }, [
         h("label", {}, ["Name", name]),
-        h("div", { class: "row2" }, [
-          h("label", {}, ["New game", count, spec, create]),
-          h("label", {}, ["Existing game", code, join]),
+        h("div", { class: "setup-card" }, [
+          h("div", { class: "setup-head" }, ["New game"]),
+          h("div", { class: "setup-field" }, [h("span", { class: "sf-lbl" }, ["Players"]), seg]),
+          summary,
+          create,
+        ]),
+        h("div", { class: "setup-card" }, [
+          h("div", { class: "setup-head" }, ["Existing game"]),
+          h("div", { class: "join-row" }, [code, join]),
         ]),
       ]),
+    );
+  }
+
+  /** Re-validate the count/map pair and patch the New-game card in place. */
+  private pickCount(n: number): void {
+    this.createCount = n;
+    const m = MAP_BY_ID[this.createMapId];
+    if (!m || m.comingSoon || !m.supportedCounts.includes(n)) this.createMapId = DEFAULT_MAP_ID;
+    this.refreshNewGame();
+  }
+
+  private openMapBrowser(): void {
+    this.mapBrowser.open(this.createMapId, this.createCount, (mapId, count) => {
+      this.createMapId = mapId;
+      this.createCount = count;
+      this.refreshNewGame();
+    });
+  }
+
+  private refreshNewGame(): void {
+    const ng = this.newGame;
+    if (!ng) return;
+    for (const [n, btn] of ng.segBtns) btn.classList.toggle("active", n === this.createCount);
+
+    const map = MAP_BY_ID[this.createMapId] ?? MAP_BY_ID[DEFAULT_MAP_ID];
+    const board = resolveBoard(this.createMapId, this.createCount);
+    clear(ng.summary);
+    ng.summary.append(
+      h("div", { class: "ms-thumb", html: mapThumbSvg(map, this.createCount) }),
+      h("div", { class: "ms-body" }, [
+        h("div", { class: "ms-name" }, [map.name]),
+        h("div", { class: "ms-sub" }, [`${board.width}×${board.height} board · ${board.piecesPerPlayer} pieces each`]),
+      ]),
+      h("span", { class: "ms-change" }, ["Change ▸"]),
     );
   }
 
@@ -108,7 +164,8 @@ export class LobbyUI {
   /** (Re)build the full room screen — only on structural changes. */
   private buildRoom(lobby: LobbyView, youId: string, isHost: boolean): void {
     clear(this.root);
-    const spec = BOARD_SPECS[lobby.playerCount];
+    const map = MAP_BY_ID[lobby.mapId] ?? MAP_BY_ID[DEFAULT_MAP_ID];
+    const board = resolveBoard(lobby.mapId, lobby.playerCount);
 
     // Room code with a one-tap copy-invite control.
     const copyBtn = h("button", { class: "copybtn", title: "Copy invite link" }, ["Copy"]);
@@ -158,7 +215,8 @@ export class LobbyUI {
       h("div", { class: "roomcode" }, ["Room code", h("b", {}, [lobby.code]), copyBtn]),
       h("div", { class: "lobbymeta" }, [
         meta,
-        spec ? h("span", { class: "specchip" }, [`${spec.width}×${spec.height}`]) : document.createTextNode(""),
+        h("span", { class: "specchip" }, [map.name]),
+        h("span", { class: "specchip" }, [`${board.width}×${board.height}`]),
       ]),
       h("div", { class: "readybar" }, [readyFill]),
       list,
@@ -203,5 +261,6 @@ export class LobbyUI {
 
   hide(): void {
     this.root.style.display = "none";
+    this.mapBrowser.close();
   }
 }

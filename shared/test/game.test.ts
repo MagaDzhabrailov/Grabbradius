@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   BOARD_SPECS,
+  GAME_MAPS,
+  MAP_BY_ID,
+  mapsForCount,
+  resolveBoard,
+  sanitizeSelection,
   GamePhase,
   MAX_GROW,
   POWER_RESOLVERS,
@@ -204,6 +209,29 @@ describe("game flow", () => {
     expect(blockOf("E").every((p) => p.x >= 11 && p.x <= 14 && p.y >= 13 && p.y <= 15)).toBe(true);
   });
 
+  it("builds the compact 10x10 / 5-player map with fewer pieces", () => {
+    const ids = ["A", "B", "C", "D", "E"];
+    const s = createGame(1, ids.map((id) => ({ id, name: id })), "compact", 5);
+    expect(s.width).toBe(10);
+    expect(s.height).toBe(10);
+    for (const id of ids) expect(countPieces(s, id)).toBe(6);
+    // Every starting piece sits inside the 10x10 board.
+    for (const p of Object.values(s.pieces)) {
+      expect(p.x).toBeGreaterThanOrEqual(0);
+      expect(p.x).toBeLessThan(10);
+      expect(p.y).toBeGreaterThanOrEqual(0);
+      expect(p.y).toBeLessThan(10);
+    }
+  });
+
+  it("resolves the Standard map per chosen player count", () => {
+    const ids = ["A", "B", "C"];
+    const s = createGame(1, ids.map((id) => ({ id, name: id })), "standard", 3);
+    expect(s.width).toBe(BOARD_SPECS[3].width);
+    expect(s.height).toBe(BOARD_SPECS[3].height);
+    for (const id of ids) expect(countPieces(s, id)).toBe(BOARD_SPECS[3].piecesPerPlayer);
+  });
+
   it("rejects out-of-turn actions and auto-ends the turn on a move", () => {
     const s = createGame(1, [{ id: "A", name: "A" }, { id: "B", name: "B" }]);
     const aPiece = Object.values(s.pieces).find((p) => p.owner === "A" && p.y === 1)!;
@@ -258,6 +286,39 @@ describe("game flow", () => {
     const res = applyIntent(s, "B", { type: "resign" }, 0); // B resigns on A's turn
     expect(res.error).toBeUndefined();
     expect(s.winner).toBe("A");
+  });
+});
+
+// --- map catalog -----------------------------------------------------------
+
+describe("map catalog", () => {
+  it("offers Standard at every count and Compact only at 5", () => {
+    const at5 = mapsForCount(5).map((m) => m.id);
+    expect(at5).toContain("standard");
+    expect(at5).toContain("compact");
+    const at2 = mapsForCount(2).map((m) => m.id);
+    expect(at2).toContain("standard");
+    expect(at2).not.toContain("compact"); // compact is 5-player only
+  });
+
+  it("resolveBoard falls back to the Standard board for an unknown map", () => {
+    const board = resolveBoard("nope-not-real", 4);
+    expect(board.width).toBe(BOARD_SPECS[4].width);
+    expect(board.height).toBe(BOARD_SPECS[4].height);
+  });
+
+  it("sanitizeSelection clamps invalid pairs to a startable map + count", () => {
+    // Compact can't host 3 players → count clamps into its supported set (5).
+    expect(sanitizeSelection("compact", 3)).toEqual({ mapId: "compact", count: 5 });
+    // Coming-soon / unknown maps fall back to Standard.
+    expect(sanitizeSelection("boss-core", 5).mapId).toBe("standard");
+    expect(sanitizeSelection("ghost", 4)).toEqual({ mapId: "standard", count: 4 });
+  });
+
+  it("marks placeholder maps as coming soon (not startable)", () => {
+    const boss = MAP_BY_ID["boss-core"];
+    expect(boss.comingSoon).toBe(true);
+    expect(GAME_MAPS.some((m) => m.category === "boss")).toBe(true);
   });
 });
 

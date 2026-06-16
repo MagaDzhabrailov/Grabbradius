@@ -122,7 +122,8 @@ export interface LobbyPlayer {
 }
 export interface LobbyView {
   code: string;
-  playerCount: number; // target number of players for this match
+  mapId: string;       // selected map (look up in GAME_MAPS for board/label)
+  playerCount: number; // target number of players for this match (from the map)
   phase: GamePhase;
   players: LobbyPlayer[];
 }
@@ -131,7 +132,7 @@ export interface LobbyView {
 // Messages.
 // ---------------------------------------------------------------------------
 export type ClientMessage =
-  | { type: "createRoom"; name: string; playerCount: number }
+  | { type: "createRoom"; name: string; mapId: string; playerCount: number }
   | { type: "joinRoom"; code: string; name: string }
   | { type: "rejoin"; code: string; token: string }
   | { type: "setReady"; ready: boolean }

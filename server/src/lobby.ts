@@ -2,7 +2,7 @@
 // client messages to the right room.
 
 import { WebSocket } from "ws";
-import { MAX_PLAYERS, MIN_PLAYERS, QUADRADIUS_VERSION } from "@quadradius/shared";
+import { QUADRADIUS_VERSION, sanitizeSelection } from "@quadradius/shared";
 import type { ClientMessage } from "@quadradius/shared";
 import { Room } from "./room";
 import { randomCode, send } from "./net";
@@ -43,7 +43,7 @@ export class Hub {
 
     switch (msg.type) {
       case "createRoom":
-        return this.createRoom(ws, ctx, msg.name, msg.playerCount);
+        return this.createRoom(ws, ctx, msg.name, msg.mapId, msg.playerCount);
       case "joinRoom":
         return this.joinRoom(ws, ctx, msg.code, msg.name);
       case "rejoin":
@@ -87,10 +87,11 @@ export class Hub {
     if (room) fn(room);
   }
 
-  private createRoom(ws: WebSocket, ctx: ClientCtx, name: string, playerCount: number): void {
+  private createRoom(ws: WebSocket, ctx: ClientCtx, name: string, mapId: string, playerCount: number): void {
     let code = randomCode();
     while (this.rooms.has(code)) code = randomCode();
-    const room = new Room(code, clampCount(playerCount));
+    const sel = sanitizeSelection(mapId, playerCount);
+    const room = new Room(code, sel.mapId, sel.count);
     this.rooms.set(code, room);
     const m = room.addMember(name, ws);
     ctx.roomCode = code;
@@ -123,9 +124,4 @@ export class Hub {
     if (room.game) { room.broadcastState([]); room.sendJukebox(ws); } // re-sync the current track
     else room.broadcastLobby();
   }
-}
-
-function clampCount(n: number): number {
-  const v = Math.floor(Number(n) || MIN_PLAYERS);
-  return Math.max(MIN_PLAYERS, Math.min(MAX_PLAYERS, v));
 }

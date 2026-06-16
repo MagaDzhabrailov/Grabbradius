@@ -29,7 +29,7 @@ describe("server hub", () => {
     hub.onConnect(guest as any);
     expect(host.lastOfType("hello")).toBeDefined();
 
-    msg(hub, host, { type: "createRoom", name: "Host", playerCount: 2 });
+    msg(hub, host, { type: "createRoom", name: "Host", mapId: "standard", playerCount: 2 });
     const joined = host.lastOfType("roomJoined")!;
     expect(joined.code).toHaveLength(4);
     const hostId = joined.youId;

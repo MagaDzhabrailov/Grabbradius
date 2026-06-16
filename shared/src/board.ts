@@ -1,8 +1,8 @@
 // Board construction, coordinate helpers, and starting-piece placement.
 
-import { BOARD_SPECS } from "./constants";
 import { TileKind, defaultFlags } from "./types";
 import type { GameState, Piece, Tile, Vec2 } from "./types";
+import type { MapBoard } from "./maps";
 
 export function idx(width: number, x: number, y: number): number {
   return y * width + x;
@@ -56,8 +56,8 @@ export function createTiles(width: number, height: number): Tile[] {
   return tiles;
 }
 
-type Edge = "bottom" | "top" | "left" | "right";
-interface Region {
+export type Edge = "bottom" | "top" | "left" | "right";
+export interface Region {
   edge: Edge;
   from: number; // fraction [0,1] along the edge axis
   to: number;
@@ -65,7 +65,8 @@ interface Region {
 
 // Each player gets a home region on a board edge. For 5–6 players the long
 // edges are split in half so per-player spacing stays comparable to 2P.
-const LAYOUTS: Record<number, Region[]> = {
+// Exported so the lobby map-thumbnail can preview generic-layout home zones.
+export const LAYOUTS: Record<number, Region[]> = {
   2: [region("bottom"), region("top")],
   3: [region("bottom"), region("top"), region("left")],
   4: [region("bottom"), region("top"), region("left"), region("right")],
@@ -108,36 +109,16 @@ function regionCandidates(width: number, height: number, r: Region): Vec2[] {
   return out;
 }
 
-// Explicit per-player blocks (inclusive x0..x1, y0..y1), 0-indexed. Used where a
-// generic edge layout would crowd players together. y=0 is the far/top edge.
-interface Block {
-  x0: number;
-  y0: number;
-  x1: number;
-  y1: number;
-}
-const BLOCK_LAYOUTS: Record<number, Block[]> = {
-  // 5 players on a 16x16 board (user-specified): top-center, left-center,
-  // right-center, bottom-left, bottom-right — compact 4x3 / 3x4 blocks of 12.
-  5: [
-    { x0: 6, y0: 0, x1: 9, y1: 2 }, // P1 top center   (Rows 1-3, Cols 7-10)
-    { x0: 0, y0: 6, x1: 2, y1: 9 }, // P2 left center  (Rows 7-10, Cols 1-3)
-    { x0: 13, y0: 6, x1: 15, y1: 9 }, // P3 right center (Rows 7-10, Cols 14-16)
-    { x0: 1, y0: 13, x1: 4, y1: 15 }, // P4 bottom left  (Rows 14-16, Cols 2-5)
-    { x0: 11, y0: 13, x1: 14, y1: 15 }, // P5 bottom right (Rows 14-16, Cols 12-15)
-  ],
-};
-
 /**
- * Places starting pieces for each player (seat order). Uses an explicit block
- * layout when defined for the player count, otherwise the generic edge regions.
- * Mutates `state.pieces` and `state.nextPieceId`.
+ * Places starting pieces for each player (seat order). Uses the board's explicit
+ * block layout when it has one, otherwise the generic edge regions sized by the
+ * board's piecesPerPlayer. Mutates `state.pieces` and `state.nextPieceId`.
  */
-export function placeStartingPieces(state: GameState, playerIds: string[]): void {
-  const blocks = BLOCK_LAYOUTS[playerIds.length];
-  if (blocks) {
+export function placeStartingPieces(state: GameState, playerIds: string[], board: MapBoard): void {
+  if (board.blocks) {
     playerIds.forEach((playerId, seat) => {
-      const b = blocks[seat];
+      const b = board.blocks![seat];
+      if (!b) return; // fewer seats than blocks: leave the unused home regions empty
       for (let y = b.y0; y <= b.y1; y++) {
         for (let x = b.x0; x <= b.x1; x++) {
           const id = "p" + state.nextPieceId++;
@@ -148,7 +129,6 @@ export function placeStartingPieces(state: GameState, playerIds: string[]): void
     return;
   }
 
-  const spec = BOARD_SPECS[playerIds.length];
   const layout = LAYOUTS[playerIds.length];
   const claimed = new Set<string>();
 
@@ -156,7 +136,7 @@ export function placeStartingPieces(state: GameState, playerIds: string[]): void
     const candidates = regionCandidates(state.width, state.height, layout[seat]);
     let placed = 0;
     for (const c of candidates) {
-      if (placed >= spec.piecesPerPlayer) break;
+      if (placed >= board.piecesPerPlayer) break;
       const key = c.x + "," + c.y;
       if (claimed.has(key)) continue;
       claimed.add(key);

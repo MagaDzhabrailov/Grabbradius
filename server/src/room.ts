@@ -33,6 +33,7 @@ export interface Member {
 
 export class Room {
   readonly code: string;
+  readonly mapId: string;
   playerCount: number;
   hostId = "";
   members = new Map<string, Member>();
@@ -51,8 +52,9 @@ export class Room {
   // can tell a fresh "play this track now" apart from a mere play/pause toggle.
   private jukebox = { index: 0, playing: false, nonce: 0 };
 
-  constructor(code: string, playerCount: number) {
+  constructor(code: string, mapId: string, playerCount: number) {
     this.code = code;
+    this.mapId = mapId;
     this.playerCount = playerCount;
   }
 
@@ -115,7 +117,7 @@ export class Room {
    *  by the initial start and by rematch restarts (each uses a fresh board seed). */
   private beginGame(seats: Member[]): void {
     this.seed = (Math.random() * 0x7fffffff) | 0;
-    this.game = createGame(this.seed, seats.map((m) => ({ id: m.id, name: m.name })));
+    this.game = createGame(this.seed, seats.map((m) => ({ id: m.id, name: m.name })), this.mapId, this.playerCount);
     this.game.turnDeadline = Date.now() + TURN_SECONDS * 1000;
     this.startedAt = Date.now();
     this.rematchVotes.clear();
@@ -196,6 +198,7 @@ export class Room {
     }));
     return {
       code: this.code,
+      mapId: this.mapId,
       playerCount: this.playerCount,
       phase: this.game ? this.game.phase : GamePhase.Lobby,
       players,

@@ -6,6 +6,7 @@ export * from "./constants";
 export * from "./rng";
 export * from "./types";
 export * from "./util";
+export * from "./maps";
 export * from "./board";
 export * from "./protocol";
 

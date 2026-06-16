@@ -148,9 +148,19 @@ and are easy to change:
 - `TURN_SECONDS` (default 45) — turn length.
 - `ORB_SPAWN_EVERY_ROUNDS` (default 3) and `ORB_SPAWN_DIVISOR` — orb cadence/amount.
 - `LAVA_TURNS` (default 3) — how long lava tiles stay lethal.
-- `BOARD_SPECS` — board size & pieces per player for 2–6 players. The 5‑player
-  board is a 16×16 grid with five spaced‑out 4×3 / 3×4 starting blocks (see
-  `BLOCK_LAYOUTS` in `shared/src/board.ts`).
+- `BOARD_SPECS` — the standard board size & pieces per player for 2–6 players.
+- Maps live in [`shared/src/maps.ts`](shared/src/maps.ts) (`GAME_MAPS`). A *map*
+  declares which player counts it supports (`supportedCounts`) and resolves a
+  board (`width`/`height`/`piecesPerPlayer` + optional starting `blocks`) for a
+  given count via `board(count)`. The host picks a player count **and** a map in
+  the lobby's map browser; the two are independent choices. Built‑in maps:
+  `standard` (2–6, the classic boards — the 5‑player one uses spaced 4×3 / 3×4
+  blocks of 12 on a 16×16 grid), `compact` (5 players, a tight 10×10 with 6
+  pieces each), and `boss-core` (a locked "coming soon" placeholder that proves
+  the special/boss path). Add new special/boss maps as additional `GAME_MAPS`
+  entries — the lobby's category tabs, player‑count filtering, and data‑driven
+  SVG thumbnails ([`client/src/ui/mapthumb.ts`](client/src/ui/mapthumb.ts)) pick
+  them up automatically.
 - `PLAYER_COLORS`, `RARITY_WEIGHTS`, elevation bounds, grow cap.
 
 ## Swapping sounds

@@ -2,7 +2,8 @@
 // applies one player action, returning the events it produced. The server is the
 // only caller that mutates real state with this.
 
-import { BOARD_SPECS, PLAYER_COLORS } from "./constants";
+import { PLAYER_COLORS } from "./constants";
+import { resolveBoard } from "./maps";
 import { createTiles, orbAt, pieceAt, placeStartingPieces } from "./board";
 import { GamePhase } from "./types";
 import type { GameState } from "./types";
@@ -27,15 +28,14 @@ export interface IntentResult {
   error?: string;
 }
 
-export function createGame(seed: number, seeds: PlayerSeed[]): GameState {
-  const spec = BOARD_SPECS[seeds.length];
-  if (!spec) throw new Error(`Unsupported player count: ${seeds.length}`);
+export function createGame(seed: number, seeds: PlayerSeed[], mapId?: string, playerCount?: number): GameState {
+  const board = resolveBoard(mapId, playerCount ?? seeds.length);
 
   const state: GameState = {
     phase: GamePhase.Playing,
-    width: spec.width,
-    height: spec.height,
-    tiles: createTiles(spec.width, spec.height),
+    width: board.width,
+    height: board.height,
+    tiles: createTiles(board.width, board.height),
     pieces: {},
     orbs: {},
     players: seeds.map((s, i) => ({
@@ -62,7 +62,7 @@ export function createGame(seed: number, seeds: PlayerSeed[]): GameState {
     log: [],
   };
 
-  placeStartingPieces(state, state.players.map((p) => p.id));
+  placeStartingPieces(state, state.players.map((p) => p.id), board);
   rebuildTurnOrder(state);
   pushLog(state, "system", "Game started");
   return state;

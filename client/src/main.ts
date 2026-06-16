@@ -76,7 +76,7 @@ class App {
     // Pickup / perfect-form stingers fired from inside the renderer's animations.
     this.view.onCue = (evt, info) => this.onSfx(evt, info);
     this.lobby = new LobbyUI(ui, {
-      onCreate: (name, count) => this.conn.send({ type: "createRoom", name, playerCount: count }),
+      onCreate: (name, mapId, playerCount) => this.conn.send({ type: "createRoom", name, mapId, playerCount }),
       onJoin: (code, name) => this.conn.send({ type: "joinRoom", code, name }),
       onReady: (ready) => this.conn.send({ type: "setReady", ready }),
       onStart: () => this.conn.send({ type: "startGame" }),

@@ -1,0 +1,152 @@
+// Selectable maps. A *map* is a single concept that declares which player counts
+// it supports and resolves a concrete board (size + pieces + starting blocks) for
+// a chosen count. The lobby lets the host pick a player count AND a map; the two
+// are independent choices, so one map (e.g. "Standard") covers 2–6 players rather
+// than appearing as five separate entries.
+//
+// Standard boards come straight from BOARD_SPECS so the classic game is unchanged.
+// Variant / special / boss maps are listed explicitly. Future "boss in the middle"
+// maps slot in as new GAME_MAPS entries — the UI (category tabs, count filtering,
+// data-driven thumbnails) scales automatically.
+
+import { BOARD_SPECS, MIN_PLAYERS, MAX_PLAYERS } from "./constants";
+
+/** Inclusive per-seat starting block (0-indexed). y=0 is the far/top edge. */
+export interface Block {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+/** A concrete board resolved for one specific player count. */
+export interface MapBoard {
+  width: number;
+  height: number;
+  piecesPerPlayer: number;
+  /** Explicit per-seat starting blocks; when omitted the generic edge layout
+   *  (LAYOUTS in board.ts) is used instead. */
+  blocks?: Block[];
+}
+
+export type MapCategory = "standard" | "special" | "boss";
+
+export interface GameMap {
+  id: string;             // stable, wire-safe identifier
+  name: string;           // shown on the card / summary
+  blurb: string;          // one-line description for the card
+  category: MapCategory;
+  supportedCounts: number[]; // player counts this map can be played at
+  comingSoon?: boolean;   // locked placeholder (renders a card, not startable)
+  /** Resolve the board for a chosen player count. */
+  board(count: number): MapBoard;
+}
+
+// The classic five-player arrangement on the 16×16 board: top-center, left-,
+// right-center, bottom-left, bottom-right — five spaced 4×3 / 3×4 blocks of 12.
+const STANDARD_5_BLOCKS: Block[] = [
+  { x0: 6, y0: 0, x1: 9, y1: 2 },     // P1 top center
+  { x0: 0, y0: 6, x1: 2, y1: 9 },     // P2 left center
+  { x0: 13, y0: 6, x1: 15, y1: 9 },   // P3 right center
+  { x0: 1, y0: 13, x1: 4, y1: 15 },   // P4 bottom left
+  { x0: 11, y0: 13, x1: 14, y1: 15 }, // P5 bottom right
+];
+
+// Compact five-player map: a tight 10×10 board with the same five-corner spread
+// but only 6 pieces each (3×2 / 2×3 blocks) so the smaller grid stays playable.
+const COMPACT_5_BLOCKS: Block[] = [
+  { x0: 3, y0: 0, x1: 5, y1: 1 }, // P1 top center
+  { x0: 0, y0: 4, x1: 1, y1: 6 }, // P2 left center
+  { x0: 8, y0: 4, x1: 9, y1: 6 }, // P3 right center
+  { x0: 1, y0: 8, x1: 3, y1: 9 }, // P4 bottom left
+  { x0: 6, y0: 8, x1: 8, y1: 9 }, // P5 bottom right
+];
+
+const STANDARD: GameMap = {
+  id: "standard",
+  name: "Standard",
+  blurb: "The classic board — scales to your group.",
+  category: "standard",
+  supportedCounts: [2, 3, 4, 5, 6],
+  board(count) {
+    const s = BOARD_SPECS[count] ?? BOARD_SPECS[MIN_PLAYERS];
+    return {
+      width: s.width,
+      height: s.height,
+      piecesPerPlayer: s.piecesPerPlayer,
+      blocks: count === 5 ? STANDARD_5_BLOCKS : undefined,
+    };
+  },
+};
+
+const COMPACT: GameMap = {
+  id: "compact",
+  name: "Compact Arena",
+  blurb: "A tight 10×10 skirmish with fewer pieces.",
+  category: "special",
+  supportedCounts: [5],
+  board() {
+    return { width: 10, height: 10, piecesPerPlayer: 6, blocks: COMPACT_5_BLOCKS };
+  },
+};
+
+// Locked placeholder that proves the boss/special path + the locked-card UI.
+// Not startable yet; its board() only backs the thumbnail preview.
+const BOSS_CORE: GameMap = {
+  id: "boss-core",
+  name: "The Core",
+  blurb: "A boss looms at the center. Coming soon.",
+  category: "boss",
+  supportedCounts: [4, 5, 6],
+  comingSoon: true,
+  board(count) {
+    return STANDARD.board(count);
+  },
+};
+
+/** All selectable maps, grouped by category for display. */
+export const GAME_MAPS: GameMap[] = [STANDARD, COMPACT, BOSS_CORE];
+
+export const MAP_BY_ID: Record<string, GameMap> = Object.fromEntries(GAME_MAPS.map((m) => [m.id, m]));
+
+export const DEFAULT_MAP_ID = STANDARD.id;
+
+/** Maps playable at a given player count (excludes those that don't support it). */
+export function mapsForCount(count: number): GameMap[] {
+  return GAME_MAPS.filter((m) => m.supportedCounts.includes(count));
+}
+
+/** Whether a map can actually start a match (exists + not a placeholder). */
+export function isStartableMap(map: GameMap | undefined): map is GameMap {
+  return !!map && !map.comingSoon;
+}
+
+/**
+ * Resolve a concrete board for play. Prefers a valid, startable map that supports
+ * the count; otherwise falls back to the Standard board for that count (this keeps
+ * the no-mapId path — e.g. tests — on the classic boards).
+ */
+export function resolveBoard(mapId: string | undefined, count: number): MapBoard {
+  const m = mapId ? MAP_BY_ID[mapId] : undefined;
+  if (isStartableMap(m) && m.supportedCounts.includes(count)) return m.board(count);
+  return STANDARD.board(count);
+}
+
+/**
+ * Sanitize a host's (mapId, count) selection to a valid, startable pair. Used by
+ * the server when a room is created. Falls back to Standard and clamps the count
+ * into the chosen map's supported set.
+ */
+export function sanitizeSelection(mapId: string | undefined, count: number): { mapId: string; count: number } {
+  const map = isStartableMap(mapId ? MAP_BY_ID[mapId] : undefined) ? MAP_BY_ID[mapId!] : STANDARD;
+  const c = Math.floor(Number(count) || MIN_PLAYERS);
+  const finalCount = map.supportedCounts.includes(c)
+    ? c
+    : map.supportedCounts.includes(MIN_PLAYERS)
+      ? MIN_PLAYERS
+      : map.supportedCounts[0];
+  return { mapId: map.id, count: finalCount };
+}
+
+/** Player counts offered in the lobby (the union the UI iterates over). */
+export const PLAYER_COUNTS: number[] = Array.from({ length: MAX_PLAYERS - MIN_PLAYERS + 1 }, (_, i) => MIN_PLAYERS + i);
