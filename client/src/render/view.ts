@@ -73,6 +73,7 @@ interface PieceView {
   // --- art-direction additions (all styles) ---
   cfg: StyleConfig;        // which look this piece is wearing
   underglow: THREE.Mesh;   // team-colour pool on the tile below (top-down ID)
+  idMat: THREE.MeshStandardMaterial; // per-player colour driving the body rings (ringIn/ringOut)
   rim: THREE.Mesh | null;  // fresnel rim shell (team colour, any angle)
   rimMat: THREE.ShaderMaterial | null;
   motes: THREE.Group;      // orbiting satellites shown while carrying a power
@@ -593,6 +594,28 @@ export class View {
     this.syncTiles(state);
     this.syncPieces(state);
     this.syncOrbs(state);
+    this.setBoardVisible(true);
+  }
+
+  /** Show/hide everything that belongs to a match (board, pieces, orbs, tile FX,
+   *  selection rings) while leaving the skybox (scene.background) and ambient
+   *  lighting/dust untouched — used to return to a clean home screen. */
+  setBoardVisible(visible: boolean): void {
+    this.boardGroup.visible = visible;
+    for (const pv of this.pieceMeshes.values()) pv.group.visible = visible;
+    for (const ov of this.orbMeshes.values()) ov.setVisible(visible);
+    for (const o of this.obsidianPool.values()) o.visible = visible;
+    for (const f of this.lavaPool.values()) f.group.visible = visible;
+    for (const f of this.holePool.values()) f.group.visible = visible;
+    for (const f of this.wallPool.values()) f.group.visible = visible;
+    for (const f of this.trenchPool.values()) f.mesh.visible = visible;
+    this.selectionRing.visible = visible && this.selectionRing.visible;
+    this.hoverRing.visible = visible && this.hoverRing.visible;
+    this.sharedSelectionOutline.visible = visible && this.sharedSelectionOutline.visible;
+    for (const m of this.highlightPool) m.visible = visible && m.visible;
+    if (this.embers) this.embers.visible = visible;
+    if (this.holeMotes) this.holeMotes.visible = visible;
+    if (this.ashMotes) this.ashMotes.visible = visible;
   }
 
   private syncTiles(state: ClientGameState): void {
@@ -1087,17 +1110,26 @@ export class View {
     this.ashMotes.visible = anyAlive;
   }
 
+  /** Per-player colour — drives the under-glow pool / ID ring so teammates stay
+   *  distinguishable even when their bodies share a team colour. */
   private colorOf(state: ClientGameState, owner: string): string {
     return state.players.find((p) => p.id === owner)?.color ?? "#ffffff";
+  }
+
+  /** Piece-body colour: the team colour in teams mode, else the player's colour. */
+  private bodyColorOf(state: ClientGameState, owner: string): string {
+    const pl = state.players.find((p) => p.id === owner);
+    return pl?.teamColor ?? pl?.color ?? "#ffffff";
   }
 
   private syncPieces(state: ClientGameState): void {
     const seen = new Set<string>();
     for (const p of state.pieces) {
       seen.add(p.id);
-      const color = new THREE.Color(this.colorOf(state, p.owner));
-      const pv = this.pieceMeshes.get(p.id) ?? this.createPiece(p, color);
-      this.updatePiece(pv, p, state, color);
+      const bodyColor = new THREE.Color(this.bodyColorOf(state, p.owner));
+      const idColor = new THREE.Color(this.colorOf(state, p.owner));
+      const pv = this.pieceMeshes.get(p.id) ?? this.createPiece(p, bodyColor);
+      this.updatePiece(pv, p, state, bodyColor, idColor);
     }
     for (const [id, pv] of this.pieceMeshes) {
       if (!seen.has(id)) {
@@ -1155,8 +1187,13 @@ export class View {
     // style routes its glowing element (lens / gem core / vein) through it.
     const glowMat = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: PIECE_GLOW * cfg.glowScale, metalness: 0.3, roughness: 0.35, transparent: true, opacity: 1 });
 
-    // Style-specific body + accent + (optional) gimbal rings + fresnel rim shell.
-    const { body, core, ringIn, ringOut, rim } = this.buildStyledBody(group, cfg, color, glowMat);
+    // Per-player ring material — a SEPARATE copy of the original ring material
+    // (same params as glowMat) so the rings look exactly as before, but can be tinted
+    // to the player's own colour (set in updatePiece) independently of the team body.
+    const idMat = new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: PIECE_GLOW * cfg.glowScale, metalness: 0.3, roughness: 0.35, transparent: true, opacity: 1 });
+
+    // Style-specific body + accent + player-colour rings + fresnel rim shell.
+    const { body, core, ringIn, ringOut, rim } = this.buildStyledBody(group, cfg, color, glowMat, idMat);
     const rimMat = rim ? (rim.material as THREE.ShaderMaterial) : null;
 
     // Invisible flat disc — raycast target (works from the top-down camera for any form).
@@ -1253,7 +1290,8 @@ export class View {
     group.add(doubleTurnLabel);
 
     const disposables: THREE.Material[] = [
-      glowMat, body.material as THREE.Material, halo.material as THREE.Material, underglow.material as THREE.Material,
+      glowMat, body.material as THREE.Material, halo.material as THREE.Material,
+      underglow.material as THREE.Material, idMat,
     ];
     if (rimMat) disposables.push(rimMat);
     disposables.push(shieldMat);
@@ -1261,7 +1299,7 @@ export class View {
 
     const pv: PieceView = {
       group, body, hitbox, core, ringIn, ringOut, halo, glowMat,
-      cfg, underglow, rim, rimMat, motes, usesRings: cfg.usesRings, bobApplied: 0, ownerTurn: false, disposables,
+      cfg, underglow, idMat, rim, rimMat, motes, usesRings: cfg.usesRings, bobApplied: 0, ownerTurn: false, disposables,
       outline, shieldMat, shieldVisible: false, shieldReveal: 1, boosters, antenna, eyes, stars, sparks, doubleTurnLabel,
       disabled: false, perfectCell: false, perfectOverlay: null, lightningLines: null, target: new THREE.Vector3(),
     };
@@ -1276,7 +1314,7 @@ export class View {
    *  Always returns body/core/ringIn/ringOut ( rings may be hidden) so the perfect-piece
    *  transform and the cinematics that toggle them keep working across every style. */
   private buildStyledBody(
-    group: THREE.Group, cfg: StyleConfig, color: THREE.Color, glowMat: THREE.MeshStandardMaterial,
+    group: THREE.Group, cfg: StyleConfig, color: THREE.Color, glowMat: THREE.MeshStandardMaterial, idMat: THREE.MeshStandardMaterial,
   ): { body: THREE.Mesh; core: THREE.Mesh; ringIn: THREE.Mesh; ringOut: THREE.Mesh; rim: THREE.Mesh | null } {
     const anodize = (hex: number, amt: number) => new THREE.Color(hex).lerp(color, amt);
     let body: THREE.Mesh, core: THREE.Mesh, rim: THREE.Mesh | null = null;
@@ -1292,8 +1330,8 @@ export class View {
       body.position.y = cfg.floatY;
       core = new THREE.Mesh(this.crystalCoreGeo, glowMat);
       core.position.y = cfg.floatY;
-      ringIn = new THREE.Mesh(this.ringInGeo, glowMat); ringIn.visible = false;
-      ringOut = new THREE.Mesh(this.ringOutGeo, glowMat); ringOut.visible = false;
+      ringIn = new THREE.Mesh(this.ringInGeo, idMat); ringIn.visible = false;
+      ringOut = new THREE.Mesh(this.ringOutGeo, idMat); ringOut.visible = false;
       rim = new THREE.Mesh(this.crystalShellGeo, this.makeFresnelMaterial(color, cfg.rim, 2.0));
       rim.position.y = cfg.floatY; rim.scale.setScalar(1.07);
     } else if (cfg.id === "totem") {
@@ -1307,8 +1345,8 @@ export class View {
       const vein = new THREE.Mesh(this.totemVeinGeo, glowMat); // child → inherits body visibility
       body.add(vein);
       core = new THREE.Mesh(this.totemCapGeo, glowMat); // the glowing capstone = the accent ref
-      ringIn = new THREE.Mesh(this.ringInGeo, glowMat); ringIn.visible = false;
-      ringOut = new THREE.Mesh(this.ringOutGeo, glowMat); ringOut.visible = false;
+      ringIn = new THREE.Mesh(this.ringInGeo, idMat); ringIn.visible = false;
+      ringOut = new THREE.Mesh(this.ringOutGeo, idMat); ringOut.visible = false;
       rim = new THREE.Mesh(this.totemBodyGeo, this.makeFresnelMaterial(color, cfg.rim, 1.1));
     } else {
       // Reactor Coin v2 — tiered metal puck, clearcoat + anodized toward the team hue.
@@ -1321,8 +1359,10 @@ export class View {
       const tier = new THREE.Mesh(this.coinTierGeo, bodyMat); // shares bodyMat → anodizes together
       tier.position.y = 0.085; body.add(tier);
       core = new THREE.Mesh(this.coinLensGeo, glowMat); core.position.y = 0.075;
-      ringIn = new THREE.Mesh(this.gimbalInGeo, glowMat); ringIn.position.y = 0.11; ringIn.rotation.x = Math.PI / 2.4;
-      ringOut = new THREE.Mesh(this.gimbalOutGeo, glowMat); ringOut.position.y = 0.11; ringOut.rotation.x = Math.PI / 1.8; ringOut.rotation.z = 0.5;
+      // Original gimbal rings — only change vs. before: they wear the PLAYER colour
+      // (idMat) instead of the team glowMat, so the colour is changeable per player.
+      ringIn = new THREE.Mesh(this.gimbalInGeo, idMat); ringIn.position.y = 0.11; ringIn.rotation.x = Math.PI / 2.4;
+      ringOut = new THREE.Mesh(this.gimbalOutGeo, idMat); ringOut.position.y = 0.11; ringOut.rotation.x = Math.PI / 1.8; ringOut.rotation.z = 0.5;
       rim = new THREE.Mesh(this.coinBodyGeo, this.makeFresnelMaterial(color, cfg.rim, 1.4));
     }
 
@@ -1527,7 +1567,7 @@ export class View {
     return this.tileTopY(elev) + PIECE_LIFT;
   }
 
-  private updatePiece(pv: PieceView, p: ClientPiece, state: ClientGameState, color: THREE.Color): void {
+  private updatePiece(pv: PieceView, p: ClientPiece, state: ClientGameState, color: THREE.Color, idColor: THREE.Color = color): void {
     const elev = state.tiles[p.y * state.width + p.x]?.elevation ?? 0;
     pv.target.set(this.worldX(p.x), this.tileTopY(elev) + PIECE_LIFT, this.worldZ(p.y));
     pv.halo.visible = false;
@@ -1544,9 +1584,12 @@ export class View {
     pv.glowMat.emissiveIntensity = p.disabled ? 0 : PIECE_GLOW * pv.cfg.glowScale;
     if (!p.disabled) pv.sparks.visible = false;
 
-    // Art-direction follow-through: under-glow pool + fresnel rim + carry motes all
-    // track the team colour; under-glow brightens on the owner's turn (see frame()).
+    // Under-glow pool + fresnel rim + carry motes track the body/team colour
+    // (brightens on the owner's turn). The rings around the core carry the PLAYER
+    // colour (idColor) so teammates are distinguishable; in FFA idColor === colour.
     (pv.underglow.material as THREE.MeshBasicMaterial).color.copy(color);
+    pv.idMat.color.copy(idColor);
+    pv.idMat.emissive.copy(idColor);
     if (pv.rimMat) pv.rimMat.uniforms.uColor.value.copy(color);
     pv.ownerTurn = state.phase === "playing" && p.owner === state.currentPlayerId;
     for (const m of pv.motes.children) ((m as THREE.Sprite).material as THREE.SpriteMaterial).color.copy(color);

@@ -6,10 +6,12 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { QUADRADIUS_VERSION } from "@quadradius/shared";
 import { Hub } from "./lobby";
+import { ProfileStore } from "./profiles";
 
 const PORT = Number(process.env.PORT ?? 8080);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLIENT_DIST = path.resolve(HERE, "../../client/dist");
+const PROFILES_DB = path.resolve(HERE, "../data/profiles.db");
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -72,8 +74,10 @@ function serveIndexFallback(res: http.ServerResponse) {
 }
 
 // Realtime channel: every connection is handed to the Hub, which manages rooms,
-// the authoritative game state, and the turn clock.
-const hub = new Hub();
+// the authoritative game state, and the turn clock. Persistent profiles live in
+// a single SQLite file (server/data/profiles.db).
+const profiles = new ProfileStore(PROFILES_DB);
+const hub = new Hub(profiles);
 const wss = new WebSocketServer({ server, path: "/ws" });
 wss.on("connection", (ws) => {
   hub.onConnect(ws);

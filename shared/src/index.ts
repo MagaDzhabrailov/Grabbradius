@@ -9,6 +9,7 @@ export * from "./util";
 export * from "./maps";
 export * from "./board";
 export * from "./protocol";
+export * from "./profiles";
 
 export * from "./powers/types";
 export * from "./powers/aoe";

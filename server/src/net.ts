@@ -1,5 +1,5 @@
 import { WebSocket } from "ws";
-import { countPieces, territoryControl, POWER_DEFS } from "@quadradius/shared";
+import { countPieces, territoryControl, POWER_DEFS, TEAM_COLORS } from "@quadradius/shared";
 import type { PowerInstance } from "@quadradius/shared";
 import type {
   ClientGameState,
@@ -70,6 +70,8 @@ export function buildClientState(game: GameState, recipientId: string, extras: S
     id: pl.id,
     name: pl.name,
     color: pl.color,
+    team: pl.team,
+    teamColor: pl.team != null ? (TEAM_COLORS[pl.team] ?? null) : null,
     seat: pl.seat,
     alive: pl.alive,
     connected: pl.connected,
@@ -91,6 +93,7 @@ export function buildClientState(game: GameState, recipientId: string, extras: S
     selectedPieceId: game.selectedPieceId,
     turnDeadline: game.turnDeadline,
     winner: game.winner,
+    winningTeam: game.winningTeam,
     youId: recipientId,
     hostId: extras.hostId ?? "",
     log: game.log,

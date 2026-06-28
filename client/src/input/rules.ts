@@ -17,6 +17,8 @@ export function clientLegalMoves(state: ClientGameState, piece: ClientPiece): Ve
   if (!piece.flags || piece.disabled) return [];
   const occ = new Map<string, ClientPiece>();
   for (const p of state.pieces) occ.set(p.x + "," + p.y, p);
+  const teamOf = (owner: string) => state.players.find((p) => p.id === owner)?.team ?? null;
+  const myTeam = teamOf(piece.owner);
   const from = state.tiles[piece.y * state.width + piece.x];
   const dirs = piece.flags.diagonal ? DIRS8 : DIRS4;
   const out: Vec2[] = [];
@@ -28,7 +30,8 @@ export function clientLegalMoves(state: ClientGameState, piece: ClientPiece): Ve
     if (t.kind === TileKind.Hole) continue;
     if (!piece.flags.climb && t.elevation - from.elevation > 1) continue;
     const o = occ.get(nx + "," + ny);
-    if (o && o.owner === piece.owner) continue; // can't land on an ally
+    if (o && o.owner === piece.owner) continue; // can't land on your own piece
+    if (o && myTeam !== null && teamOf(o.owner) === myTeam) continue; // can't land on a teammate
     out.push({ x: nx, y: ny });
   }
   return out;

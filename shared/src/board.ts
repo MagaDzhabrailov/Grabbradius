@@ -129,6 +129,44 @@ export function placeStartingPieces(state: GameState, playerIds: string[], board
     return;
   }
 
+  placeGenericRegions(state, playerIds, board);
+}
+
+/**
+ * Teams placement: each team fields `piecesPerTeam` pieces on the rows nearest its
+ * home edge (team 0 = bottom, team 1 = top), split into contiguous near-even chunks
+ * per member. Because the team total is fixed, uneven sides (e.g. 3v2) still field
+ * equal forces — they're just shared among more players.
+ */
+export function placeTeamStartingPieces(
+  state: GameState,
+  members: { id: string; team: number }[],
+  piecesPerTeam: number,
+): void {
+  const { width: W, height: H } = state;
+  const byTeam = new Map<number, string[]>();
+  for (const m of members) (byTeam.get(m.team) ?? byTeam.set(m.team, []).get(m.team)!).push(m.id);
+
+  for (const [team, ids] of byTeam) {
+    // Home tiles, nearest the team's edge first, row by row.
+    const tiles: Vec2[] = [];
+    for (let d = 0; d < H && tiles.length < piecesPerTeam; d++) {
+      const y = team === 0 ? H - 1 - d : d; // team 0 bottom edge, team 1 top edge
+      for (let x = 0; x < W && tiles.length < piecesPerTeam; x++) tiles.push({ x, y });
+    }
+    // Round-robin the tiles across members (near-even, e.g. 20 / 3 → 7,7,6) so
+    // every teammate gets pieces on BOTH home rows — nobody is boxed in behind a
+    // teammate, and each has front-line pieces with room to advance.
+    const n = ids.length || 1;
+    tiles.forEach((c, i) => {
+      const pid = "p" + state.nextPieceId++;
+      state.pieces[pid] = { id: pid, owner: ids[i % n], x: c.x, y: c.y, powers: [], flags: defaultFlags() };
+    });
+  }
+}
+
+/** Generic edge-region placement (FFA), sized by the board's piecesPerPlayer. */
+function placeGenericRegions(state: GameState, playerIds: string[], board: MapBoard): void {
   const layout = LAYOUTS[playerIds.length];
   const claimed = new Set<string>();
 

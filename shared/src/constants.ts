@@ -43,6 +43,19 @@ export const BOARD_SPECS: Record<number, BoardSpec> = {
   6: { width: 16, height: 14, piecesPerPlayer: 12 },
 };
 
+/** Team mode: two squads share a board. Each member keeps a distinct per-player
+ *  colour (used for the under-glow / ID ring) while their pieces wear the team
+ *  colour. See TEAMS_BOARD for the fixed arena. */
+export const TEAM_COUNT = 2;
+export const TEAM_COLORS = [
+  "#ff4d54", // Crimson
+  "#3b8cff", // Azure
+];
+export const TEAM_NAMES = ["Crimson", "Azure"];
+/** Fixed teams arena: a simple 10×10 board with 20 pieces per team (split among
+ *  members), so uneven sides (e.g. 3v2) still field equal forces. */
+export const TEAMS_BOARD = { width: 10, height: 10, piecesPerTeam: 20 };
+
 /** Distinct, saturated neon colors per player (GDD §7 "per-player color"). */
 export const PLAYER_COLORS = [
   "#ff3b6b", // magenta-red

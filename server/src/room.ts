@@ -7,17 +7,22 @@ import {
   GamePhase,
   MIN_PLAYERS,
   PLAYER_COLORS,
+  PROFILE_COLORS,
+  TEAM_COUNT,
   TURN_SECONDS,
+  ZERO_STATS,
   applyIntent,
   applyPickup,
   createGame,
+  isColorUnlocked,
   piecesOf,
   playerName,
   pushLog,
   POWER_LIST,
 } from "@quadradius/shared";
-import type { GameEvent, GameState, Intent, LobbyPlayer, LobbyView, MatchSummary, PlayerMatchStat } from "@quadradius/shared";
+import type { GameEvent, GameMode, GameState, Intent, LobbyPlayer, LobbyView, MatchSummary, PlayerMatchStat } from "@quadradius/shared";
 import { TurnClock } from "./clock";
+import { ProfileStore } from "./profiles";
 import { buildClientState, cleanName, randomToken, send, shortId } from "./net";
 
 interface StatAccum { captures: number; orbs: number; powers: number; lost: number }
@@ -26,6 +31,9 @@ export interface Member {
   id: string;
   name: string;
   token: string;
+  profileId?: string; // linked persistent profile (for stats + colour)
+  color?: string;     // preferred piece colour from the profile (may collide → resolved at seat time)
+  team: number | null; // chosen squad in teams mode (null until picked / FFA)
   ready: boolean;
   connected: boolean;
   ws: WebSocket | null;
@@ -34,16 +42,19 @@ export interface Member {
 export class Room {
   readonly code: string;
   readonly mapId: string;
+  readonly mode: GameMode;
   playerCount: number;
   hostId = "";
   members = new Map<string, Member>();
   game: GameState | null = null;
   private clock = new TurnClock();
+  private store: ProfileStore;
   private seed: number = (Math.random() * 0x7fffffff) | 0;
 
   // Per-match analytics + replay state.
   private stats = new Map<string, StatAccum>();
   private startedAt = 0;
+  private recorded = false; // guards the once-per-match write to lifetime profiles
   private rematchVotes = new Set<string>();
 
   // Host-controlled in-game jukebox. The track LIST lives client-side (assets); the
@@ -52,10 +63,12 @@ export class Room {
   // can tell a fresh "play this track now" apart from a mere play/pause toggle.
   private jukebox = { index: 0, playing: false, nonce: 0 };
 
-  constructor(code: string, mapId: string, playerCount: number) {
+  constructor(code: string, mapId: string, playerCount: number, store: ProfileStore, mode: GameMode = "ffa") {
     this.code = code;
     this.mapId = mapId;
     this.playerCount = playerCount;
+    this.store = store;
+    this.mode = mode;
   }
 
   // --- membership ---------------------------------------------------------
@@ -68,11 +81,17 @@ export class Room {
     return false;
   }
 
-  addMember(name: string, ws: WebSocket): Member {
+  addMember(name: string, ws: WebSocket, profileId?: string | null): Member {
+    // A linked profile is the source of truth for the display name + colour.
+    const profile = profileId ? this.store.getPublic(profileId) : null;
     const m: Member = {
       id: shortId(),
-      name: cleanName(name),
+      name: profile ? profile.name : cleanName(name),
       token: randomToken(),
+      profileId: profileId ?? undefined,
+      // Auto-assign a room-unique colour (preferred profile colour if it's free).
+      color: this.freeColor(profile?.color),
+      team: null, // teams mode: everyone starts "choosing" and picks a side in the lobby
       ready: false,
       connected: true,
       ws,
@@ -80,6 +99,91 @@ export class Room {
     this.members.set(m.id, m);
     if (!this.hostId) this.hostId = m.id;
     return m;
+  }
+
+  /** Lobby team pick (teams mode only, pre-game). */
+  setTeam(playerId: string, team: number): void {
+    if (this.game || this.mode !== "teams") return;
+    if (team < 0 || team >= TEAM_COUNT) return;
+    const m = this.members.get(playerId);
+    if (!m) return;
+    m.team = team;
+    this.broadcastLobby();
+  }
+
+  /** Lobby colour pick — must be unlocked by the player AND not taken by anyone
+   *  else in this room (so two players can never share a colour). Persists as the
+   *  player's profile default too. */
+  setColor(playerId: string, hex: string): void {
+    if (this.game) return;
+    const m = this.members.get(playerId);
+    if (m) this.applyColor(m, hex);
+  }
+
+  private applyColor(m: Member, hex: string): boolean {
+    const stats = (m.profileId ? this.store.getPublic(m.profileId)?.stats : undefined) ?? ZERO_STATS;
+    if (!isColorUnlocked(hex, stats)) return false;          // not a real / unlocked colour
+    if (!this.colorFree(hex, m.id)) return false;            // already taken in this room
+    m.color = hex;
+    if (m.profileId) this.store.updateProfile(m.profileId, { color: hex }); // remember as default
+    this.broadcastLobby();
+    return true;
+  }
+
+  /** Is `hex` unclaimed by every member except `exceptId`? */
+  private colorFree(hex: string, exceptId?: string): boolean {
+    for (const m of this.members.values()) if (m.id !== exceptId && m.color === hex) return false;
+    return true;
+  }
+
+  /** A room-unique colour: the preferred one if free, else the first free swatch. */
+  private freeColor(preferred?: string | null): string {
+    if (preferred && this.colorFree(preferred)) return preferred;
+    for (const c of PROFILE_COLORS) if (c.rarity === "free" && this.colorFree(c.hex)) return c.hex;
+    return preferred ?? PLAYER_COLORS[0];
+  }
+
+  /** Live rename / recolour from the profile card. Locked once a game starts —
+   *  active matches keep the name + colour each player began with. */
+  syncMemberProfile(memberId: string, name: string, color: string | null): void {
+    const m = this.members.get(memberId);
+    if (!m) return;
+    m.name = name;
+    // Honour a profile-default colour change only if it's still free in this room
+    // (the lobby picker is the room-unique authority).
+    if (color && this.colorFree(color, m.id)) m.color = color;
+    if (!this.game) this.broadcastLobby();
+  }
+
+  /** Order seats so squads alternate (team0, team1, team0, …) — gives a fair,
+   *  ping-pong turn order after rebuildTurnOrder sorts by seat. */
+  private interleaveTeams(seats: Member[]): Member[] {
+    const buckets: Member[][] = Array.from({ length: TEAM_COUNT }, () => []);
+    for (const m of seats) buckets[m.team ?? 0].push(m);
+    const out: Member[] = [];
+    const max = Math.max(0, ...buckets.map((b) => b.length));
+    for (let i = 0; i < max; i++) for (const b of buckets) if (i < b.length) out.push(b[i]);
+    return out;
+  }
+
+  /** Assign every member a distinct board colour: honour preferred (profile)
+   *  colours where they don't collide, then fill the rest from the default
+   *  palette. Shared by the lobby preview and the actual match so they agree. */
+  private resolveSeatColors(members: Member[]): Map<string, string> {
+    const used = new Set<string>();
+    const out = new Map<string, string>();
+    for (const m of members) {
+      if (m.color && !used.has(m.color)) { out.set(m.id, m.color); used.add(m.color); }
+    }
+    let next = 0;
+    for (const m of members) {
+      if (out.has(m.id)) continue;
+      let guard = 0;
+      while (used.has(PLAYER_COLORS[next % PLAYER_COLORS.length]) && guard < PLAYER_COLORS.length) { next++; guard++; }
+      const c = PLAYER_COLORS[next % PLAYER_COLORS.length];
+      out.set(m.id, c); used.add(c); next++;
+    }
+    return out;
   }
 
   memberByToken(token: string): Member | undefined {
@@ -96,8 +200,16 @@ export class Room {
   }
 
   canStart(): boolean {
+    if (this.game) return false;
     const connected = [...this.members.values()].filter((m) => m.connected);
-    return !this.game && connected.length >= MIN_PLAYERS && connected.every((m) => m.ready);
+    if (connected.length < MIN_PLAYERS || !connected.every((m) => m.ready)) return false;
+    if (this.mode === "teams") {
+      if (connected.some((m) => m.team == null)) return false; // everyone must pick a side
+      for (let t = 0; t < TEAM_COUNT; t++) {
+        if (!connected.some((m) => m.team === t)) return false; // both sides must be filled
+      }
+    }
+    return true;
   }
 
   start(requesterId: string): string | null {
@@ -117,9 +229,18 @@ export class Room {
    *  by the initial start and by rematch restarts (each uses a fresh board seed). */
   private beginGame(seats: Member[]): void {
     this.seed = (Math.random() * 0x7fffffff) | 0;
-    this.game = createGame(this.seed, seats.map((m) => ({ id: m.id, name: m.name })), this.mapId, this.playerCount);
+    // In teams mode, interleave the squads so turns alternate sides (A,B,A,B…).
+    const ordered = this.mode === "teams" ? this.interleaveTeams(seats) : seats;
+    const colors = this.resolveSeatColors(ordered);
+    this.game = createGame(
+      this.seed,
+      ordered.map((m) => ({ id: m.id, name: m.name, color: colors.get(m.id), team: this.mode === "teams" ? (m.team ?? 0) : undefined })),
+      this.mapId,
+      this.playerCount,
+    );
     this.game.turnDeadline = Date.now() + TURN_SECONDS * 1000;
     this.startedAt = Date.now();
+    this.recorded = false; // arm the once-per-match stat write for the new game
     this.rematchVotes.clear();
     this.stats.clear();
     for (const m of seats) this.stats.set(m.id, { captures: 0, orbs: 0, powers: 0, lost: 0 });
@@ -188,16 +309,20 @@ export class Room {
   }
 
   lobbyView(): LobbyView {
-    const players: LobbyPlayer[] = [...this.members.values()].map((m, i) => ({
+    const members = [...this.members.values()];
+    const colors = this.resolveSeatColors(members);
+    const players: LobbyPlayer[] = members.map((m) => ({
       id: m.id,
       name: m.name,
-      color: PLAYER_COLORS[i % PLAYER_COLORS.length],
+      color: colors.get(m.id) ?? PLAYER_COLORS[0],
+      team: this.mode === "teams" ? m.team : null,
       ready: m.ready,
       connected: m.connected,
       isHost: m.id === this.hostId,
     }));
     return {
       code: this.code,
+      mode: this.mode,
       mapId: this.mapId,
       playerCount: this.playerCount,
       phase: this.game ? this.game.phase : GamePhase.Lobby,
@@ -261,6 +386,35 @@ export class Room {
       if (score > best) { best = score; mvpId = s.id; }
     }
     return { stats, mvpId, rounds: this.game.round, durationMs: Date.now() - this.startedAt };
+  }
+
+  /** Commit this match into each seated player's lifetime profile — exactly once,
+   *  the first time we broadcast an ended state. The data is already trusted
+   *  (server-tallied in `this.stats`), so profiles can't be forged from clients. */
+  private recordIfEnded(): void {
+    if (this.recorded || !this.game || this.game.phase !== GamePhase.Ended) return;
+    this.recorded = true;
+    const winner = this.game.winner;
+    const winningTeam = this.game.winningTeam;
+    const teams = this.mode === "teams";
+    const durationMs = Date.now() - this.startedAt;
+    for (const pl of this.game.players) {
+      const m = this.members.get(pl.id);
+      if (!m?.profileId) continue;
+      const s = this.stats.get(pl.id) ?? { captures: 0, orbs: 0, powers: 0, lost: 0 };
+      // Teams: every member of the surviving squad wins; FFA: the last player standing.
+      const won = teams ? winningTeam != null && pl.team === winningTeam : winner === pl.id;
+      const lostGame = teams ? winningTeam != null && pl.team !== winningTeam : winner !== null && winner !== pl.id;
+      this.store.recordMatch(m.profileId, {
+        won,
+        lostGame,
+        captures: s.captures, lost: s.lost, orbs: s.orbs, powers: s.powers,
+        durationMs,
+      });
+      // Push the refreshed lifetime profile so their card updates without a reload.
+      const updated = this.store.getPublic(m.profileId);
+      if (updated && m.ws) send(m.ws, { type: "profile", profile: updated });
+    }
   }
 
   private syncClock(): void {
@@ -334,6 +488,7 @@ export class Room {
 
   broadcastState(events: GameEvent[]): void {
     if (!this.game) return;
+    this.recordIfEnded();
     const summary = this.summary();
     const rematchReady = [...this.rematchVotes];
     for (const m of this.members.values()) {

@@ -30,7 +30,10 @@ export type GameEvent =
   | { type: "pieceSpawned"; pieceId: string; x: number; y: number }
   | { type: "playerEliminated"; player: string }
   | { type: "turnChanged"; player: string; round: number; deadline: number | null }
-  | { type: "gameOver"; winner: string | null };
+  | { type: "gameOver"; winner: string | null; winningTeam?: number | null };
+
+/** Match format chosen by the host when creating a room. */
+export type GameMode = "ffa" | "teams";
 
 // ---------------------------------------------------------------------------
 // Match summary (end-of-game stats + awards). Built by the server when the game
@@ -78,7 +81,9 @@ export interface ClientPiece {
 export interface ClientPlayer {
   id: string;
   name: string;
-  color: string;
+  color: string;             // per-player colour (under-glow / ID ring)
+  team: number | null;       // teams mode squad index; null in FFA
+  teamColor: string | null;  // the squad's colour (piece body) in teams mode
   seat: number;
   alive: boolean;
   connected: boolean;
@@ -100,6 +105,7 @@ export interface ClientGameState {
   selectedPieceId: string | null; // current player's selected piece — public, drives shared outline + theme
   turnDeadline: number | null;
   winner: string | null;
+  winningTeam: number | null; // teams mode: winning squad index (null in FFA / draw)
   youId: string;
   hostId: string; // the room host — only they may drive the jukebox / start / kick
   log: LogEntry[];
@@ -110,18 +116,57 @@ export interface ClientGameState {
 }
 
 // ---------------------------------------------------------------------------
+// Persistent player profiles (server-authoritative, stored in SQLite).
+// Identity is a guest token {id, secret}: the client keeps both in localStorage,
+// the server only ever sends back the public view (+ the secret once, on create).
+// ---------------------------------------------------------------------------
+export interface ProfileStats {
+  games: number;          // matches started while seated
+  wins: number;
+  losses: number;         // a game someone else won (resign/timeout included)
+  piecesDestroyed: number;
+  piecesLost: number;
+  orbs: number;
+  powers: number;
+  playtimeMs: number;
+  currentStreak: number;  // +N win streak, -N loss streak, 0 after a draw
+  bestStreak: number;     // longest win streak ever
+  recent: string;         // last ≤12 results, oldest→newest, chars W/L/D
+}
+export interface PublicProfile {
+  id: string;
+  name: string;
+  color: string | null;   // chosen piece colour (null until they pick one)
+  title: string | null;   // equipped achievement id shown as a flair (null = none)
+  createdAt: number;
+  stats: ProfileStats;
+}
+
+// A friend as seen on someone's roster (online status is computed live by the Hub).
+export interface FriendInfo {
+  id: string;
+  name: string;
+  color: string | null;
+  online: boolean;
+  games: number;
+  wins: number;
+}
+
+// ---------------------------------------------------------------------------
 // Lobby views.
 // ---------------------------------------------------------------------------
 export interface LobbyPlayer {
   id: string;
   name: string;
   color: string;
+  team: number | null; // chosen squad in teams mode (null = unassigned / FFA)
   ready: boolean;
   connected: boolean;
   isHost: boolean;
 }
 export interface LobbyView {
   code: string;
+  mode: GameMode;      // "ffa" or "teams"
   mapId: string;       // selected map (look up in GAME_MAPS for board/label)
   playerCount: number; // target number of players for this match (from the map)
   phase: GamePhase;
@@ -132,17 +177,26 @@ export interface LobbyView {
 // Messages.
 // ---------------------------------------------------------------------------
 export type ClientMessage =
-  | { type: "createRoom"; name: string; mapId: string; playerCount: number }
+  | { type: "createRoom"; name: string; mapId: string; playerCount: number; mode?: GameMode }
   | { type: "joinRoom"; code: string; name: string }
   | { type: "rejoin"; code: string; token: string }
   | { type: "setReady"; ready: boolean }
+  | { type: "setTeam"; team: number } // teams mode: pick a squad in the lobby
+  | { type: "setColor"; hex: string } // lobby: pick your (room-unique) piece/ID colour
   | { type: "startGame" }
   | { type: "kickPlayer"; playerId: string } // host removes a member from the lobby
   | { type: "rematch"; vote: boolean }       // vote (or un-vote) to replay after a game ends
   | { type: "jukebox"; index: number; playing: boolean } // host-only in-game music control
+  | { type: "createProfile"; name: string }              // mint a fresh guest profile
+  | { type: "authProfile"; id: string; secret: string }  // re-auth an existing profile
+  | { type: "updateProfile"; name?: string; color?: string; title?: string | null } // rename / pick a colour / equip a title
+  | { type: "addFriend"; code: string }                  // befriend by friend code (= profile id)
+  | { type: "removeFriend"; id: string }
+  | { type: "listFriends" }                              // ask for a fresh roster (live online status)
   | { type: "intent"; intent: Intent }
   | { type: "debugGivePowers" }
   | { type: "debugGivePower"; powerId: string; pieceId?: string }
+  | { type: "leaveRoom" }
   | { type: "ping" };
 
 export type ServerMessage =
@@ -152,5 +206,8 @@ export type ServerMessage =
   | { type: "lobby"; lobby: LobbyView }
   | { type: "state"; state: ClientGameState; events: GameEvent[] }
   | { type: "jukebox"; index: number; playing: boolean; nonce: number } // current in-game track
+  | { type: "profile"; profile: PublicProfile; secret?: string } // secret present only on create
+  | { type: "profileError"; message: string } // auth failed (e.g. DB reset) — client re-creates
+  | { type: "friends"; friends: FriendInfo[] } // your roster (sent on auth + after changes + presence)
   | { type: "kicked" } // you were removed from the room by the host
   | { type: "pong" };

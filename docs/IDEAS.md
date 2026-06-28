@@ -245,11 +245,3 @@ particle/effect lane, a whole tier of "feel" features got cheaper. Leaning into 
 new modes where randomly to capture you have to do a clicker, like butterfly clicker minigame and the one who lasts longest and has higher cpm for like 10 seconds wins or something.
 make emotes possible, so it can be a fun way to like be toxic when capturing, or when being near or like building suspense. idk how to do it tho, by emojis? by actual animations?
 
-
-NEW gambit orb, red glowing or something, sacrifice one piece for a random powerup (like in nightreign)
-
-new powers:
-1. bites the dust, reverse the enemies last attack on you (difficult to implement) with animation and rewind effect and then you have chance to move.
-2. king crimson time skip, like the same thing either that or the other, where you do the king crimson time skip effect and nullify whatever happened but just to your pieces like it never happened
-3. fusion with any piece on the board. if two pieces dont have permanent powerups then it just gets something idk maybe jump proof
-

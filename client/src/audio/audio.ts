@@ -60,11 +60,11 @@ export type Cue =
 
 export const SOUND_FILES: Record<string, string> = {
   // ---- Game cues (always fire regardless of power) -------------------------
-  // select:               "/sfx/select.wav",
+  // select:               "/sfx/select.ogg",
   // move:                 "/sfx/move.ogg",
   capture:              "/sfx/capture.ogg",
-  // orb:                  "/sfx/orb.wav",
-  orbSpawn:             "/sfx/orb_spawn.wav",
+  orb:                  "/sfx/orb.wav",
+  orbSpawn:             "/sfx/orb_spawn.ogg",
   // turn:                 "/sfx/turn.wav",
   error:                "/sfx/error.mp3",
   // win:                  "/sfx/win.wav",
@@ -73,7 +73,7 @@ export const SOUND_FILES: Record<string, string> = {
   // ---- Permanent pickup sounds (fire when a power-up plate is collected) ---
   pickup_jumpproof:     "/sfx/jump_proof.mp3",    // Jump-Proof hex shield
   pickup_climb:         "/sfx/pickup_climb.wav",        // Climb Tile booster ignition
-  // pickup_diagonal:      "/sfx/pickup_diagonal.wav",     // Diagonal Move lens arpeggio
+  pickup_diagonal:      "/sfx/pickup_diagonal.ogg",     // Diagonal Move lens arpeggio
   pickup_grow:          "/sfx/grow.wav",         // Grow Quadradius swell
   perfect_form:         "/sfx/perfect_form.mp3",        // piece becomes a Perfect Piece
 
@@ -137,7 +137,7 @@ export const SOUND_FILES: Record<string, string> = {
   // shadow_emerge:        "/sfx/powers/shadow_emerge.wav",     // emerging from shadow
 
   // ---- Double Turn (cinematic) ---------------------------------------------
-  // double_turn:          "/sfx/powers/double_turn.wav",       // bright "again!" double-blip
+  double_turn:          "/sfx/powers/double_turn.ogg",       // bright "again!" double-blip
 
   // ---- Pilfer / Learn (cinematic phases) -----------------------------------
   drain_start:          "/sfx/powers/drain_start.mp3",       // vacuum drain texture
@@ -146,6 +146,35 @@ export const SOUND_FILES: Record<string, string> = {
   // ---- Orbic Rehash (cinematic phases) -------------------------------------
   // orbic_gather:         "/sfx/powers/orbic_gather.wav",      // swirl gather
   // orbic_scatter:        "/sfx/powers/orbic_scatter.wav",     // sparkle scatter arpeggio
+};
+
+// Optional per-cue volume overrides for file-based sounds (0..1).
+// If a cue is not listed here it plays at the default 0.55.
+// Example: set "orb" to 0.28 to halve its volume.
+export const SOUND_VOLUMES: Partial<Record<string, number>> = {
+  // capture:          0.55,
+  // orb:              0.55,
+  // orbSpawn:         0.55,
+  // error:            0.55,
+  // lose:             0.55,
+  // pickup_jumpproof: 0.55,
+  // pickup_climb:     0.55,
+  // pickup_diagonal:  0.55,
+  // pickup_grow:      0.55,
+  // perfect_form:     0.55,
+  // kamikaze_connect: 0.55,
+  // kamikaze_explode: 0.55,
+  // bomb_drop:        0.55,
+  // bomb_land:        0.55,
+  // teleport_out:     0.55,
+  // teleport_in:      0.55,
+  // multiply_split:   0.55,
+  // beneficiary_gather: 0.55,
+  // recruit_cast:     0.55,
+  // recruit_convert:  0.55,
+  // double_turn:      0.55,
+  // drain_start:      0.55,
+  // drain_absorb:     0.55,
 };
 
 // Overrides the one-shot "cast" stinger of a non-cinematic power, keyed by its
@@ -597,7 +626,7 @@ export class AudioManager {
     if (this.muted) return;
     // File override (game cue name)?
     const f = this.files[name];
-    if (f) { this.playFile(f); return; }
+    if (f) { this.playFile(f, name); return; }
     if (!this.ensureCtx()) return;
     void this.ctx!.resume?.();
     const fn = SYNTH[name];
@@ -609,17 +638,18 @@ export class AudioManager {
   playPower(powerId: string): void {
     if (this.muted) return;
     const base = powerId.replace(/_(row|column|radial)$/, "");
-    const file = this.files["power:" + powerId] ?? this.files["power:" + base];
-    if (file) { this.playFile(file); return; }
+    const fileKey = this.files["power:" + powerId] ? "power:" + powerId : "power:" + base;
+    const file = this.files[fileKey];
+    if (file) { this.playFile(file, fileKey); return; }
     if (!this.ensureCtx()) return;
     void this.ctx!.resume?.();
     const cast = POWER_CAST[base] ?? POWER_CAST[powerId] ?? "powerCast";
     SYNTH[cast]?.(this, {});
   }
 
-  private playFile(template: HTMLAudioElement): void {
+  private playFile(template: HTMLAudioElement, key?: string): void {
     const node = template.cloneNode() as HTMLAudioElement;
-    node.volume = 0.55;
+    node.volume = key !== undefined ? (SOUND_VOLUMES[key] ?? 0.55) : 0.55;
     void node.play().catch(() => {});
   }
 

@@ -51,7 +51,8 @@ export interface Piece {
 export interface Player {
   id: string;
   name: string;
-  color: string; // hex, from PLAYER_COLORS
+  color: string; // hex per-player colour (used for the under-glow / ID ring)
+  team: number | null; // team index in teams mode; null = free-for-all
   seat: number; // stable seat index (0-based)
   alive: boolean;
   connected: boolean;
@@ -95,7 +96,8 @@ export interface GameState {
   bonusMoves: number; // Double Turn: extra actions queued for the current player
   selectedPieceId: string | null; // current player's selected piece (theme + shared outline); cleared at turn end
   turnDeadline: number | null; // epoch ms, server-authoritative
-  winner: string | null;
+  winner: string | null;       // FFA winner playerId (null in teams or on draw)
+  winningTeam: number | null;  // teams-mode winning team index (null in FFA / draw)
   rng: RngState;
   nextPieceId: number;
   nextOrbId: number;

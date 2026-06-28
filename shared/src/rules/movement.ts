@@ -22,6 +22,14 @@ export function isPieceUsable(piece: Piece): boolean {
   return piece.flags.disabledForTurns <= 0;
 }
 
+/** True when two players are allies — same owner, or (teams mode) the same team. */
+export function areAllies(state: GameState, a: string, b: string): boolean {
+  if (a === b) return true;
+  const ta = state.players.find((p) => p.id === a)?.team ?? null;
+  const tb = state.players.find((p) => p.id === b)?.team ?? null;
+  return ta !== null && ta === tb;
+}
+
 /**
  * Legal destinations for a piece this turn: one tile orthogonally (or 8-way with
  * Diagonal Move). Up at most one elevation level, down any (Climb ignores this).
@@ -42,7 +50,7 @@ export function legalMoves(state: GameState, piece: Piece): Vec2[] {
     if (!piece.flags.climb && t.elevation - from.elevation > 1) continue; // only blocks climbing UP
     const occ = pieceAt(state, nx, ny);
     if (occ) {
-      if (occ.owner === piece.owner) continue; // can't land on an ally
+      if (areAllies(state, occ.owner, piece.owner)) continue; // can't land on an ally / teammate
       if (occ.flags.jumpProof) continue; // can't standard-capture
     }
     out.push({ x: nx, y: ny });

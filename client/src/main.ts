@@ -8,6 +8,7 @@ import type {
   Orientation,
   Piece,
   PowerId,
+  PublicProfile,
   ServerMessage,
 } from "@quadradius/shared";
 import { Connection } from "./net/connection";
@@ -18,6 +19,7 @@ import { LobbyUI } from "./ui/lobby";
 import { PowerPanel } from "./ui/powerpanel";
 import type { PowerActions } from "./ui/powercontrols";
 import { ResultsUI } from "./ui/results";
+import { ProfileCard } from "./ui/profile";
 import { Jukebox } from "./ui/jukebox";
 import { JUKEBOX_TRACKS } from "./jukebox/tracks";
 import { AudioManager } from "./audio/audio";
@@ -35,9 +37,13 @@ class App {
   private lobby: LobbyUI;
   private panel: PowerPanel;
   private results: ResultsUI;
+  private profileCard: ProfileCard;
   private jukebox: Jukebox;
   private audio = new AudioManager();
   private pingAt = 0;
+
+  // Persistent player profile (guest-token identity, server-authoritative stats).
+  private profile: PublicProfile | null = null;
 
   // Jukebox (host-controlled in-game music) mirror of the server's authoritative state.
   private jukeIndex = 0;
@@ -76,21 +82,36 @@ class App {
     // Pickup / perfect-form stingers fired from inside the renderer's animations.
     this.view.onCue = (evt, info) => this.onSfx(evt, info);
     this.lobby = new LobbyUI(ui, {
-      onCreate: (name, mapId, playerCount) => this.conn.send({ type: "createRoom", name, mapId, playerCount }),
-      onJoin: (code, name) => this.conn.send({ type: "joinRoom", code, name }),
+      onCreate: (name, mapId, playerCount, mode) => { this.syncName(name); this.conn.send({ type: "createRoom", name, mapId, playerCount, mode }); },
+      onJoin: (code, name) => { this.syncName(name); this.conn.send({ type: "joinRoom", code, name }); },
       onReady: (ready) => this.conn.send({ type: "setReady", ready }),
       onStart: () => this.conn.send({ type: "startGame" }),
       onKick: (playerId) => this.conn.send({ type: "kickPlayer", playerId }),
+      onSetTeam: (team) => this.conn.send({ type: "setTeam", team }),
+      onSetColor: (hex) => this.conn.send({ type: "setColor", hex }),
+      onOpenProfile: () => this.profileCard.open(),
+      onLeave: () => this.goHome(),
     });
     this.hud = new Hud(ui, {
       onChat: (text) => this.conn.send({ type: "intent", intent: { type: "chat", text } }),
       onResign: () => this.conn.send({ type: "intent", intent: { type: "resign" } }),
+      onLeave: () => this.goHome(),
       onToggleMute: () => this.audio.toggleMute(),
       getVolume: () => this.audio.volume(),
       setVolume: (v) => { this.audio.resume(); this.audio.setVolume(v); },
+      onProfile: () => this.profileCard.open(),
     });
     this.results = new ResultsUI(ui, {
       onRematch: (vote) => this.conn.send({ type: "rematch", vote }),
+      onLeave: () => this.goHome(),
+    });
+    this.profileCard = new ProfileCard(ui, {
+      onRename: (name) => this.conn.send({ type: "updateProfile", name }),
+      onColor: (color) => this.conn.send({ type: "updateProfile", color }),
+      onTitle: (id) => this.conn.send({ type: "updateProfile", title: id }),
+      onAddFriend: (code) => this.conn.send({ type: "addFriend", code }),
+      onRemoveFriend: (id) => this.conn.send({ type: "removeFriend", id }),
+      onListFriends: () => this.conn.send({ type: "listFriends" }),
     });
     const powerActions: PowerActions = {
       isMyTurn: () => this.isMyTurn(),
@@ -192,6 +213,7 @@ class App {
   // --- connection ---------------------------------------------------------
   private wireConnection(): void {
     this.conn.onOpen = () => {
+      this.authOrCreateProfile();
       if (this.token && this.code) this.conn.send({ type: "rejoin", code: this.code, token: this.token });
     };
     this.conn.onClose = () => {
@@ -199,6 +221,38 @@ class App {
       setTimeout(() => this.conn.connect(), 1200);
     };
     this.conn.onMessage = (m) => this.handle(m);
+  }
+
+  /** On every (re)connect: re-auth the stored guest profile, or mint a new one. */
+  private authOrCreateProfile(): void {
+    const raw = localStorage.getItem("qr.profile");
+    if (raw) {
+      try {
+        const { id, secret } = JSON.parse(raw) as { id?: string; secret?: string };
+        if (id && secret) { this.conn.send({ type: "authProfile", id, secret }); return; }
+      } catch { /* malformed — fall through and create a fresh one */ }
+    }
+    this.conn.send({ type: "createProfile", name: localStorage.getItem("qr.name") || "Player" });
+  }
+
+  /** Authoritative profile from the server. Persist the secret (create only),
+   *  keep the saved name in sync, and refresh any open profile/lobby UI. */
+  private onProfile(profile: PublicProfile, secret?: string): void {
+    this.profile = profile;
+    if (secret) {
+      try { localStorage.setItem("qr.profile", JSON.stringify({ id: profile.id, secret })); } catch { /* ignore */ }
+    }
+    try { localStorage.setItem("qr.name", profile.name); } catch { /* ignore */ }
+    this.profileCard.setProfile(profile);
+    this.lobby.setProfile(profile);
+    this.lobby.setName(profile.name);
+  }
+
+  /** The entry name field edits the profile name (the server's source of truth),
+   *  so push a rename before the room message when it changed. */
+  private syncName(name: string): void {
+    const n = name.trim();
+    if (n && this.profile && n !== this.profile.name) this.conn.send({ type: "updateProfile", name: n });
   }
 
   private handle(m: ServerMessage): void {
@@ -226,6 +280,17 @@ class App {
       case "jukebox":
         this.onJukebox(m.index, m.playing);
         break;
+      case "profile":
+        this.onProfile(m.profile, m.secret);
+        break;
+      case "profileError":
+        // Stored token is stale (e.g. the DB was reset) — drop it and start fresh.
+        try { localStorage.removeItem("qr.profile"); } catch { /* ignore */ }
+        this.conn.send({ type: "createProfile", name: localStorage.getItem("qr.name") || "Player" });
+        break;
+      case "friends":
+        this.profileCard.setFriends(m.friends);
+        break;
       case "pong":
         this.hud.setLatency(Math.max(0, Date.now() - this.pingAt));
         break;
@@ -237,19 +302,52 @@ class App {
     }
   }
 
-  private onKicked(): void {
+  private goHome(): void {
+    this.conn.send({ type: "leaveRoom" });
     this.token = "";
     this.code = "";
     this.inGame = false;
     this.outroActive = false;
+    this.state = null;
+    this.selectedId = null;
+    this.pending = null;
+    this.candidates.clear();
+    this.perfectThemeActiveTurn = null;
     this.audio.stopOutro();
-    this.audio.stopIngameMusic(); // hard-stop the bed so it doesn't bleed into the lobby
+    this.audio.stopIngameMusic();
     this.audio.fadePieceTheme();
     this.jukebox.hide();
     this.jukeLoadedUrl = null;
     location.hash = "";
     this.results.hide();
     this.hud.clearBanner();
+    this.hud.hide();
+    this.panel.hide();
+    this.view.setBoardVisible(false);
+    this.lobby.showEntry();
+    this.audio.startLobbyMusic();
+  }
+
+  private onKicked(): void {
+    this.token = "";
+    this.code = "";
+    this.inGame = false;
+    this.outroActive = false;
+    this.state = null;
+    this.selectedId = null;
+    this.pending = null;
+    this.candidates.clear();
+    this.audio.stopOutro();
+    this.audio.stopIngameMusic();
+    this.audio.fadePieceTheme();
+    this.jukebox.hide();
+    this.jukeLoadedUrl = null;
+    location.hash = "";
+    this.results.hide();
+    this.hud.clearBanner();
+    this.hud.hide();
+    this.panel.hide();
+    this.view.setBoardVisible(false);
     this.lobby.showEntry();
     this.hud.toast("You were removed from the room by the host");
   }
@@ -416,7 +514,12 @@ class App {
         case "orbCollected":  this.audio.play("orb"); break;
         case "orbsSpawned":   this.audio.play("orbSpawn"); break;
         // powerActivated cast is handled in onState (immediate feedback / cinematic-owned).
-        case "gameOver":      this.audio.play(e.winner === this.youId ? "win" : "lose"); break;
+        case "gameOver": {
+          const myTeam = this.state?.players.find((p) => p.id === this.youId)?.team ?? null;
+          const won = e.winningTeam != null ? myTeam === e.winningTeam : e.winner === this.youId;
+          this.audio.play(won ? "win" : "lose");
+          break;
+        }
         default: break;
       }
     }

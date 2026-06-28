@@ -2,9 +2,9 @@
 // applies one player action, returning the events it produced. The server is the
 // only caller that mutates real state with this.
 
-import { PLAYER_COLORS } from "./constants";
+import { PLAYER_COLORS, TEAMS_BOARD } from "./constants";
 import { resolveBoard } from "./maps";
-import { createTiles, orbAt, pieceAt, placeStartingPieces } from "./board";
+import { createTiles, orbAt, pieceAt, placeStartingPieces, placeTeamStartingPieces } from "./board";
 import { GamePhase } from "./types";
 import type { GameState } from "./types";
 import { makeRng } from "./rng";
@@ -21,6 +21,8 @@ import { playerName, pushLog } from "./util";
 export interface PlayerSeed {
   id: string;
   name: string;
+  color?: string; // resolved (collision-free) piece colour; falls back to the seat default
+  team?: number;  // teams mode: which squad this player belongs to (omit for FFA)
 }
 
 export interface IntentResult {
@@ -29,7 +31,8 @@ export interface IntentResult {
 }
 
 export function createGame(seed: number, seeds: PlayerSeed[], mapId?: string, playerCount?: number): GameState {
-  const board = resolveBoard(mapId, playerCount ?? seeds.length);
+  const isTeams = seeds.some((s) => s.team != null);
+  const board = isTeams ? TEAMS_BOARD : resolveBoard(mapId, playerCount ?? seeds.length);
 
   const state: GameState = {
     phase: GamePhase.Playing,
@@ -41,7 +44,8 @@ export function createGame(seed: number, seeds: PlayerSeed[], mapId?: string, pl
     players: seeds.map((s, i) => ({
       id: s.id,
       name: s.name,
-      color: PLAYER_COLORS[i % PLAYER_COLORS.length],
+      color: s.color ?? PLAYER_COLORS[i % PLAYER_COLORS.length],
+      team: s.team ?? null,
       seat: i,
       alive: true,
       connected: true,
@@ -55,6 +59,7 @@ export function createGame(seed: number, seeds: PlayerSeed[], mapId?: string, pl
     selectedPieceId: null,
     turnDeadline: null,
     winner: null,
+    winningTeam: null,
     rng: makeRng(seed),
     nextPieceId: 0,
     nextOrbId: 0,
@@ -62,7 +67,11 @@ export function createGame(seed: number, seeds: PlayerSeed[], mapId?: string, pl
     log: [],
   };
 
-  placeStartingPieces(state, state.players.map((p) => p.id), board);
+  if (isTeams) {
+    placeTeamStartingPieces(state, seeds.map((s) => ({ id: s.id, team: s.team ?? 0 })), TEAMS_BOARD.piecesPerTeam);
+  } else {
+    placeStartingPieces(state, state.players.map((p) => p.id), board as Parameters<typeof placeStartingPieces>[2]);
+  }
   rebuildTurnOrder(state);
   pushLog(state, "system", "Game started");
   return state;

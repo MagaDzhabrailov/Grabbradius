@@ -40,6 +40,10 @@ export class PowerPanel {
     this.root.style.display = "";
   }
 
+  hide(): void {
+    this.root.style.display = "none";
+  }
+
   private setTab(t: "my" | "pool"): void {
     this.tab = t;
     [...this.tabsEl.children].forEach((c, i) => c.classList.toggle("active", (t === "my") === (i === 0)));

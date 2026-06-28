@@ -6,9 +6,11 @@ import { attachPanelChrome } from "./panelchrome";
 export interface HudCallbacks {
   onChat: (text: string) => void;
   onResign: () => void;
+  onLeave: () => void;
   onToggleMute: () => boolean;
   getVolume: () => number;
   setVolume: (v: number) => void;
+  onProfile: () => void;
 }
 
 const RING_R = 21;
@@ -59,12 +61,14 @@ export class Hud {
     this.muteBtn = h("button", { class: "wbtn", onclick: () => { const m = this.cb.onToggleMute(); this.muteBtn.textContent = m ? "🔇  Muted" : "🔊  Sound on"; } }, ["🔊  Sound on"]);
     this.settingsPop = this.makeSettingsPopover();
     const settingsBtn = h("button", { class: "icon", title: "Settings", onclick: () => this.settingsPop.classList.toggle("open") }, ["⚙"]);
+    const profileBtn = h("button", { class: "icon", title: "Profile", onclick: () => this.cb.onProfile() }, ["👤"]);
     const resignBtn = h("button", { class: "icon", title: "Resign", onclick: () => { if (confirm("Resign this game?")) this.cb.onResign(); } }, ["🏳"]);
+    const leaveBtn = h("button", { class: "icon", title: "Leave game", onclick: () => { if (confirm("Leave the game and return to the home screen?")) this.cb.onLeave(); } }, ["🚪"]);
     const fsBtn = h("button", { class: "icon", title: "Fullscreen", onclick: () => this.toggleFullscreen() }, ["⛶"]);
 
     const head = h("div", { class: "hud-head" }, [
       h("span", { class: "logo tiny" }, ["GRABBRADIUS"]),
-      h("div", { class: "controls" }, [settingsBtn, fsBtn, resignBtn]),
+      h("div", { class: "controls" }, [profileBtn, settingsBtn, fsBtn, resignBtn, leaveBtn]),
     ]);
 
     this.leftPanel = h("div", { class: "panel hud-left", style: "display:none" }, [
@@ -134,6 +138,10 @@ export class Hud {
 
   show(): void {
     this.leftPanel.style.display = "";
+  }
+
+  hide(): void {
+    this.leftPanel.style.display = "none";
   }
 
   /** Brief full-screen "YOUR TURN" sweep (called from main when your turn opens). */

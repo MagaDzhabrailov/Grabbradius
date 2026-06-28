@@ -2,10 +2,12 @@
 // ("title cards"), and a rematch vote that unlocks after a short cooldown.
 
 import type { ClientGameState, MatchSummary } from "@quadradius/shared";
+import { TEAM_NAMES } from "@quadradius/shared";
 import { avatar, clear, h } from "./dom";
 
 export interface ResultsCallbacks {
   onRematch: (vote: boolean) => void;
+  onLeave: () => void;
 }
 
 const COOLDOWN_MS = 5000;
@@ -83,9 +85,21 @@ export class ResultsUI {
   private renderStatic(state: ClientGameState): void {
     clear(this.root);
     const sum = state.summary;
-    const winner = state.players.find((p) => p.id === state.winner);
-    const youWon = state.winner === state.youId;
-    const headline = state.winner ? (youWon ? "Victory" : `${winner?.name ?? "—"} wins`) : "Draw";
+    let youWon: boolean;
+    let headline: string;
+    if (state.winningTeam != null) {
+      // Teams mode: win/lose by squad.
+      const myTeam = state.players.find((p) => p.id === state.youId)?.team ?? null;
+      youWon = myTeam === state.winningTeam;
+      headline = youWon ? "Victory" : `${TEAM_NAMES[state.winningTeam] ?? "Enemy team"} wins`;
+    } else if (state.winner) {
+      const winner = state.players.find((p) => p.id === state.winner);
+      youWon = state.winner === state.youId;
+      headline = youWon ? "Victory" : `${winner?.name ?? "—"} wins`;
+    } else {
+      youWon = false;
+      headline = "Draw";
+    }
 
     const card = h("div", { class: "results-card" + (youWon ? " win" : "") });
 
@@ -106,10 +120,14 @@ export class ResultsUI {
       this.cb.onRematch(!mine);
     });
 
+    const leaveBtn = h("button", { class: "btn leave-btn", onclick: () => {
+      if (confirm("Leave and return to the home screen?")) this.cb.onLeave();
+    } }, ["← Home"]);
+
     card.append(h("div", { class: "res-foot" }, [
       this.voteRowEl,
       this.tallyEl,
-      this.rematchBtn,
+      h("div", { class: "res-actions" }, [this.rematchBtn, leaveBtn]),
       h("p", { class: "res-hint" }, ["matsumoto rangiku is the best"]),
     ]));
 
