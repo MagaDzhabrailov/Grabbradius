@@ -32,7 +32,6 @@ const BASE_MORPH = 0.018;     // idle gelatin wobble amplitude
 // opt-in. Flying cinematic blobs always stay on the cheap shader body.
 let useGlass = false;
 export function setOrbRefraction(on: boolean): void { useGlass = on; }
-export function orbRefractionEnabled(): boolean { return useGlass; }
 
 // ── Shaders ───────────────────────────────────────────────────────────────────
 

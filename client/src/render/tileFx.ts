@@ -168,54 +168,6 @@ const ABYSS_FRAG = /* glsl */ `
   }
 `;
 
-// ── Acid crater (burnt void carved into the tile top) ─────────────────────────
-// A void hole eaten into the tile surface — NOT a circular disc. Layered simplex
-// around the rim gives every crater a different corroded outline; a depth gradient
-// (black core → charred lip) fakes the pit going down; a faint ember churns deep
-// inside; a charred band scorches the surviving tile around the lip. uForm 0→1
-// grows the hole (acid animation); persistent holes sit at uForm = 1.
-const CRATER_FRAG = /* glsl */ `
-  uniform float uTime;
-  uniform float uForm;
-  uniform float uSeed;
-  varying vec2 vUv;
-  ${SNOISE}
-  void main(){
-    vec2 p = vUv * 2.0 - 1.0;
-    float r = length(p);
-    float a = atan(p.y, p.x);
-    // Irregular corroded edge — layered simplex sampled around the rim (seeded per tile).
-    float wob =
-        0.20 * snoise(vec3(cos(a) * 1.6, sin(a) * 1.6, uSeed))
-      + 0.11 * snoise(vec3(cos(a) * 3.3, sin(a) * 3.3, uSeed * 1.7 + 4.0))
-      + 0.06 * snoise(vec3(cos(a) * 6.1, sin(a) * 6.1, uSeed * 2.3 + 9.0));
-    float baseR  = 0.60 + wob;             // jagged radius ~0.4..0.85
-    float craterR = uForm * baseR;
-    if (r > craterR + 0.32) discard;       // nothing to draw this far out
-
-    float inside   = smoothstep(craterR + 0.025, craterR - 0.02, r);
-    float charBand = smoothstep(craterR + 0.28, craterR + 0.01, r) * (1.0 - inside);
-    if (inside < 0.003 && charBand < 0.003) discard;
-
-    // Depth: 0 at centre (deepest/black) → 1 at the lip.
-    float tC = clamp(r / max(craterR, 0.001), 0.0, 1.0);
-    vec3 voidCol = mix(vec3(0.0), vec3(0.05, 0.02, 0.008), pow(tC, 2.2));
-    // Concave lip highlight — a thin warm ring just inside the edge fakes the bevel.
-    float lip = smoothstep(craterR * 0.72, craterR * 0.93, r) * inside;
-    voidCol += vec3(0.18, 0.06, 0.015) * lip;
-    // Faint living ember pulsing deep in the pit.
-    float churn = snoise(vec3(p * 2.2, uTime * 0.3)) * 0.5 + 0.5;
-    float ember = (1.0 - tC) * (1.0 - tC) * (0.45 + 0.55 * sin(uTime * 1.4 + uSeed * 3.0));
-    voidCol += vec3(0.22, 0.06, 0.012) * ember * churn * 0.5;
-
-    // Corroded char ring on the surviving tile surface.
-    vec3 charCol = vec3(0.028, 0.016, 0.011);
-    vec3 col = voidCol * inside + charCol * charBand;
-    float alpha = max(inside * 0.99, charBand * 0.8);
-    gl_FragColor = vec4(col, alpha);
-  }
-`;
-
 // ── Wall shimmer scanline (SIDE faces) ────────────────────────────────────────
 // Additive overlay on the VERTICAL side faces of raised tiles (top face stays clean).
 // The board camera is near top-down, so a plain side scanline reads almost edge-on;
@@ -329,18 +281,6 @@ export function createAbyssMaterial(): THREE.ShaderMaterial {
     uniforms: { uTime: { value: 0 }, uGlow: { value: new THREE.Color(0xff4326) } },
     vertexShader: UV_VERT,
     fragmentShader: ABYSS_FRAG,
-    transparent: true,
-    depthWrite: false,
-  });
-}
-
-/** Irregular burnt void carved into a tile top (acid holes). `seed` varies the
- *  corroded outline per tile; `uForm` 0→1 grows the hole, then stays at 1. */
-export function createCraterMaterial(seed: number): THREE.ShaderMaterial {
-  return new THREE.ShaderMaterial({
-    uniforms: { uTime: { value: 0 }, uForm: { value: 1 }, uSeed: { value: seed } },
-    vertexShader: UV_VERT,
-    fragmentShader: CRATER_FRAG,
     transparent: true,
     depthWrite: false,
   });

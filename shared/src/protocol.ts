@@ -63,7 +63,6 @@ export interface ClientPiece {
   x: number;
   y: number;
   disabled: boolean; // EMP state is public (activations are logged)
-  invisible?: boolean; // own invisible pieces render translucent
   // Public power-up cues, visible to everyone (permanent buffs show on the piece):
   cueJumpProof?: boolean;
   cueClimb?: boolean;
@@ -108,6 +107,7 @@ export interface ClientGameState {
   winningTeam: number | null; // teams mode: winning squad index (null in FFA / draw)
   youId: string;
   hostId: string; // the room host — only they may drive the jukebox / start / kick
+  sandbox?: boolean; // dev/sandbox room: god-mode controls + no win-end (see Room.sandbox)
   log: LogEntry[];
   // Present once the game has ended (phase === "ended"):
   summary?: MatchSummary | null;
@@ -196,6 +196,12 @@ export type ClientMessage =
   | { type: "intent"; intent: Intent }
   | { type: "debugGivePowers" }
   | { type: "debugGivePower"; powerId: string; pieceId?: string }
+  // --- sandbox / dev-mode (only honoured in a sandbox room) ---
+  | { type: "createSandbox" }                                  // spin up a solo dev game with inert bots
+  | { type: "debugSpawnPiece"; x: number; y: number; owner: string } // place a piece for any player
+  | { type: "debugRemovePiece"; pieceId: string }
+  | { type: "debugClearPieces"; owner?: string }               // wipe all pieces (or just one owner's)
+  | { type: "debugResetBoard" }                                // re-seed a fresh sandbox board
   | { type: "leaveRoom" }
   | { type: "ping" };
 

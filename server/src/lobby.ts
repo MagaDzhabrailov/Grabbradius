@@ -2,9 +2,9 @@
 // client messages to the right room.
 
 import { WebSocket } from "ws";
-import { QUADRADIUS_VERSION, sanitizeSelection } from "@quadradius/shared";
+import { DEFAULT_MAP_ID, QUADRADIUS_VERSION, sanitizeSelection } from "@quadradius/shared";
 import type { ClientMessage } from "@quadradius/shared";
-import { Room } from "./room";
+import { Room, SANDBOX_BOTS } from "./room";
 import { ProfileStore } from "./profiles";
 import { randomCode, send } from "./net";
 
@@ -13,6 +13,18 @@ interface ClientCtx {
   playerId: string | null;
   profileId: string | null; // bound by createProfile / authProfile
 }
+
+// Sandbox + debug messages are dev-only. They're honoured when running the dev
+// server (`npm run dev` → npm_lifecycle_event === "dev") or with an explicit
+// QR_SANDBOX=1 opt-in; a production `npm start` build silently ignores them.
+// Evaluated per-message (not cached) so a test can flip the env var before sending.
+function devToolsEnabled(): boolean {
+  return process.env.QR_SANDBOX === "1" || process.env.npm_lifecycle_event === "dev";
+}
+const DEV_MESSAGES = new Set<ClientMessage["type"]>([
+  "createSandbox", "debugSpawnPiece", "debugRemovePiece", "debugClearPieces",
+  "debugResetBoard", "debugGivePowers", "debugGivePower",
+]);
 
 export class Hub {
   private rooms = new Map<string, Room>();
@@ -35,7 +47,7 @@ export class Hub {
     const room = this.rooms.get(ctx.roomCode);
     if (!room) return;
     room.onDisconnect(ctx.playerId);
-    if (!room.hasConnected()) this.rooms.delete(room.code);
+    if (!room.hasConnected()) { room.dispose(); this.rooms.delete(room.code); }
   }
 
   onMessage(ws: WebSocket, raw: string): void {
@@ -47,6 +59,8 @@ export class Hub {
     }
     const ctx = this.clients.get(ws);
     if (!ctx) return;
+
+    if (DEV_MESSAGES.has(msg.type) && !devToolsEnabled()) return; // dev/sandbox tools off in production
 
     switch (msg.type) {
       case "createRoom":
@@ -97,6 +111,16 @@ export class Hub {
         return this.withRoom(ctx, (room) => room.debugGivePowers(ctx.playerId!));
       case "debugGivePower":
         return this.withRoom(ctx, (room) => room.debugGivePower(ctx.playerId!, msg.powerId, msg.pieceId));
+      case "createSandbox":
+        return this.createSandbox(ws, ctx);
+      case "debugSpawnPiece":
+        return this.withRoom(ctx, (room) => room.spawnPiece(msg.owner, msg.x, msg.y));
+      case "debugRemovePiece":
+        return this.withRoom(ctx, (room) => room.removePiece(msg.pieceId));
+      case "debugClearPieces":
+        return this.withRoom(ctx, (room) => room.clearPieces(msg.owner));
+      case "debugResetBoard":
+        return this.withRoom(ctx, (room) => room.resetSandbox());
       case "leaveRoom":
         return this.leaveRoom(ws, ctx);
       case "ping":
@@ -111,7 +135,7 @@ export class Hub {
     const room = this.rooms.get(ctx.roomCode);
     if (room) {
       room.onDisconnect(ctx.playerId);
-      if (!room.hasConnected()) this.rooms.delete(room.code);
+      if (!room.hasConnected()) { room.dispose(); this.rooms.delete(room.code); }
     }
     ctx.roomCode = null;
     ctx.playerId = null;
@@ -213,6 +237,31 @@ export class Hub {
     ctx.playerId = m.id;
     send(ws, { type: "roomJoined", code, youId: m.id, token: m.token, lobby: room.lobbyView() });
     room.broadcastLobby();
+  }
+
+  /** Spin up a solo sandbox/dev room: the human + inert bots, auto-started, no
+   *  lobby. All god-mode + board-editing handlers are gated to rooms created here. */
+  private createSandbox(ws: WebSocket, ctx: ClientCtx): void {
+    // Detach from any current room first (e.g. recreating after a server restart).
+    if (ctx.roomCode && ctx.playerId) {
+      const prev = this.rooms.get(ctx.roomCode);
+      if (prev) {
+        prev.onDisconnect(ctx.playerId);
+        if (!prev.hasConnected()) { prev.dispose(); this.rooms.delete(prev.code); }
+      }
+      ctx.roomCode = null;
+      ctx.playerId = null;
+    }
+    let code = randomCode();
+    while (this.rooms.has(code)) code = randomCode();
+    const room = new Room(code, DEFAULT_MAP_ID, SANDBOX_BOTS + 1, this.store, "ffa", true);
+    this.rooms.set(code, room);
+    const m = room.addMember("You", ws, ctx.profileId);
+    room.seedSandboxBots();
+    ctx.roomCode = code;
+    ctx.playerId = m.id;
+    send(ws, { type: "roomJoined", code, youId: m.id, token: m.token, lobby: room.lobbyView() });
+    room.startSandbox();
   }
 
   private joinRoom(ws: WebSocket, ctx: ClientCtx, code: string, name: string): void {

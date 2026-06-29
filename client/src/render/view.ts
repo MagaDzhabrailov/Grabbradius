@@ -1594,12 +1594,6 @@ export class View {
     pv.ownerTurn = state.phase === "playing" && p.owner === state.currentPlayerId;
     for (const m of pv.motes.children) ((m as THREE.Sprite).material as THREE.SpriteMaterial).color.copy(color);
 
-    // Own invisible pieces render translucent so you know they're hidden from foes.
-    const invis = p.owner === state.youId && !!p.invisible;
-    const bodyMat = pv.body.material as THREE.MeshStandardMaterial;
-    bodyMat.opacity = invis ? 0.4 : 1;
-    pv.glowMat.opacity = invis ? 0.5 : 1;
-
     // Perfect Piece: all four permanent flags active simultaneously.
     const isPerfect = !!p.cueJumpProof && !!p.cueClimb && !!p.cueDiagonal && (p.cueGrow ?? 0) > 0;
     if (isPerfect !== pv.perfectCell) {
@@ -1835,7 +1829,7 @@ export class View {
 
   /** Shared (everyone-sees) selection — a white square on the spotlighted piece's
    *  tile, driven by state.selectedPieceId. Falls back to hidden if the piece isn't
-   *  visible to this client (e.g. an invisible enemy piece). */
+   *  in this client's view (e.g. it was just captured). */
   setSharedSelection(pieceId: string | null): void {
     const p = pieceId && this.state ? this.state.pieces.find((q) => q.id === pieceId) : null;
     if (!p || !this.state) {

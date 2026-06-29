@@ -4,6 +4,7 @@
 
 import { WebSocket } from "ws";
 import {
+  DEFAULT_MAP_ID,
   GamePhase,
   MIN_PLAYERS,
   PLAYER_COLORS,
@@ -13,7 +14,9 @@ import {
   ZERO_STATS,
   applyIntent,
   applyPickup,
+  areAllies,
   createGame,
+  defaultFlags,
   isColorUnlocked,
   piecesOf,
   playerName,
@@ -23,7 +26,7 @@ import {
 import type { GameEvent, GameMode, GameState, Intent, LobbyPlayer, LobbyView, MatchSummary, PlayerMatchStat } from "@quadradius/shared";
 import { TurnClock } from "./clock";
 import { ProfileStore } from "./profiles";
-import { buildClientState, cleanName, randomToken, send, shortId } from "./net";
+import { buildClientState, cleanName, computeSharedState, randomToken, send, shortId } from "./net";
 
 interface StatAccum { captures: number; orbs: number; powers: number; lost: number }
 
@@ -36,13 +39,20 @@ export interface Member {
   team: number | null; // chosen squad in teams mode (null until picked / FFA)
   ready: boolean;
   connected: boolean;
+  bot?: boolean;       // sandbox: an inert dummy opponent (no socket, never acts)
   ws: WebSocket | null;
 }
+
+/** Sandbox tuning: a solo dev game seats the human + this many inert bots, each
+ *  starting with a handful of pieces so the board is clean but not empty. */
+export const SANDBOX_BOTS = 3;
+const SANDBOX_PIECES_PER_PLAYER = 4;
 
 export class Room {
   readonly code: string;
   readonly mapId: string;
   readonly mode: GameMode;
+  readonly sandbox: boolean;
   playerCount: number;
   hostId = "";
   members = new Map<string, Member>();
@@ -63,12 +73,62 @@ export class Room {
   // can tell a fresh "play this track now" apart from a mere play/pause toggle.
   private jukebox = { index: 0, playing: false, nonce: 0 };
 
-  constructor(code: string, mapId: string, playerCount: number, store: ProfileStore, mode: GameMode = "ffa") {
+  constructor(code: string, mapId: string, playerCount: number, store: ProfileStore, mode: GameMode = "ffa", sandbox = false) {
     this.code = code;
     this.mapId = mapId;
     this.playerCount = playerCount;
     this.store = store;
     this.mode = mode;
+    this.sandbox = sandbox;
+  }
+
+  // --- sandbox / dev mode -------------------------------------------------
+  /** Seat an inert dummy opponent (no socket, never takes a turn). */
+  addBot(name: string): Member {
+    const m: Member = {
+      id: shortId(),
+      name: cleanName(name),
+      token: randomToken(),
+      color: this.freeColor(),
+      team: null,
+      ready: true,
+      connected: false,
+      bot: true,
+      ws: null,
+    };
+    this.members.set(m.id, m);
+    return m;
+  }
+
+  /** Seat the default roster of inert bots for a fresh sandbox. */
+  seedSandboxBots(): void {
+    for (let i = 0; i < SANDBOX_BOTS; i++) this.addBot(`Dummy ${i + 1}`);
+  }
+
+  /** Kick off (or restart) the sandbox match: a fresh board with a handful of
+   *  pieces per player, no turn clock, and win/elimination disabled. */
+  startSandbox(): void {
+    const seats = [...this.members.values()];
+    this.beginGame(seats);
+    const g = this.game!;
+    g.sandbox = true;
+    g.turnDeadline = null;     // no countdown pressure while tinkering
+    this.trimSandboxPieces();  // thin the starting armies down to a clean few each
+    this.broadcastState([]);
+    this.broadcastJukebox();
+  }
+
+  /** Keep only the first N pieces per owner (nearest each home edge), so the board
+   *  starts clean and you spawn the rest with the debug tools. */
+  private trimSandboxPieces(): void {
+    if (!this.game) return;
+    const kept = new Map<string, number>();
+    for (const id of Object.keys(this.game.pieces)) {
+      const owner = this.game.pieces[id].owner;
+      const n = kept.get(owner) ?? 0;
+      if (n >= SANDBOX_PIECES_PER_PLAYER) delete this.game.pieces[id];
+      else kept.set(owner, n + 1);
+    }
   }
 
   // --- membership ---------------------------------------------------------
@@ -336,15 +396,34 @@ export class Room {
       send(this.members.get(playerId)?.ws ?? null, { type: "error", message: "No game in progress" });
       return;
     }
+    // Sandbox god-mode: act AS whoever owns the targeted piece (and make it their
+    // turn) so a single human can drive any piece, anytime, with powers.
+    const actorId = this.sandbox ? this.sandboxImpersonate(playerId, intent) : playerId;
     const owners = this.ownerSnapshot();
-    const { events, error } = applyIntent(this.game, playerId, intent, Date.now());
+    const { events, error } = applyIntent(this.game, actorId, intent, Date.now());
     if (error) {
       send(this.members.get(playerId)?.ws ?? null, { type: "error", message: error });
       return;
     }
-    this.accrue(playerId, events, owners);
+    this.accrue(actorId, events, owners);
+    if (this.sandbox) this.game.turnDeadline = null; // sandbox never runs the clock
     this.broadcastState(events);
     this.syncClock();
+  }
+
+  /** Make the targeted piece's owner the current (alive) player so the human can
+   *  control every piece in a sandbox room. Returns the id to act as. */
+  private sandboxImpersonate(humanId: string, intent: Intent): string {
+    const g = this.game!;
+    let owner: string | undefined;
+    if (intent.type === "move" || intent.type === "activatePower") owner = g.pieces[intent.pieceId]?.owner;
+    else if (intent.type === "select" && intent.pieceId) owner = g.pieces[intent.pieceId]?.owner;
+    const actor = owner ?? humanId;
+    g.currentPlayerId = actor;
+    g.movedThisTurn = false;
+    const pl = g.players.find((p) => p.id === actor);
+    if (pl) pl.alive = true;
+    return actor;
   }
 
   // --- match analytics ----------------------------------------------------
@@ -363,7 +442,11 @@ export class Room {
       else if (e.type === "captured") {
         const victimOwner = owners.get(e.pieceId);
         if (victimOwner) this.bump(victimOwner, "lost");
-        if (e.cause !== "resign") this.bump(actorId, "captures");
+        // Credit a "capture" only for taking an ENEMY piece — never your own (lava /
+        // Kamikaze / Cluster Bomb self-kills) or a teammate; resign forfeits aren't kills.
+        if (e.cause !== "resign" && victimOwner && this.game && !areAllies(this.game, actorId, victimOwner)) {
+          this.bump(actorId, "captures");
+        }
       }
     }
   }
@@ -418,7 +501,7 @@ export class Room {
   }
 
   private syncClock(): void {
-    if (!this.game) return;
+    if (!this.game || this.sandbox) return; // sandbox turns never time out
     this.clock.schedule(this.game.turnDeadline, () => this.onTimeout());
   }
 
@@ -444,12 +527,46 @@ export class Room {
 
   debugGivePower(playerId: string, powerId: string, pieceId?: string): void {
     if (!this.game) return;
-    const pieces = piecesOf(this.game, playerId);
-    if (!pieces.length) return;
-    const target = pieceId ? pieces.find((p) => p.id === pieceId) : pieces[0];
+    // Sandbox: a pieceId may belong to any player (you control them all), so look it
+    // up globally; outside sandbox, fall back to one of the requester's own pieces.
+    const target = pieceId
+      ? this.game.pieces[pieceId]
+      : piecesOf(this.game, playerId)[0];
     if (!target) return;
     applyPickup(target, powerId);
     this.broadcastState([]);
+  }
+
+  // --- sandbox board editing (no-ops outside a sandbox room) --------------
+  spawnPiece(owner: string, x: number, y: number): void {
+    if (!this.sandbox || !this.game) return;
+    const g = this.game;
+    if (x < 0 || y < 0 || x >= g.width || y >= g.height) return;
+    if (Object.values(g.pieces).some((p) => p.x === x && p.y === y)) return; // tile occupied
+    if (!g.players.some((p) => p.id === owner)) return;                       // unknown owner
+    const id = "p" + g.nextPieceId++;
+    g.pieces[id] = { id, owner, x, y, powers: [], flags: defaultFlags() };
+    const pl = g.players.find((p) => p.id === owner);
+    if (pl) pl.alive = true; // revive an owner you'd previously wiped out
+    this.broadcastState([]);
+  }
+
+  removePiece(pieceId: string): void {
+    if (!this.sandbox || !this.game || !this.game.pieces[pieceId]) return;
+    delete this.game.pieces[pieceId];
+    this.broadcastState([]);
+  }
+
+  clearPieces(owner?: string): void {
+    if (!this.sandbox || !this.game) return;
+    for (const id of Object.keys(this.game.pieces)) {
+      if (!owner || this.game.pieces[id].owner === owner) delete this.game.pieces[id];
+    }
+    this.broadcastState([]);
+  }
+
+  resetSandbox(): void {
+    if (this.sandbox) this.startSandbox();
   }
 
   // --- connection lifecycle ----------------------------------------------
@@ -491,9 +608,16 @@ export class Room {
     this.recordIfEnded();
     const summary = this.summary();
     const rematchReady = [...this.rematchVotes];
+    const shared = computeSharedState(this.game); // territory + piece counts: computed once, reused for every recipient
     for (const m of this.members.values()) {
       if (!m.ws) continue;
-      send(m.ws, { type: "state", state: buildClientState(this.game, m.id, { summary, rematchReady, hostId: this.hostId }), events });
+      send(m.ws, { type: "state", state: buildClientState(this.game, m.id, { summary, rematchReady, hostId: this.hostId, ...shared }), events });
     }
+  }
+
+  /** Tear-down when the room is abandoned: stop the turn clock so it can't keep
+   *  rescheduling itself and pinning this Room (and its GameState) in memory. */
+  dispose(): void {
+    this.clock.clear();
   }
 }

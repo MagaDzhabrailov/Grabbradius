@@ -30,6 +30,7 @@ export function updateElimination(state: GameState, events: GameEvent[]): void {
 /** Ends the game if one (or zero) sides remain. In teams mode a "side" is a team
  *  (a team survives while any member has pieces). Returns true if ended. */
 export function checkWin(state: GameState, events: GameEvent[]): boolean {
+  if (state.sandbox) return false; // sandbox/dev rooms never end — keep tinkering after a wipe
   const alive = state.players.filter((p) => p.alive);
   const isTeams = state.players.some((p) => p.team != null);
 

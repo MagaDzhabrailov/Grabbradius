@@ -6,6 +6,7 @@ import {
   mapsForCount,
   resolveBoard,
   sanitizeSelection,
+  ELEV_MAX,
   GamePhase,
   MAX_GROW,
   POWER_RESOLVERS,
@@ -116,52 +117,45 @@ describe("aoe selectors", () => {
 // --- power resolvers -------------------------------------------------------
 
 describe("power resolvers", () => {
-  it("Teleport moves to an empty tile and rejects bad targets", () => {
+  it("Teleport jumps the piece to a random empty tile (target ignored)", () => {
     const s = freshState();
     const p = put(s, "a", "A", 5, 4);
     put(s, "b", "B", 1, 1);
     const events: GameEvent[] = [];
-    expect(POWER_RESOLVERS[PowerId.Teleport]!({ state: s, piece: p, target: { x: 8, y: 6 }, now: 0, events })).toBeNull();
-    expect(p.x).toBe(8);
-    expect(p.y).toBe(6);
-    expect(POWER_RESOLVERS[PowerId.Teleport]!({ state: s, piece: p, target: { x: 1, y: 1 }, now: 0, events })).toMatch(/occupied/i);
+    expect(POWER_RESOLVERS[PowerId.Teleport]!({ state: s, piece: p, target: {}, now: 0, events })).toBeNull();
+    // Landed on a different, empty, Normal tile (the destination is RNG-chosen).
+    expect(p.x !== 5 || p.y !== 4).toBe(true);
+    expect(tileAt(s, p.x, p.y).kind).toBe(TileKind.Normal);
+    expect(Object.values(s.pieces).filter((q) => q.x === p.x && q.y === p.y)).toHaveLength(1);
   });
 
-  it("Raise/Lower changes an adjacent tile and clamps", () => {
+  it("Raise/Lower changes the tile under the piece and clamps at the cap", () => {
     const s = freshState();
     const p = put(s, "a", "A", 5, 4);
     const ev: GameEvent[] = [];
-    POWER_RESOLVERS[PowerId.RaiseLowerTile]!({ state: s, piece: p, target: { x: 5, y: 5, delta: 1 }, now: 0, events: ev });
-    expect(tileAt(s, 5, 5).elevation).toBe(1);
-    expect(POWER_RESOLVERS[PowerId.RaiseLowerTile]!({ state: s, piece: p, target: { x: 0, y: 0, delta: 1 }, now: 0, events: ev })).toMatch(/adjacent/i);
+    expect(POWER_RESOLVERS[PowerId.RaiseLowerTile]!({ state: s, piece: p, target: { delta: 1 }, now: 0, events: ev })).toBeNull();
+    expect(tileAt(s, 5, 4).elevation).toBe(1);
+    POWER_RESOLVERS[PowerId.RaiseLowerTile]!({ state: s, piece: p, target: { delta: 1 }, now: 0, events: ev }); // -> ELEV_MAX
+    expect(tileAt(s, 5, 4).elevation).toBe(ELEV_MAX);
+    expect(POWER_RESOLVERS[PowerId.RaiseLowerTile]!({ state: s, piece: p, target: { delta: 1 }, now: 0, events: ev })).toMatch(/maximum/i);
   });
 
-  it("Wall (row) raises a whole row", () => {
+  it("Wall (row) snaps a whole row to max height", () => {
     const s = freshState();
     const p = put(s, "a", "A", 5, 4);
     POWER_RESOLVERS[rcrVariant(PowerId.Wall, "row")]!({ state: s, piece: p, target: {}, now: 0, events: [] });
-    for (let x = 0; x < s.width; x++) expect(tileAt(s, x, 4).elevation).toBe(1);
+    for (let x = 0; x < s.width; x++) expect(tileAt(s, x, 4).elevation).toBe(ELEV_MAX);
   });
 
-  it("Destroy removes enemies in range (including Jump Proof) but not allies", () => {
-    const s = freshState();
-    const p = put(s, "a", "A", 5, 4);
-    put(s, "e1", "B", 0, 4);
-    const jp = put(s, "e2", "B", 9, 4);
-    jp.flags.jumpProof = true;
-    put(s, "ally", "A", 3, 4);
-    POWER_RESOLVERS[rcrVariant(PowerId.Destroy, "row")]!({ state: s, piece: p, target: {}, now: 0, events: [] });
-    expect(s.pieces["e1"]).toBeUndefined();
-    expect(s.pieces["e2"]).toBeUndefined(); // powers bypass jump proof
-    expect(s.pieces["ally"]).toBeDefined();
-  });
-
-  it("Acidic Blast kills enemies and leaves holes", () => {
+  it("Acidic Blast kills enemies (even Jump Proof) and leaves holes", () => {
     const s = freshState();
     const p = put(s, "a", "A", 5, 4);
     put(s, "e", "B", 5, 5);
+    const jp = put(s, "jp", "B", 4, 4);
+    jp.flags.jumpProof = true;
     POWER_RESOLVERS[rcrVariant(PowerId.AcidicBlast, "radial")]!({ state: s, piece: p, target: {}, now: 0, events: [] });
     expect(s.pieces["e"]).toBeUndefined();
+    expect(s.pieces["jp"]).toBeUndefined(); // powers bypass jump proof
     expect(tileAt(s, 5, 5).kind).toBe(TileKind.Hole);
   });
 
@@ -253,30 +247,35 @@ describe("game flow", () => {
 
   it("lets a power win the game", () => {
     const s = freshState();
-    put(s, "a", "A", 5, 4, [rcrVariant(PowerId.Destroy, "row")]);
+    put(s, "a", "A", 5, 4, [rcrVariant(PowerId.AcidicBlast, "row")]);
     put(s, "b", "B", 0, 4);
-    const res = activate(s, "A", "a", rcrVariant(PowerId.Destroy, "row"), {});
+    const res = activate(s, "A", "a", rcrVariant(PowerId.AcidicBlast, "row"), {});
     expect(res.error).toBeUndefined();
     expect(s.phase).toBe(GamePhase.Ended);
     expect(s.winner).toBe("A");
   });
 
-  it("EMP disables an enemy piece for exactly one of its turns", () => {
+  it("EMP disables an enemy piece for two of its turns", () => {
     const s = freshState();
     put(s, "a", "A", 5, 4, [rcrVariant(PowerId.EmpShock, "radial")]);
-    put(s, "b1", "B", 5, 3);
+    const b1 = put(s, "b1", "B", 5, 3);
     put(s, "b2", "B", 1, 1);
     activate(s, "A", "a", rcrVariant(PowerId.EmpShock, "radial"), {});
-    expect(s.pieces["b1"].flags.disabledForTurns).toBe(1);
+    expect(b1.flags.disabledForTurns).toBe(2);
+    expect(legalMoves(s, b1)).toHaveLength(0);
 
+    // The counter ticks down once at the end of each of the victim's own turns.
     applyIntent(s, "A", { type: "endTurn" }, 0);
     expect(s.currentPlayerId).toBe("B");
-    expect(legalMoves(s, s.pieces["b1"])).toHaveLength(0);
     expect(applyIntent(s, "B", { type: "move", pieceId: "b1", x: 5, y: 2 }, 0).error).toMatch(/disabled/i);
+    applyIntent(s, "B", { type: "move", pieceId: "b2", x: 1, y: 2 }, 0); // B's 1st turn ends -> 2->1
+    expect(b1.flags.disabledForTurns).toBe(1);
 
-    applyIntent(s, "B", { type: "move", pieceId: "b2", x: 1, y: 2 }, 0); // ends B's turn
-    expect(s.pieces["b1"].flags.disabledForTurns).toBe(0);
-    expect(s.currentPlayerId).toBe("A");
+    applyIntent(s, "A", { type: "endTurn" }, 0);
+    expect(applyIntent(s, "B", { type: "move", pieceId: "b1", x: 5, y: 2 }, 0).error).toMatch(/disabled/i);
+    applyIntent(s, "B", { type: "move", pieceId: "b2", x: 1, y: 3 }, 0); // B's 2nd turn ends -> 1->0
+    expect(b1.flags.disabledForTurns).toBe(0);
+    expect(legalMoves(s, b1).length).toBeGreaterThan(0);
   });
 
   it("resign hands the win to the last player standing", () => {

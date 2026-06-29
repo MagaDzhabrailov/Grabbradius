@@ -57,7 +57,6 @@ function stripPowers(p: Piece): void {
   p.flags.climb = false;
   p.flags.jumpProof = false;
   p.flags.growLevel = 0;
-  p.flags.invisible = false;
 }
 
 // --- resolvers (MVP) -------------------------------------------------------
@@ -560,7 +559,7 @@ export function getDef(id: PowerId): PowerDef {
   return POWER_DEFS[id];
 }
 
-/** Build a split power's id, e.g. (Destroy, "row") -> "destroy_row". */
+/** Build a split power's id, e.g. (AcidicBlast, "row") -> "acidic_blast_row". */
 export function rcrVariant(base: PowerId, o: Orientation): PowerId {
   return `${base}_${o}`;
 }

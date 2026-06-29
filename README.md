@@ -10,7 +10,7 @@ port**, so sharing with friends needs only a single port‑forward.
 
 > Full game: board, movement/capture/elevation, the turn timer, self‑hosted 2–6
 > player multiplayer, working HUD, the **glass‑and‑neon visuals** (glass tiles,
-> environment reflections, bloom, space backdrop), and **all 33 powers**
+> environment reflections, bloom, space backdrop), and **all 32 powers**
 > implemented.
 
 ---
@@ -38,6 +38,31 @@ npm run dev        # Vite client (http://localhost:5173) + auto-reloading server
 In dev the page is served by Vite on **5173**; it proxies the realtime `/ws`
 connection to the game server on **8080**. In production (`npm start`) the server
 serves both the page and `/ws` on the single port.
+
+### Sandbox / dev mode (fast iteration)
+
+Testing a change normally means create-lobby → open a second window → join → start.
+**Sandbox mode** skips all of that: click **🧪 Sandbox (dev)** on the entry screen (or it
+auto-resumes — see below) and you drop straight into a running game against a few inert
+bots. It's built for tweaking:
+
+- **Control any piece, any time** — click any piece (yours *or* a bot's) and move it or
+  fire its powers. No turn waiting; the turn clock is off.
+- **Live board editing** via the floating panel (top-centre; press **`` ` ``** to
+  collapse it):
+  - **Spawn** — pick an owner colour, then click a tile to place a piece.
+  - **Delete** — toggle on, then click pieces to remove them.
+  - **Give me all powers**, or pick one and **Give → selected**.
+  - **Clear all** / **Reset** the board.
+- **Never ends** — wiping a side out won't trigger the results screen, so you can keep
+  poking at it.
+- **Refresh-proof** — a page refresh (or a `tsx`/Vite hot-restart after you edit code)
+  drops you **right back into a fresh sandbox**, never the lobby. So the loop is just:
+  edit → save → it reloads → you're testing. Click **Exit sandbox** to return to the
+  normal entry screen.
+
+Sandbox rooms are server-gated: the god-mode and board-editing controls are inert in any
+normal match.
 
 ### Useful scripts
 
@@ -114,9 +139,9 @@ client auto‑uses `wss://` on HTTPS URLs).
 ### Powers (the full GDD pool)
 
 Every ability is collected as its own orb. Like the original game, **Row/Column/
-Radial powers are three separate powers** (e.g. *Destroy Row*, *Destroy Column*,
-*Destroy Radial*) and **Wall** and **Trench** are separate (each as Row/Column) —
-**58 distinct collectible powers** in all. The panel adapts to each:
+Radial powers are three separate powers** (e.g. *Acidic Blast Row*, *Acidic Blast
+Column*, *Acidic Blast Radial*) and **Wall** and **Trench** are separate (each as
+Row/Column) — **55 distinct collectible powers** in all. The panel adapts to each:
 - **Fixed-area** (all the split Row/Col/Radial powers, Wall, Trench, Fault Line,
   Lava…) — a single **Use** button; hover to preview the exact tiles it hits.
 - **Adjacent / any tile** (Raise/Lower, Spire, Multiply, Teleport, Collapse Zone)
@@ -127,9 +152,8 @@ Radial powers are three separate powers** (e.g. *Destroy Row*, *Destroy Column*,
   Beneficiary, Double Turn) — a single **Use** button.
 
 The **Power Pool** tab lists every power with its description. Notable mechanics:
-**Lava** tiles (lethal to enter; last 3 turns — see `LAVA_TURNS`), **Invisible**
-(hidden from opponents, flickers every 3rd round), **Spyware** (reveals a bugged
-enemy's inventory to you), and **Double Turn** (an extra action).
+**Lava** tiles (lethal to enter; last 3 turns — see `LAVA_TURNS`), **Spyware**
+(reveals a bugged enemy's inventory to you), and **Double Turn** (an extra action).
 
 **Power-up cues** — permanent buffs change how a piece looks, **visible to every
 player**: *Jump Proof* adds a dark outline, *Climb Tile* adds side booster pods,

@@ -31,12 +31,11 @@ export interface PieceFlags {
   jumpProof: boolean; // Jump Proof
   growLevel: number; // Grow Quadradius stacks (0..MAX_GROW)
   disabledForTurns: number; // EMP Shock: unusable on the owner's next N turns
-  invisible: boolean; // Invisible: hidden from opponents (except periodic flicker)
   bugged: string[]; // Spyware: player ids who can see this piece's inventory
 }
 
 export function defaultFlags(): PieceFlags {
-  return { diagonal: false, climb: false, jumpProof: false, growLevel: 0, disabledForTurns: 0, invisible: false, bugged: [] };
+  return { diagonal: false, climb: false, jumpProof: false, growLevel: 0, disabledForTurns: 0, bugged: [] };
 }
 
 export interface Piece {
@@ -103,4 +102,5 @@ export interface GameState {
   nextOrbId: number;
   nextLogId: number;
   log: LogEntry[];
+  sandbox?: boolean; // dev/sandbox match: win/elimination never ends it (see checkWin)
 }

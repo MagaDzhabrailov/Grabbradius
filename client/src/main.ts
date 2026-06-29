@@ -21,6 +21,7 @@ import type { PowerActions } from "./ui/powercontrols";
 import { ResultsUI } from "./ui/results";
 import { ProfileCard } from "./ui/profile";
 import { Jukebox } from "./ui/jukebox";
+import { SandboxPanel } from "./ui/sandbox";
 import { JUKEBOX_TRACKS } from "./jukebox/tracks";
 import { AudioManager } from "./audio/audio";
 import { clientLegalMoves } from "./input/rules";
@@ -39,6 +40,7 @@ class App {
   private results: ResultsUI;
   private profileCard: ProfileCard;
   private jukebox: Jukebox;
+  private sandbox: SandboxPanel;
   private audio = new AudioManager();
   private pingAt = 0;
 
@@ -91,6 +93,7 @@ class App {
       onSetColor: (hex) => this.conn.send({ type: "setColor", hex }),
       onOpenProfile: () => this.profileCard.open(),
       onLeave: () => this.goHome(),
+      onSandbox: () => this.enterSandbox(),
     });
     this.hud = new Hud(ui, {
       onChat: (text) => this.conn.send({ type: "intent", intent: { type: "chat", text } }),
@@ -114,7 +117,7 @@ class App {
       onListFriends: () => this.conn.send({ type: "listFriends" }),
     });
     const powerActions: PowerActions = {
-      isMyTurn: () => this.isMyTurn(),
+      isMyTurn: () => this.canAct(),
       activateOrientation: (pid, power, o, delta) => this.activateOrientation(pid, power, o, delta),
       activateNone: (pid, power) => this.activateNone(pid, power),
       activateDelta: (pid, power, delta) => this.conn.send({ type: "intent", intent: { type: "activatePower", pieceId: pid, power, target: { delta } } }),
@@ -128,6 +131,14 @@ class App {
       onPrev: () => this.jukeboxSkip(-1),
       onNext: () => this.jukeboxSkip(1),
       onToggle: () => this.jukeboxToggle(),
+    });
+    this.sandbox = new SandboxPanel(ui, {
+      giveAllPowers: () => this.conn.send({ type: "debugGivePowers" }),
+      givePower: (powerId) => { if (this.selectedId) this.conn.send({ type: "debugGivePower", powerId, pieceId: this.selectedId }); },
+      clearPieces: (owner) => this.conn.send({ type: "debugClearPieces", owner }),
+      resetBoard: () => this.conn.send({ type: "debugResetBoard" }),
+      leave: () => this.goHome(),
+      getSelected: () => this.selectedId,
     });
 
     this.wireConnection();
@@ -175,6 +186,10 @@ class App {
         this.view.setOrbRefraction(on);
         this.hud.toast(`Glass orbs: ${on ? "on" : "off"}`);
       }
+      // Backtick — collapse/expand the sandbox panel (ignored while typing in a field).
+      if ((e.key === "`" || e.key === "~") && !(e.target as HTMLElement)?.closest?.("input,textarea,select")) {
+        if (this.state?.sandbox) { e.preventDefault(); this.sandbox.toggleCollapse(); }
+      }
     });
   }
 
@@ -215,6 +230,7 @@ class App {
     this.conn.onOpen = () => {
       this.authOrCreateProfile();
       if (this.token && this.code) this.conn.send({ type: "rejoin", code: this.code, token: this.token });
+      else if (this.wantSandbox()) this.conn.send({ type: "createSandbox" }); // refresh → straight back into a sandbox
     };
     this.conn.onClose = () => {
       this.hud.toast("Connection lost — reconnecting…");
@@ -258,6 +274,8 @@ class App {
   private handle(m: ServerMessage): void {
     switch (m.type) {
       case "error":
+        // Sandbox: a failed rejoin (the dev server restarted) just means "make a fresh one".
+        if (this.wantSandbox() && !this.inGame) { this.token = ""; this.code = ""; this.conn.send({ type: "createSandbox" }); break; }
         this.hud.toast(m.message);
         this.audio.play("error");
         this.panel.unlock(); // rejected intent sends no state update — re-arm the buttons
@@ -302,7 +320,19 @@ class App {
     }
   }
 
+  /** Dev: jump into a solo sandbox game (remembered so a refresh drops you back in). */
+  private enterSandbox(): void {
+    try { localStorage.setItem("qr.sandbox", "1"); } catch { /* ignore */ }
+    this.conn.send({ type: "createSandbox" });
+  }
+  private wantSandbox(): boolean {
+    if (!import.meta.env.DEV) return false; // never auto-enter sandbox in a production build
+    try { return localStorage.getItem("qr.sandbox") === "1"; } catch { return false; }
+  }
+
   private goHome(): void {
+    try { localStorage.removeItem("qr.sandbox"); } catch { /* ignore */ } // leaving on purpose: don't auto-recreate
+    this.sandbox.hide();
     this.conn.send({ type: "leaveRoom" });
     this.token = "";
     this.code = "";
@@ -329,6 +359,8 @@ class App {
   }
 
   private onKicked(): void {
+    try { localStorage.removeItem("qr.sandbox"); } catch { /* ignore */ }
+    this.sandbox.hide();
     this.token = "";
     this.code = "";
     this.inGame = false;
@@ -408,11 +440,12 @@ class App {
   }
 
   private applyViewUpdate(state: ClientGameState, events: GameEvent[], prevTurn: string | undefined, cinematic: boolean, prevState: ClientGameState | null = null): void {
-    // Drop a stale selection (piece captured, or no longer ours).
-    if (this.selectedId && !state.pieces.some((p) => p.id === this.selectedId && p.owner === this.youId)) {
+    // Drop a stale selection (piece captured, or no longer ours — though in a sandbox
+    // you may control any piece, so only drop it if the piece is gone).
+    if (this.selectedId && !state.pieces.some((p) => p.id === this.selectedId && (state.sandbox || p.owner === this.youId))) {
       this.selectedId = null;
     }
-    if (!this.isMyTurn()) this.pending = null;
+    if (!this.canAct()) this.pending = null;
 
     // Suck collected orbs into the grabbing piece — must run before setState so the
     // static orb is handed off to the pickup cinematic instead of just fading.
@@ -421,6 +454,7 @@ class App {
     this.hud.update(state);
     this.panel.update(state, this.selectedId);
     this.jukebox.setHost(this.isHost()); // only the host gets transport controls
+    if (state.sandbox) this.sandbox.show(state); else this.sandbox.hide();
 
     // Shared spotlight: prefer the server-broadcast selection (visible to all players)
     // so every observer sees the same spinning ring. Fall back to local selection when
@@ -578,6 +612,12 @@ class App {
     return !!this.state && this.state.phase === "playing" && this.state.currentPlayerId === this.youId;
   }
 
+  /** May the local player act right now? Normally only on their own turn; in a
+   *  sandbox they have god-mode control of every piece, any time. */
+  private canAct(): boolean {
+    return this.isMyTurn() || !!this.state?.sandbox;
+  }
+
   private piece(id: string | null): ClientPiece | undefined {
     return id ? this.state?.pieces.find((p) => p.id === id) : undefined;
   }
@@ -600,6 +640,7 @@ class App {
     dom.addEventListener("click", (e) => this.handleClick(this.view.pick(e.clientX, e.clientY)));
     dom.addEventListener("contextmenu", (e) => {
       e.preventDefault();
+      if (this.state?.sandbox) this.sandbox.clearTool(); // cancel spawn/delete mode
       this.deselect();
     });
   }
@@ -622,6 +663,14 @@ class App {
   private handleClick(pick: PickResult | null): void {
     if (!this.state) return;
 
+    // Sandbox board tools (spawn / delete) take priority over normal selection.
+    const tool = this.state.sandbox ? this.sandbox.tool() : null;
+    if (tool && pick) {
+      if (tool.type === "spawn") this.conn.send({ type: "debugSpawnPiece", owner: tool.owner, x: pick.x, y: pick.y });
+      else if (tool.type === "delete" && pick.pieceId) this.conn.send({ type: "debugRemovePiece", pieceId: pick.pieceId });
+      return;
+    }
+
     if (this.pending) {
       const hit = pick && this.candidates.has(pick.x + "," + pick.y);
       if (hit && this.pending.mode === "piece" && pick.pieceId) {
@@ -643,14 +692,14 @@ class App {
 
     if (pick?.pieceId) {
       const p = this.piece(pick.pieceId);
-      if (p && p.owner === this.youId) {
+      if (p && (this.state.sandbox || p.owner === this.youId)) {
         this.selectPiece(pick.pieceId);
         return;
       }
     }
 
     const sel = this.piece(this.selectedId);
-    if (sel && this.isMyTurn() && pick && clientLegalMoves(this.state, sel).some((m) => m.x === pick.x && m.y === pick.y)) {
+    if (sel && this.canAct() && pick && clientLegalMoves(this.state, sel).some((m) => m.x === pick.x && m.y === pick.y)) {
       this.conn.send({ type: "intent", intent: { type: "move", pieceId: sel.id, x: pick.x, y: pick.y } });
       this.deselect();
       return;
@@ -665,8 +714,9 @@ class App {
     this.candidates.clear();
     this.audio.resume();
     this.audio.play("select");
-    // Broadcast the spotlight (only matters on your turn) → shared outline + theme for everyone.
-    if (this.isMyTurn()) this.conn.send({ type: "intent", intent: { type: "select", pieceId: id } });
+    // Broadcast the spotlight → shared outline + theme. In a sandbox this also tells the
+    // server which piece you're driving (it makes that piece's owner the current player).
+    if (this.canAct()) this.conn.send({ type: "intent", intent: { type: "select", pieceId: id } });
     this.view.setSelection(id);
     this.panel.update(this.state!, id);
     this.recomputeHighlights();
@@ -675,7 +725,7 @@ class App {
   private deselect(): void {
     // Tell the server to drop the shared spotlight (no-op server-side if the turn
     // already ended, which clears it anyway).
-    if (this.isMyTurn() && this.selectedId) this.conn.send({ type: "intent", intent: { type: "select", pieceId: null } });
+    if (this.canAct() && this.selectedId) this.conn.send({ type: "intent", intent: { type: "select", pieceId: null } });
     this.selectedId = null;
     this.pending = null;
     this.candidates.clear();
@@ -685,19 +735,19 @@ class App {
   }
 
   private activateOrientation(pieceId: string, power: PowerId, orientation: Orientation, delta?: 1 | -1): void {
-    if (!this.isMyTurn()) return;
+    if (!this.canAct()) return;
     this.conn.send({ type: "intent", intent: { type: "activatePower", pieceId, power, target: { orientation, delta } } });
     this.recomputeHighlights();
   }
 
   private activateNone(pieceId: string, power: PowerId): void {
-    if (!this.isMyTurn()) return;
+    if (!this.canAct()) return;
     this.conn.send({ type: "intent", intent: { type: "activatePower", pieceId, power, target: {} } });
     this.recomputeHighlights();
   }
 
   private beginTilePower(pieceId: string, power: PowerId, delta?: 1 | -1): void {
-    if (!this.isMyTurn() || !this.state) return;
+    if (!this.canAct() || !this.state) return;
     this.pending = { pieceId, power, delta, mode: "tile" };
     this.candidates = this.computeCandidates(pieceId, power);
     this.hud.toast("Click a highlighted tile (right-click to cancel)");
@@ -705,7 +755,7 @@ class App {
   }
 
   private beginPiecePower(pieceId: string, power: PowerId): void {
-    if (!this.isMyTurn() || !this.state) return;
+    if (!this.canAct() || !this.state) return;
     this.pending = { pieceId, power, mode: "piece" };
     this.candidates = this.computePieceTargets(pieceId, power);
     this.hud.toast("Click a highlighted piece (right-click to cancel)");
@@ -778,7 +828,7 @@ class App {
       }
     } else {
       const sel = this.piece(this.selectedId);
-      if (sel && this.isMyTurn() && sel.owner === this.youId) {
+      if (sel && this.canAct() && (this.state.sandbox || sel.owner === this.youId)) {
         const occupied = new Map(this.state.pieces.map((q) => [q.x + "," + q.y, q] as const));
         for (const m of clientLegalMoves(this.state, sel)) {
           const occ = occupied.get(m.x + "," + m.y);

@@ -2,7 +2,7 @@
 //
 // A power id is a string. The named ids below are the "bases"; Row/Column/Radial
 // powers and Wall/Trench are split into separate collectible powers at runtime
-// with generated ids like "destroy_row" or "wall_column" (see registry.ts).
+// with generated ids like "acidic_blast_row" or "wall_column" (see registry.ts).
 
 /** Named base power ids (used for code references). Full pool is generated. */
 export const PowerId = {
@@ -29,7 +29,7 @@ export const PowerId = {
   Kamikaze: "kamikaze", // split
   AcidicBlast: "acidic_blast", // split
   ClusterBomb: "cluster_bomb",
-  Lava: "lava", // split -> _row/_column
+  Lava: "lava", // split -> _row/_column/_radial
   // Defense, Utility & Network
   JumpProof: "jump_proof",
   EmpShock: "emp_shock", // split
@@ -60,7 +60,7 @@ export type Orientation = "row" | "column" | "radial";
  * Flexible activation payload. Each power reads only the fields it needs:
  *  - tile powers: { x, y }              (Teleport, Raise/Lower, Multiply)
  *  - raise/lower & wall/trench: delta   (+1 raise/wall, -1 lower/trench)
- *  - R/C/Rad powers: orientation        (Destroy, Acidic Blast, EMP Shock)
+ *  - R/C/Rad powers: orientation        (Acidic Blast, EMP Shock)
  *  - piece powers: pieceId              (reserved for post-MVP)
  */
 export interface PowerTarget {

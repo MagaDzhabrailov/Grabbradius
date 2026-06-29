@@ -1,5 +1,5 @@
 import { WebSocket } from "ws";
-import { countPieces, territoryControl, POWER_DEFS, TEAM_COLORS } from "@quadradius/shared";
+import { territoryControl, POWER_DEFS, TEAM_COLORS } from "@quadradius/shared";
 import type { PowerInstance } from "@quadradius/shared";
 import type {
   ClientGameState,
@@ -15,10 +15,34 @@ export interface StateExtras {
   summary?: MatchSummary | null;
   rematchReady?: string[];
   hostId?: string;
+  // Whole-game aggregates that are identical for every recipient. The Room computes
+  // them ONCE per broadcast (see computeSharedState) instead of paying for them in
+  // each per-player buildClientState call.
+  territory?: Record<string, number>;
+  pieceCounts?: Record<string, number>;
 }
 
 export function send(ws: WebSocket | null, msg: ServerMessage): void {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+}
+
+/** Per-player piece counts in a single O(pieces) pass (vs. one O(pieces) scan per
+ *  player). */
+function pieceCountsOf(game: GameState): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const pl of game.players) counts[pl.id] = 0;
+  for (const id in game.pieces) {
+    const owner = game.pieces[id].owner;
+    counts[owner] = (counts[owner] ?? 0) + 1;
+  }
+  return counts;
+}
+
+/** Recipient-independent aggregates for one broadcast. territoryControl is the
+ *  pricey one (O(tiles × pieces)); computing it once and sharing it across every
+ *  member is the win. */
+export function computeSharedState(game: GameState): { territory: Record<string, number>; pieceCounts: Record<string, number> } {
+  return { territory: territoryControl(game), pieceCounts: pieceCountsOf(game) };
 }
 
 /**
@@ -27,9 +51,11 @@ export function send(ws: WebSocket | null, msg: ServerMessage): void {
  * pieces expose only whether they carry *something*.
  */
 export function buildClientState(game: GameState, recipientId: string, extras: StateExtras = {}): ClientGameState {
-  const territory = territoryControl(game);
+  // Use the shared aggregates the Room precomputed; fall back to computing them here
+  // so direct callers (e.g. tests) still work standalone.
+  const territory = extras.territory ?? territoryControl(game);
+  const pieceCounts = extras.pieceCounts ?? pieceCountsOf(game);
 
-  const flicker = game.round % 3 === 0; // invisible pieces blink into view every 3rd round
   // Carry "motes" represent the consumable inventory only. Permanent power-ups become
   // flags (and get their own piece cues — shield / boosters / lens / antenna), so they
   // must NOT inflate the mote count even though they linger in `p.powers`.
@@ -52,13 +78,14 @@ export function buildClientState(game: GameState, recipientId: string, extras: S
       bugged: p.flags.bugged,
     };
     const motes = consumableCount(p.powers); // visible carry-orb count (consumables only)
-    if (p.owner === recipientId) {
-      pieces.push({ ...base, invisible: p.flags.invisible, powers: p.powers, flags: p.flags, powersCount: motes });
+    // Own pieces — and EVERY piece in a sandbox room (god mode) — reveal their full
+    // inventory + flags so you can drive any piece and read its powers.
+    if (p.owner === recipientId || game.sandbox) {
+      pieces.push({ ...base, powers: p.powers, flags: p.flags, powersCount: motes });
       continue;
     }
-    // Invisible enemy pieces are hidden unless they're flickering or you've bugged them.
+    // A bugged enemy (Spyware) reveals its full inventory to the bugger.
     const bugged = p.flags.bugged.includes(recipientId);
-    if (p.flags.invisible && !flicker && !bugged) continue;
     if (bugged) {
       pieces.push({ ...base, powers: p.powers, flags: p.flags, powersCount: motes }); // Spyware reveal
     } else {
@@ -75,7 +102,7 @@ export function buildClientState(game: GameState, recipientId: string, extras: S
     seat: pl.seat,
     alive: pl.alive,
     connected: pl.connected,
-    pieceCount: countPieces(game, pl.id),
+    pieceCount: pieceCounts[pl.id] ?? 0,
     orbControl: territory[pl.id] ?? 0,
   }));
 
@@ -96,6 +123,7 @@ export function buildClientState(game: GameState, recipientId: string, extras: S
     winningTeam: game.winningTeam,
     youId: recipientId,
     hostId: extras.hostId ?? "",
+    sandbox: game.sandbox,
     log: game.log,
     summary: extras.summary ?? null,
     rematchReady: extras.rematchReady ?? [],

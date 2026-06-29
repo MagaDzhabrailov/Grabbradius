@@ -78,7 +78,8 @@ export class PowerPanel {
 
   private renderMy(state: ClientGameState, selectedPieceId: string | null): void {
     const piece = selectedPieceId ? state.pieces.find((p) => p.id === selectedPieceId) : null;
-    if (!piece || piece.owner !== state.youId || !piece.flags) {
+    // In a sandbox you can drive any piece, so show whichever is selected.
+    if (!piece || (!state.sandbox && piece.owner !== state.youId) || !piece.flags) {
       this.bodyEl.append(h("p", { class: "hint" }, ["Select one of your pieces to see its powers."]));
       return;
     }

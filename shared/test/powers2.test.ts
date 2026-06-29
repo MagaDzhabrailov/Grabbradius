@@ -207,11 +207,11 @@ describe("economy / network powers", () => {
   it("Pilfer steals enemy powers, leaving them empty", () => {
     const s = freshState();
     put(s, "a", "A", 5, 4, [rcrVariant(PowerId.Pilfer, "radial")]);
-    const b = put(s, "b", "B", 5, 5, [rcrVariant(PowerId.Destroy, "radial")]);
+    const b = put(s, "b", "B", 5, 5, [rcrVariant(PowerId.AcidicBlast, "radial")]);
     b.flags.jumpProof = true;
     keeper(s);
     act(s, "A", "a", rcrVariant(PowerId.Pilfer, "radial"));
-    expect(s.pieces["a"].powers.some((p) => p.id === rcrVariant(PowerId.Destroy, "radial"))).toBe(true);
+    expect(s.pieces["a"].powers.some((p) => p.id === rcrVariant(PowerId.AcidicBlast, "radial"))).toBe(true);
     expect(s.pieces["b"].powers).toHaveLength(0);
     expect(s.pieces["b"].flags.jumpProof).toBe(false);
   });
@@ -229,12 +229,12 @@ describe("economy / network powers", () => {
   it("Beneficiary transfers all allied powers onto one piece", () => {
     const s = freshState();
     put(s, "a", "A", 5, 4, [PowerId.Beneficiary]);
-    put(s, "ally1", "A", 1, 1, [rcrVariant(PowerId.Destroy, "row")]);
+    put(s, "ally1", "A", 1, 1, [rcrVariant(PowerId.AcidicBlast, "row")]);
     put(s, "ally2", "A", 2, 2, [PowerId.Teleport]);
     keeper(s);
     act(s, "A", "a", PowerId.Beneficiary, {});
     const powers = s.pieces["a"].powers.map((p) => p.id);
-    expect(powers).toContain(rcrVariant(PowerId.Destroy, "row"));
+    expect(powers).toContain(rcrVariant(PowerId.AcidicBlast, "row"));
     expect(powers).toContain(PowerId.Teleport);
     expect(s.pieces["ally1"].powers).toHaveLength(0);
     expect(s.pieces["ally2"].powers).toHaveLength(0);
@@ -261,12 +261,10 @@ describe("economy / network powers", () => {
 });
 
 describe("permanent pickups", () => {
-  it("Climb Tile and Invisible set their flags", () => {
+  it("Climb Tile sets its flag", () => {
     const p: Piece = { id: "a", owner: "A", x: 0, y: 0, powers: [], flags: defaultFlags() };
     applyPickup(p, PowerId.ClimbTile);
-    applyPickup(p, PowerId.Invisible);
     expect(p.flags.climb).toBe(true);
-    expect(p.flags.invisible).toBe(true);
   });
 
   it("every declared power is now implemented", () => {
@@ -277,16 +275,17 @@ describe("permanent pickups", () => {
 
 describe("power split", () => {
   it("splits R/C/Rad and Wall/Trench into separate collectible powers", () => {
-    expect(POWER_DEFS[rcrVariant(PowerId.Destroy, "row")]).toBeDefined();
-    expect(POWER_DEFS[rcrVariant(PowerId.Destroy, "radial")].bakedOrientation).toBe("radial");
-    expect(POWER_DEFS[rcrVariant(PowerId.Destroy, "row")].target).toBe("none");
+    expect(POWER_DEFS[rcrVariant(PowerId.AcidicBlast, "row")]).toBeDefined();
+    expect(POWER_DEFS[rcrVariant(PowerId.AcidicBlast, "radial")].bakedOrientation).toBe("radial");
+    expect(POWER_DEFS[rcrVariant(PowerId.AcidicBlast, "row")].target).toBe("none");
     expect(POWER_DEFS[rcrVariant(PowerId.Wall, "row")].name).toBe("Wall Row");
     expect(POWER_DEFS[rcrVariant(PowerId.Trench, "column")].name).toBe("Trench Column");
     // base ids are not collectible powers anymore
-    expect(POWER_DEFS[PowerId.Destroy]).toBeUndefined();
+    expect(POWER_DEFS[PowerId.AcidicBlast]).toBeUndefined();
     expect(POWER_DEFS["wall_trench"]).toBeUndefined();
-    // Lava / Wall / Trench / Fault Line are row/column only (no radial)
-    expect(POWER_DEFS[rcrVariant(PowerId.Lava, "radial")]).toBeUndefined();
+    // Wall / Trench / Fault Line are row/column only (no radial); Lava also has a radial.
+    expect(POWER_DEFS[rcrVariant(PowerId.Lava, "radial")]).toBeDefined();
     expect(POWER_DEFS[rcrVariant(PowerId.Wall, "radial")]).toBeUndefined();
+    expect(POWER_DEFS[rcrVariant(PowerId.FaultLine, "radial")]).toBeUndefined();
   });
 });

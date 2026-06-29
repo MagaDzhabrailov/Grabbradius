@@ -14,6 +14,7 @@ export interface LobbyCallbacks {
   onSetColor: (hex: string) => void;
   onOpenProfile: () => void;
   onLeave: () => void;
+  onSandbox: () => void; // dev: jump straight into a solo sandbox game
 }
 
 /** Handles into the persistent room DOM so updates patch in place (no flicker). */
@@ -182,6 +183,15 @@ export class LobbyUI {
           h("div", { class: "setup-head" }, ["Existing game"]),
           h("div", { class: "join-row" }, [code, join]),
         ]),
+        // Dev-only entry. `import.meta.env.DEV` is false under `vite build`, so this
+        // branch (and the button) is stripped entirely from production bundles.
+        ...(import.meta.env.DEV
+          ? [h("button", {
+              class: "sandbox-link",
+              title: "Jump straight into a solo dev game with inert bots — no lobby",
+              onclick: () => this.cb.onSandbox(),
+            }, ["🧪 Sandbox (dev)"])]
+          : []),
       ]),
     );
   }
