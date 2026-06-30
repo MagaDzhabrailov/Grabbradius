@@ -91,6 +91,7 @@ export interface GameState {
   currentPlayerId: string;
   round: number;
   ply: number; // total turns taken (monotonic)
+  turnSeconds: number; // host-chosen seconds per turn (clamped to [TURN_SECONDS_MIN, TURN_SECONDS_MAX])
   movedThisTurn: boolean;
   bonusMoves: number; // Double Turn: extra actions queued for the current player
   selectedPieceId: string | null; // current player's selected piece (theme + shared outline); cleared at turn end

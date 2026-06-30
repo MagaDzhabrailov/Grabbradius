@@ -4,10 +4,10 @@
 // are independent choices, so one map (e.g. "Standard") covers 2–6 players rather
 // than appearing as five separate entries.
 //
-// Standard boards come straight from BOARD_SPECS so the classic game is unchanged.
-// Variant / special / boss maps are listed explicitly. Future "boss in the middle"
-// maps slot in as new GAME_MAPS entries — the UI (category tabs, count filtering,
-// data-driven thumbnails) scales automatically.
+// Standard board sizes come from BOARD_SPECS; the starting formation is explicit,
+// symmetric CORNER blocks per count (STANDARD_*_BLOCKS below). Variant / special /
+// boss maps are listed explicitly. Future maps slot in as new GAME_MAPS entries —
+// the UI (category tabs, count filtering, data-driven thumbnails) scales automatically.
 
 import { BOARD_SPECS, MIN_PLAYERS, MAX_PLAYERS } from "./constants";
 
@@ -42,8 +42,32 @@ export interface GameMap {
   board(count: number): MapBoard;
 }
 
-// The classic five-player arrangement on the 16×16 board: top-center, left-,
-// right-center, bottom-left, bottom-right — five spaced 4×3 / 3×4 blocks of 12.
+// ---------------------------------------------------------------------------
+// Starting blocks — explicit, symmetric CORNER squads, one solid rectangle per
+// seat. Each block's tile count equals that count's piecesPerPlayer, placed in a
+// corner (or a balanced apex) with wide neutral lanes between every side so no two
+// armies start adjacent. y=0 is one home edge, y=height-1 the opposite.
+// ---------------------------------------------------------------------------
+
+// 3 players — a balanced TRIANGLE on 12×10: an apex squad up top, two base squads
+// in the bottom corners. Near-equilateral (base 8, both sides ~7.2). 4×4 = 16 each.
+const STANDARD_3_BLOCKS: Block[] = [
+  { x0: 4, y0: 6, x1: 7, y1: 9 },   // P1 apex (top-centre)
+  { x0: 0, y0: 0, x1: 3, y1: 3 },   // P2 bottom-left
+  { x0: 8, y0: 0, x1: 11, y1: 3 },  // P3 bottom-right
+];
+
+// 4 players — one squad in each of the four corners of 14×12, ringed in turn order.
+// 4×3 = 12 each, with 6-wide / 6-tall neutral lanes between corners.
+const STANDARD_4_BLOCKS: Block[] = [
+  { x0: 0,  y0: 0,  x1: 3,  y1: 2 },  // P1 bottom-left
+  { x0: 0,  y0: 9,  x1: 3,  y1: 11 }, // P2 top-left
+  { x0: 10, y0: 9,  x1: 13, y1: 11 }, // P3 top-right
+  { x0: 10, y0: 0,  x1: 13, y1: 2 },  // P4 bottom-right
+];
+
+// 5 players — the classic 16×16 spread: top-centre, left-/right-centre, bottom-left,
+// bottom-right. Five spaced 4×3 / 3×4 blocks of 12.
 const STANDARD_5_BLOCKS: Block[] = [
   { x0: 6, y0: 0, x1: 9, y1: 2 },     // P1 top center
   { x0: 0, y0: 6, x1: 2, y1: 9 },     // P2 left center
@@ -52,20 +76,46 @@ const STANDARD_5_BLOCKS: Block[] = [
   { x0: 11, y0: 13, x1: 14, y1: 15 }, // P5 bottom right
 ];
 
-// Compact five-player map: a tight 10×10 board with the same five-corner spread
-// but only 6 pieces each (3×2 / 2×3 blocks) so the smaller grid stays playable.
+// 6 players — four corners plus the two long-edge mid-points (two rows of three)
+// on 16×14, ringed in turn order. 4×3 = 12 each.
+const STANDARD_6_BLOCKS: Block[] = [
+  { x0: 0,  y0: 0,  x1: 3,  y1: 2 },   // P1 bottom-left
+  { x0: 6,  y0: 0,  x1: 9,  y1: 2 },   // P2 bottom-centre
+  { x0: 12, y0: 0,  x1: 15, y1: 2 },   // P3 bottom-right
+  { x0: 12, y0: 11, x1: 15, y1: 13 },  // P4 top-right
+  { x0: 6,  y0: 11, x1: 9,  y1: 13 },  // P5 top-centre
+  { x0: 0,  y0: 11, x1: 3,  y1: 13 },  // P6 top-left
+];
+
+/** Standard map's explicit corner layouts by player count. 2P has no entry — it
+ *  uses the classic generic two-row edge layout (LAYOUTS in board.ts). */
+const STANDARD_BLOCKS: Record<number, Block[]> = {
+  3: STANDARD_3_BLOCKS,
+  4: STANDARD_4_BLOCKS,
+  5: STANDARD_5_BLOCKS,
+  6: STANDARD_6_BLOCKS,
+};
+
+// Compact Arena (tight 10×10, 6 pieces each). 4 players = four corners (3×2);
+// 5 players = the classic five-corner spread (3×2 / 2×3).
+const COMPACT_4_BLOCKS: Block[] = [
+  { x0: 0, y0: 0, x1: 2, y1: 1 }, // P1 bottom-left
+  { x0: 0, y0: 8, x1: 2, y1: 9 }, // P2 top-left
+  { x0: 7, y0: 8, x1: 9, y1: 9 }, // P3 top-right
+  { x0: 7, y0: 0, x1: 9, y1: 1 }, // P4 bottom-right
+];
 const COMPACT_5_BLOCKS: Block[] = [
   { x0: 3, y0: 0, x1: 5, y1: 1 }, // P1 top center
   { x0: 0, y0: 4, x1: 1, y1: 6 }, // P2 left center
   { x0: 8, y0: 4, x1: 9, y1: 6 }, // P3 right center
-  { x0: 1, y0: 8, x1: 3, y1: 9 }, // P4 bottom left
-  { x0: 6, y0: 8, x1: 8, y1: 9 }, // P5 bottom right
+  { x0: 1, y0: 8, x1: 3, y1: 9 }, // P4 bottom-left
+  { x0: 6, y0: 8, x1: 8, y1: 9 }, // P5 bottom-right
 ];
 
 const STANDARD: GameMap = {
   id: "standard",
   name: "Standard",
-  blurb: "The classic board — scales to your group.",
+  blurb: "The classic board — balanced corner squads, scales to your group.",
   category: "standard",
   supportedCounts: [2, 3, 4, 5, 6],
   board(count) {
@@ -74,7 +124,7 @@ const STANDARD: GameMap = {
       width: s.width,
       height: s.height,
       piecesPerPlayer: s.piecesPerPlayer,
-      blocks: count === 5 ? STANDARD_5_BLOCKS : undefined,
+      blocks: STANDARD_BLOCKS[count], // undefined for 2P → generic two-row edges
     };
   },
 };
@@ -82,11 +132,16 @@ const STANDARD: GameMap = {
 const COMPACT: GameMap = {
   id: "compact",
   name: "Compact Arena",
-  blurb: "A tight 10×10 skirmish with fewer pieces.",
+  blurb: "A tight 10×10 skirmish — corner squads, fewer pieces.",
   category: "special",
-  supportedCounts: [5],
-  board() {
-    return { width: 10, height: 10, piecesPerPlayer: 6, blocks: COMPACT_5_BLOCKS };
+  supportedCounts: [4, 5],
+  board(count) {
+    return {
+      width: 10,
+      height: 10,
+      piecesPerPlayer: 6,
+      blocks: count === 4 ? COMPACT_4_BLOCKS : COMPACT_5_BLOCKS,
+    };
   },
 };
 

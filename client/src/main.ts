@@ -13,7 +13,7 @@ import type {
 } from "@quadradius/shared";
 import { Connection } from "./net/connection";
 import { View } from "./render/view";
-import type { Highlight, PickResult, SfxInfo, PieceStyle } from "./render/view";
+import type { Highlight, PickResult, SfxInfo, PieceStyle, KillcamPlan } from "./render/view";
 import { Hud } from "./ui/hud";
 import { LobbyUI } from "./ui/lobby";
 import { PowerPanel } from "./ui/powerpanel";
@@ -64,6 +64,10 @@ class App {
   private candidates = new Set<string>();
   private inGame = false;
   private animNonce = 0; // incremented each onState call; stale animation callbacks check this
+  // Killcam (elimination cutscene) plan for the current batch + a deferred win/lose
+  // fanfare so the cutscene can own its climax timing. See computeKillcamPlan.
+  private killcamPlan: KillcamPlan | null = null;
+  private pendingFanfare: "win" | "lose" | null = null;
 
   private spyTooltip = (() => {
     const el = document.createElement("div");
@@ -91,6 +95,7 @@ class App {
       onKick: (playerId) => this.conn.send({ type: "kickPlayer", playerId }),
       onSetTeam: (team) => this.conn.send({ type: "setTeam", team }),
       onSetColor: (hex) => this.conn.send({ type: "setColor", hex }),
+      onSetTurnSeconds: (seconds) => this.conn.send({ type: "setTurnSeconds", seconds }),
       onOpenProfile: () => this.profileCard.open(),
       onLeave: () => this.goHome(),
       onSandbox: () => this.enterSandbox(),
@@ -103,6 +108,7 @@ class App {
       getVolume: () => this.audio.volume(),
       setVolume: (v) => { this.audio.resume(); this.audio.setVolume(v); },
       onProfile: () => this.profileCard.open(),
+      onTick: (s) => this.audio.cue("tick", { i: s }),
     });
     this.results = new ResultsUI(ui, {
       onRematch: (vote) => this.conn.send({ type: "rematch", vote }),
@@ -295,6 +301,9 @@ class App {
       case "state":
         this.onState(m.state, m.events);
         break;
+      case "chatMessage":
+        this.hud.addPrivateChat(m);
+        break;
       case "jukebox":
         this.onJukebox(m.index, m.playing);
         break;
@@ -332,6 +341,9 @@ class App {
 
   private goHome(): void {
     try { localStorage.removeItem("qr.sandbox"); } catch { /* ignore */ } // leaving on purpose: don't auto-recreate
+    this.view.cancelKillcam();
+    this.killcamPlan = null;
+    this.pendingFanfare = null;
     this.sandbox.hide();
     this.conn.send({ type: "leaveRoom" });
     this.token = "";
@@ -360,6 +372,9 @@ class App {
 
   private onKicked(): void {
     try { localStorage.removeItem("qr.sandbox"); } catch { /* ignore */ }
+    this.view.cancelKillcam();
+    this.killcamPlan = null;
+    this.pendingFanfare = null;
     this.sandbox.hide();
     this.token = "";
     this.code = "";
@@ -410,6 +425,14 @@ class App {
     // is in flight (e.g. a reconnect triggers broadcastState mid-animation), the old
     // callback will see a stale nonce and bail instead of reverting the newer state.
     const nonce = ++this.animNonce;
+
+    // Did an enemy's LAST piece just fall? Stage a killcam after the board settles
+    // (consumed inside applyViewUpdate). Runs even when a power cinematic precedes it.
+    // Only OVERWRITE with a real plan — never clobber a still-pending plan with null. A
+    // stray state mid-cinematic (e.g. a click during the ~2s acid effect) otherwise wiped
+    // the elimination's plan before it could play (bug 8).
+    const kc = this.computeKillcamPlan(events, prevState, state);
+    if (kc) this.killcamPlan = kc;
 
     // A cinematic owns ALL audio for the power it visualises: its phase hooks
     // (onAudio) drive dedicated, layered, adaptive sounds. When one runs we suppress
@@ -479,6 +502,25 @@ class App {
 
     this.playEvents(events, prevTurn, cinematic, prevState);
 
+    // Killcam: when an enemy's last piece falls we run a cutscene and DEFER the
+    // end-screen + outro-result music until the camera has settled back. The board
+    // is already updated (piece gone, capture burst fired) so the cutscene orbits the
+    // fresh aftermath. With no elimination this just runs the end-of-state work inline.
+    const plan = this.killcamPlan;
+    this.killcamPlan = null;
+    if (plan) {
+      this.view.startKillcam(plan, () => this.finishStateUpdate(state), (evt, info) => this.onSfx(evt, info));
+    } else {
+      this.finishStateUpdate(state);
+    }
+  }
+
+  /** The end-of-state work (suspense music + results overlay). Split out so a killcam
+   *  can defer it until its cutscene finishes. */
+  private finishStateUpdate(state: ClientGameState): void {
+    // A deferred win/lose fanfare (held back so the killcam owns the climax beat).
+    if (this.pendingFanfare) { this.audio.play(this.pendingFanfare); this.pendingFanfare = null; }
+
     // End-game suspense bed: swell as a side nears elimination, muffle on the result.
     this.updateOutroMusic(state);
 
@@ -494,32 +536,65 @@ class App {
     }
   }
 
+  /** Build a killcam plan when an enemy's LAST piece is destroyed this batch, else null.
+   *  Focuses the victim's final tile; carries colours/names for the spectacle + banner.
+   *  Skips sandbox rooms and pure-resign eliminations (those aren't a "kill"). */
+  private computeKillcamPlan(events: GameEvent[], prevState: ClientGameState | null, state: ClientGameState): KillcamPlan | null {
+    if (!prevState || state.sandbox) return null;
+    const elims = events.filter((e): e is Extract<GameEvent, { type: "playerEliminated" }> => e.type === "playerEliminated");
+    if (elims.length === 0) return null;
+    const caps = events.filter((e): e is Extract<GameEvent, { type: "captured" }> => e.type === "captured");
+    if (caps.length === 0) return null;
+
+    const ownerOf = (pieceId: string) => prevState.pieces.find((p) => p.id === pieceId)?.owner;
+    const colorOf = (playerId: string | undefined) => prevState.players.find((p) => p.id === playerId)?.color ?? "#ffd089";
+    const nameOf = (playerId: string | undefined) => prevState.players.find((p) => p.id === playerId)?.name ?? "Player";
+
+    const over = events.find((e) => e.type === "gameOver");
+    // Primary victim = the game-ender if this blow ended the match, else the last out.
+    const primaryId = elims[elims.length - 1].player;
+
+    // The victim's lost pieces this batch (skip pure resign — not a "kill"). The last
+    // one is their final piece → the killcam's focus tile.
+    const victimCaps = caps.filter((c) => ownerOf(c.pieceId) === primaryId && c.cause !== "resign");
+    if (victimCaps.length === 0) return null;
+    const last = victimCaps[victimCaps.length - 1];
+
+    // Attacker: whoever activated the deciding power, else the player who just moved.
+    const pa = events.find((e) => e.type === "powerActivated");
+    const killerId = (pa && pa.type === "powerActivated") ? pa.player : prevState.currentPlayerId;
+
+    // Debris: every OTHER piece that fell this blow, for the wider shots.
+    const debris = caps
+      .filter((c) => !(c.x === last.x && c.y === last.y) && c.cause !== "resign")
+      .slice(0, 6)
+      .map((c) => ({ x: c.x, y: c.y, color: colorOf(ownerOf(c.pieceId)) }));
+
+    return {
+      x: last.x, y: last.y,
+      color: colorOf(primaryId),
+      killerColor: colorOf(killerId),
+      victimName: nameOf(primaryId),
+      killerName: nameOf(killerId),
+      finalBlow: !!over,
+      debris,
+    };
+  }
+
   /** End-game suspense / outro layer. Keyed on the most fragile surviving side so
    *  it generalises to any player count: as someone is whittled down to their last
    *  piece or two the custom outro track swells in (clear); once the match is
    *  decided it ducks to a muffled, far-off version under the results screen. */
-  private updateOutroMusic(state: ClientGameState): void {
-    if (state.phase === "ended") {
-      if (this.outroActive) this.audio.muffleOutro();
-      this.audio.fadeIngameMusic(3000); // results screen: retire the in-game bed
-      return;
-    }
-    if (state.phase !== "playing") return;
-    const alive = state.players.filter((p) => p.alive).map((p) => p.pieceCount);
-    if (alive.length < 2) return; // not a contest anymore
-    const fewest = Math.min(...alive);
-    if (fewest <= 2) {
-      this.outroActive = true;
-      this.audio.startOutro(fewest <= 1 ? 1 : 0.6); // last piece = full dread
-    } else if (this.outroActive && fewest >= 4) {
-      this.outroActive = false; // tension eased (pieces regained) — pull it back
-      this.audio.stopOutro();
-      this.audio.resumeIngameMusic(); // and bring the in-game bed back up
-    }
+  private updateOutroMusic(_state: ClientGameState): void {
+    // End-game suspense/outro REMOVED per playtest feedback — it wasn't enjoyable. The
+    // in-game jukebox bed simply plays through the endgame and results screen now.
   }
 
   /** A fresh match arrived after a rematch vote — clear end-screen + stale selection. */
   private onRematchRestart(): void {
+    this.view.cancelKillcam();
+    this.killcamPlan = null;
+    this.pendingFanfare = null;
     this.results.hide();
     this.hud.clearBanner();
     this.selectedId = null;
@@ -551,7 +626,9 @@ class App {
         case "gameOver": {
           const myTeam = this.state?.players.find((p) => p.id === this.youId)?.team ?? null;
           const won = e.winningTeam != null ? myTeam === e.winningTeam : e.winner === this.youId;
-          this.audio.play(won ? "win" : "lose");
+          // If a killcam is staging the finish, hold the fanfare for its climax beat.
+          if (this.killcamPlan) this.pendingFanfare = won ? "win" : "lose";
+          else this.audio.play(won ? "win" : "lose");
           break;
         }
         default: break;
@@ -631,13 +708,14 @@ class App {
   private wirePointer(): void {
     const dom = this.view.renderer.domElement;
     dom.addEventListener("pointermove", (e) => {
+      if (this.view.killcamRunning()) { this.view.setHover(null); this.spyTooltip.style.display = "none"; return; }
       const pick = this.view.pick(e.clientX, e.clientY);
       this.view.setHover(pick);
       this.updateSpyTooltip(pick, e.clientX, e.clientY);
     });
     dom.addEventListener("pointerleave", () => { this.spyTooltip.style.display = "none"; });
     dom.addEventListener("pointerdown", () => this.audio.resume());
-    dom.addEventListener("click", (e) => this.handleClick(this.view.pick(e.clientX, e.clientY)));
+    dom.addEventListener("click", (e) => { if (this.view.killcamRunning()) return; this.handleClick(this.view.pick(e.clientX, e.clientY)); });
     dom.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       if (this.state?.sandbox) this.sandbox.clearTool(); // cancel spawn/delete mode
@@ -646,15 +724,55 @@ class App {
   }
 
   private updateSpyTooltip(pick: PickResult | null, cx: number, cy: number): void {
-    if (!this.state || !pick?.pieceId) { this.spyTooltip.style.display = "none"; return; }
-    const piece = this.state.pieces.find((p) => p.id === pick.pieceId);
-    if (!piece || piece.owner === this.youId || !piece.powers?.length || !piece.bugged?.includes(this.youId)) {
-      this.spyTooltip.style.display = "none";
-      return;
+    const s = this.state;
+    const hide = () => { this.spyTooltip.style.display = "none"; };
+    if (!s || !pick?.pieceId) return hide();
+    const piece = s.pieces.find((p) => p.id === pick.pieceId);
+    if (!piece) return hide();
+
+    const teamOf = (id: string) => s.players.find((p) => p.id === id)?.team ?? null;
+    const isMine = piece.owner === this.youId;
+    const myTeam = teamOf(this.youId);
+    const isAlly = !isMine && myTeam !== null && myTeam === teamOf(piece.owner);
+    const buggedByMe = !isMine && !isAlly && (piece.bugged?.includes(this.youId) ?? false);
+
+    let title = "";
+    let titleColor = "#44aaff";
+    const rows: { text: string; color?: string }[] = [];
+
+    if (isMine && piece.bugged && piece.bugged.length) {
+      // Feature 4: tell the owner WHICH players have planted Spyware on this piece.
+      title = "SPIED BY";
+      titleColor = "#ff5a6a";
+      for (const spyId of piece.bugged) {
+        const spy = s.players.find((p) => p.id === spyId);
+        rows.push({ text: spy?.name ?? "Unknown", color: spy?.color });
+      }
+    } else if (isAlly && piece.powers?.length) {
+      // Feature 5: teammates can read each other's inventory on hover.
+      title = "ALLY INTEL";
+      titleColor = "#3bff9d";
+      for (const pw of piece.powers) rows.push({ text: POWER_DEFS[pw.id]?.name ?? pw.id });
+    } else if (buggedByMe && piece.powers?.length) {
+      title = "SPY INTEL";
+      for (const pw of piece.powers) rows.push({ text: POWER_DEFS[pw.id]?.name ?? pw.id });
+    } else {
+      return hide();
     }
-    const lines = piece.powers.map((pw) => POWER_DEFS[pw.id]?.name ?? pw.id);
-    this.spyTooltip.innerHTML =
-      `<b style="color:#44aaff;font-size:11px">SPY INTEL</b><br>` + lines.map((l) => `• ${l}`).join("<br>");
+
+    // DOM-built (not innerHTML) so player names can't inject markup.
+    this.spyTooltip.replaceChildren();
+    const head = document.createElement("b");
+    head.style.cssText = `color:${titleColor};font-size:11px`;
+    head.textContent = title;
+    this.spyTooltip.append(head);
+    for (const r of rows) {
+      this.spyTooltip.append(document.createElement("br"));
+      const span = document.createElement("span");
+      span.textContent = "• " + r.text;
+      if (r.color) span.style.color = r.color;
+      this.spyTooltip.append(span);
+    }
     this.spyTooltip.style.display = "block";
     this.spyTooltip.style.left = cx + 12 + "px";
     this.spyTooltip.style.top = cy - 8 + "px";
@@ -784,7 +902,8 @@ class App {
         } else if (power === ("spire" as PowerId)) {
           if (cheb(x, y) === 1 && t.kind !== "hole" && t.kind !== "scorched") set.add(key);
         } else if (power === ("collapse_zone" as PowerId)) {
-          set.add(key); // any tile is a valid 3x3 center
+          // 3×3 centre must be within the caster's reach (matches the server's range limit).
+          if (cheb(x, y) <= 2 + (p.flags?.growLevel ?? 0)) set.add(key);
         }
       }
     }

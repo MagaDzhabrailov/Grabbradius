@@ -44,7 +44,7 @@ export function advanceTurn(state: GameState, now: number, events: GameEvent[]):
   state.currentPlayerId = next.id;
   state.movedThisTurn = false;
   state.ply++;
-  state.turnDeadline = now + TURN_SECONDS * 1000;
+  state.turnDeadline = now + (state.turnSeconds || TURN_SECONDS) * 1000;
 
   // Kill any pieces standing on lava tiles. Mark the tile so it becomes Scorched
   // (permanent obsidian) when the lava expires rather than reverting to Normal.

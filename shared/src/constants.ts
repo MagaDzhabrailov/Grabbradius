@@ -7,6 +7,15 @@ export const ELEV_MAX = 2;
 
 /** Server-authoritative seconds per turn (GDD §5, "default 45s"). */
 export const TURN_SECONDS = 45;
+/** Host-configurable turn-length bounds (lobby control). */
+export const TURN_SECONDS_MIN = 5;
+export const TURN_SECONDS_MAX = 60;
+/** Clamp an arbitrary turn-length choice into the allowed range, falling back to the default. */
+export function clampTurnSeconds(v: unknown): number {
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n)) return TURN_SECONDS;
+  return Math.max(TURN_SECONDS_MIN, Math.min(TURN_SECONDS_MAX, n));
+}
 
 /**
  * Orb spawn cadence in rounds. GDD is inconsistent: §3/§4 say ~3 rounds, §10
@@ -35,10 +44,13 @@ export interface BoardSpec {
   height: number;
   piecesPerPlayer: number;
 }
+// Per-player piece counts are chosen so each side forms a clean, equal rectangular
+// CORNER block (see STANDARD_*_BLOCKS in maps.ts): 2P = two full rows (20), 3P = a
+// 4×4 wedge (16), 4/5/6P = a 4×3 corner squad (12). Densities land ~30–40%.
 export const BOARD_SPECS: Record<number, BoardSpec> = {
   2: { width: 10, height: 8, piecesPerPlayer: 20 },
   3: { width: 12, height: 10, piecesPerPlayer: 16 },
-  4: { width: 14, height: 12, piecesPerPlayer: 14 },
+  4: { width: 14, height: 12, piecesPerPlayer: 12 },
   5: { width: 16, height: 16, piecesPerPlayer: 12 },
   6: { width: 16, height: 14, piecesPerPlayer: 12 },
 };

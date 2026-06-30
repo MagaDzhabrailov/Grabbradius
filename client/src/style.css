@@ -404,6 +404,10 @@ select.field {
 
 /* Lobby colour picker (room-unique). */
 .lobby-colors { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+.lobby-turntimer { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+.lobby-turntimer .turn-stepper { display: flex; align-items: center; gap: 8px; }
+.lobby-turntimer .turn-stepper .seg { min-width: 34px; padding: 4px 0; }
+.lobby-turntimer .turn-val { min-width: 42px; text-align: center; font-weight: 700; color: var(--text); }
 .swatchrow { display: flex; flex-wrap: wrap; gap: 8px; flex: 1; }
 .swatchrow .pc-swatch { width: 28px; height: 28px; }
 .pc-swatch.taken { cursor: not-allowed; opacity: 0.32; filter: grayscale(0.5); }
@@ -631,7 +635,12 @@ select.field {
 .logline.capture { color: var(--danger); }
 .logline.system { color: #ffd9a3; }
 .logline.chat { color: var(--text); }
+/* Private chat: whispers are italic + dim; team chat tints with the sender's colour. */
+.logline.whisper { font-style: italic; color: #c9b6ff; }
+.logline.teamchat { color: #cfe3ff; }
+.logline .pcname { font-weight: 700; }
 .emotes { display: flex; flex-wrap: wrap; gap: 6px; }
+.emote:disabled { opacity: 0.4; cursor: default; transform: none; }
 .emote {
   pointer-events: auto;
   font-family: var(--font-ui); font-weight: 600; font-size: 12px;
@@ -1526,4 +1535,71 @@ body.cb-mode .rar-rare { border-left-width: 5px; border-left-style: double; }
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
   }
+}
+
+/* ============================================================================
+   KILLCAM — elimination cutscene overlay (letterbox + banner + impact flash).
+   Sits above the HUD; created/removed by View.startKillcam. --kc = victim colour.
+   Flat fills + glow shadows only (no gradients), per the Ember theme.
+   ========================================================================== */
+.killcam {
+  position: fixed; inset: 0; z-index: 70;
+  pointer-events: none;
+  --kc: var(--accent);
+}
+/* cinemascope bars slide in from top/bottom */
+.killcam .kc-bar {
+  position: absolute; left: 0; right: 0; height: 13vh;
+  background: #000;
+  transition: transform 0.42s var(--ease);
+}
+.killcam .kc-top { top: 0; transform: translateY(-101%); box-shadow: 0 1px 0 rgb(var(--line-rgb) / 0.25); }
+.killcam .kc-bottom { bottom: 0; transform: translateY(101%); box-shadow: 0 -1px 0 rgb(var(--line-rgb) / 0.25); }
+.killcam.kc-on .kc-top,
+.killcam.kc-on .kc-bottom { transform: translateY(0); }
+
+/* a single flat colour flash at the impact (flat fill — no gradient) */
+.killcam .kc-flash {
+  position: absolute; inset: 0;
+  background: var(--kc);
+  opacity: 0;
+  mix-blend-mode: screen;
+  transition: opacity 0.55s ease-out;
+}
+.killcam .kc-flash.kc-fire { opacity: 0.5; transition: opacity 0.08s ease-in; }
+
+/* victim banner — flat, uppercase, ember-deck typography */
+.killcam .kc-title {
+  position: absolute; left: 0; right: 0; bottom: 16vh;
+  text-align: center;
+  opacity: 0; transform: translateY(14px);
+  transition: opacity 0.45s var(--ease), transform 0.45s var(--ease);
+}
+.killcam.kc-show-title .kc-title { opacity: 1; transform: translateY(0); }
+.killcam .kc-kicker {
+  font-family: var(--font-display);
+  font-size: clamp(13px, 1.8vw, 20px);
+  letter-spacing: 0.5em;
+  text-transform: uppercase;
+  color: var(--kc);
+  text-shadow: 0 0 18px var(--kc);
+  padding-left: 0.5em; /* compensate the trailing letter-spacing for true centring */
+}
+.killcam .kc-name {
+  font-family: var(--font-display);
+  font-weight: 800;
+  font-size: clamp(34px, 6vw, 78px);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #fff;
+  text-shadow: 0 2px 28px rgba(0, 0, 0, 0.85), 0 0 30px var(--kc);
+  margin-top: 6px;
+}
+.killcam .kc-by {
+  font-family: var(--font-ui);
+  font-size: clamp(12px, 1.4vw, 17px);
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin-top: 10px;
 }

@@ -1,4 +1,4 @@
-import { DEFAULT_MAP_ID, MAP_BY_ID, MIN_PLAYERS, PLAYER_COUNTS, PROFILE_COLORS, TEAM_COLORS, TEAM_COUNT, TEAM_NAMES, ZERO_STATS, achievementById, getProgression, isColorUnlocked, resolveBoard } from "@quadradius/shared";
+import { DEFAULT_MAP_ID, MAP_BY_ID, MIN_PLAYERS, PLAYER_COUNTS, PROFILE_COLORS, TEAM_COLORS, TEAM_COUNT, TEAM_NAMES, TURN_SECONDS, TURN_SECONDS_MAX, TURN_SECONDS_MIN, ZERO_STATS, achievementById, getProgression, isColorUnlocked, resolveBoard } from "@quadradius/shared";
 import type { GameMode, LobbyView, PublicProfile } from "@quadradius/shared";
 import { avatar, clear, h } from "./dom";
 import { MapBrowser } from "./mapbrowser";
@@ -12,6 +12,7 @@ export interface LobbyCallbacks {
   onKick: (playerId: string) => void;
   onSetTeam: (team: number) => void;
   onSetColor: (hex: string) => void;
+  onSetTurnSeconds: (seconds: number) => void;
   onOpenProfile: () => void;
   onLeave: () => void;
   onSandbox: () => void; // dev: jump straight into a solo sandbox game
@@ -26,6 +27,7 @@ interface RoomDyn {
   rows: Map<string, { row: HTMLElement; tag: HTMLElement }> | null; // FFA flat list
   teamCols: { lists: HTMLElement[]; mid: HTMLElement; counts: HTMLElement[] } | null; // teams 3-column board
   swatches: HTMLElement; // lobby colour picker
+  turnValue: HTMLElement | null; // host turn-timer display (patched from lobby.turnSeconds)
 }
 
 export class LobbyUI {
@@ -39,6 +41,7 @@ export class LobbyUI {
   private roomSig = "";
   private roomDyn: RoomDyn | null = null;
   private myReady = false;
+  private roomTurnSeconds = TURN_SECONDS; // latest host turn-length (for the +/- buttons)
   // The entry-screen name field, kept so the profile can refresh it asynchronously.
   private nameInput: HTMLInputElement | null = null;
   // Latest profile + handles into the in-lobby "this is you" card (patched in place).
@@ -351,6 +354,22 @@ export class LobbyUI {
       swatches,
     ]);
 
+    // --- turn timer (host adjusts 5–60s in 5s steps; everyone sees the value) ---
+    this.roomTurnSeconds = lobby.turnSeconds;
+    const turnValue = h("span", { class: "turn-val" }, [`${lobby.turnSeconds}s`]);
+    const stepTurn = (d: number) => this.cb.onSetTurnSeconds(
+      Math.max(TURN_SECONDS_MIN, Math.min(TURN_SECONDS_MAX, this.roomTurnSeconds + d)));
+    const turnControl = h("div", { class: "lobby-turntimer" }, [
+      h("span", { class: "sf-lbl" }, ["Turn timer"]),
+      ...(isHost
+        ? [h("div", { class: "turn-stepper" }, [
+            h("button", { class: "seg", type: "button", title: "Less time", onclick: () => stepTurn(-5) }, ["−"]),
+            turnValue,
+            h("button", { class: "seg", type: "button", title: "More time", onclick: () => stepTurn(5) }, ["+"]),
+          ])]
+        : [turnValue]),
+    ]);
+
     const readyBtn = h("button", {
       class: "btn",
       onclick: () => this.cb.onReady(!this.myReady),
@@ -382,6 +401,7 @@ export class LobbyUI {
       ]),
       roster,
       colorPicker,
+      turnControl,
       h("div", { class: "readybar" }, [readyFill]),
       h("div", { class: "row" }, [readyBtn, startBtn ?? document.createTextNode("")]),
       isHost
@@ -389,7 +409,7 @@ export class LobbyUI {
         : h("p", { class: "hint" }, ["Waiting for the host to start…"]),
     );
 
-    this.roomDyn = { readyFill, meta, readyBtn, startBtn, rows, teamCols, swatches };
+    this.roomDyn = { readyFill, meta, readyBtn, startBtn, rows, teamCols, swatches, turnValue };
   }
 
   /** Patch the dynamic bits (ready states, counts, progress) without re-rendering. */
@@ -402,6 +422,10 @@ export class LobbyUI {
 
     d.readyFill.style.width = `${(readyCount / Math.max(1, lobby.playerCount)) * 100}%`;
     d.meta.textContent = `${readyCount}/${lobby.playerCount} ready · ${connected} joined`;
+
+    // Turn timer — keep the displayed value (and the +/- math source) in sync.
+    this.roomTurnSeconds = lobby.turnSeconds;
+    if (d.turnValue) d.turnValue.textContent = `${lobby.turnSeconds}s`;
 
     // FFA flat list — patch each row's ready/connected state.
     if (d.rows) {

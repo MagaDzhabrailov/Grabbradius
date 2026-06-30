@@ -107,6 +107,19 @@ export interface SfxInfo { i?: number; n?: number; dur?: number; intensity?: num
 /** Phase-sound callback: a cue name plus optional adaptive params. */
 export type AudioCb = (evt: string, info?: SfxInfo) => void;
 
+/** Everything the renderer needs to stage an elimination killcam. Built by the App
+ *  (which has the pre-update state + player colours) and handed to View.startKillcam. */
+export interface KillcamPlan {
+  x: number;            // primary death tile — the enemy's LAST piece
+  y: number;
+  color: string;        // eliminated player's colour (drives the spectacle + titles)
+  killerColor: string;  // attacker's colour (accent)
+  victimName: string;
+  killerName: string;
+  finalBlow: boolean;   // this elimination ended the match
+  debris: { x: number; y: number; color: string }[]; // other pieces lost in the same blow
+}
+
 
 export class View {
   readonly renderer: THREE.WebGLRenderer;
@@ -145,10 +158,14 @@ export class View {
   private obsidianPool = new Map<string, THREE.Object3D>();
   private scorchCooling = new Set<string>(); // tiles mid lava→ash cool-down (effect owns their material)
   // Animated tile-surface FX, all keyed "x,y" and pooled like obsidianPool. See tileFx.ts.
-  private lavaPool = new Map<string, { group: THREE.Group; surfaceMat: THREE.ShaderMaterial; hazeMat: THREE.ShaderMaterial; glowMat: THREE.MeshBasicMaterial; form: number }>();
-  private holePool = new Map<string, { group: THREE.Group; abyssMat: THREE.ShaderMaterial }>();
-  private wallPool = new Map<string, { group: THREE.Group; sides: THREE.Mesh[]; mat: THREE.ShaderMaterial }>();
-  private trenchPool = new Map<string, { mesh: THREE.Mesh; mat: THREE.ShaderMaterial }>(); // coolant pool on the deepest tiles
+  // `active` = the tile is CURRENTLY this kind (set by syncTiles). Visibility is
+  // `boardVisible && active`, so showing the board never resurrects a stale overlay
+  // (e.g. expired lava / a raised-out-of-trench tile) — that was bugs 1/2/3.
+  private lavaPool = new Map<string, { group: THREE.Group; surfaceMat: THREE.ShaderMaterial; hazeMat: THREE.ShaderMaterial; glowMat: THREE.MeshBasicMaterial; form: number; active: boolean }>();
+  private holePool = new Map<string, { group: THREE.Group; abyssMat: THREE.ShaderMaterial; active: boolean }>();
+  private wallPool = new Map<string, { group: THREE.Group; sides: THREE.Mesh[]; mat: THREE.ShaderMaterial; active: boolean }>();
+  private trenchPool = new Map<string, { mesh: THREE.Mesh; mat: THREE.ShaderMaterial; active: boolean }>(); // coolant pool on the deepest tiles
+  private boardVisible = false; // are match objects currently shown? (gates FX overlay visibility)
   private lavaCenters: { x: number; z: number; y: number }[] = []; // ember spawn anchors (rebuilt each sync)
   private holeCenters: { x: number; z: number }[] = [];            // falling-mote spawn anchors
   private ashCenters:  { x: number; z: number; y: number }[] = []; // ash-wisp spawn anchors (scorched tiles)
@@ -233,6 +250,13 @@ export class View {
   private firstTileSync = true; // snap tile heights on the first sync, animate after
 
   private cameraBase = new THREE.Vector3(0, 14, 4);
+
+  // --- killcam (elimination cutscene) ---------------------------------------
+  // While a killcam runs it OWNS the camera + bloom; frame() lets the killcam effect
+  // drive them and restores both on cleanup. killcamCleanup tears down the DOM overlay
+  // + spectacle if a fresh state interrupts an in-flight cutscene.
+  private killcamActive = false;
+  private killcamCleanup: (() => void) | null = null;
 
   // Floating space-dust particle field (ambient depth around the board).
   private dust: THREE.Points | null = null;
@@ -534,6 +558,28 @@ export class View {
     }
     this.obsidianPool.clear();
     this.scorchCooling.clear();
+    // Tear down every animated tile-surface overlay from the previous board. Without this
+    // a fresh (often smaller) board inherits the old board's lava/trench/hole/wall FX as
+    // floating artifacts beyond its extent (bug 7). Dispose materials, keep shared geo.
+    const teardownFx = (obj: THREE.Object3D) => {
+      obj.traverse((c) => {
+        const mat = (c as THREE.Mesh).material;
+        if (Array.isArray(mat)) mat.forEach((m) => m?.dispose?.());
+        else (mat as THREE.Material | undefined)?.dispose?.();
+      });
+      this.scene.remove(obj);
+    };
+    for (const e of this.lavaPool.values()) teardownFx(e.group);
+    for (const e of this.holePool.values()) teardownFx(e.group);
+    for (const e of this.wallPool.values()) teardownFx(e.group);
+    for (const e of this.trenchPool.values()) teardownFx(e.mesh);
+    this.lavaPool.clear();
+    this.holePool.clear();
+    this.wallPool.clear();
+    this.trenchPool.clear();
+    this.lavaCenters = [];
+    this.holeCenters = [];
+    this.ashCenters = [];
     this.boardGroup.clear();
     this.tileMeshes = [];
     this.w = state.width;
@@ -601,14 +647,17 @@ export class View {
    *  selection rings) while leaving the skybox (scene.background) and ambient
    *  lighting/dust untouched — used to return to a clean home screen. */
   setBoardVisible(visible: boolean): void {
+    this.boardVisible = visible;
     this.boardGroup.visible = visible;
     for (const pv of this.pieceMeshes.values()) pv.group.visible = visible;
     for (const ov of this.orbMeshes.values()) ov.setVisible(visible);
-    for (const o of this.obsidianPool.values()) o.visible = visible;
-    for (const f of this.lavaPool.values()) f.group.visible = visible;
-    for (const f of this.holePool.values()) f.group.visible = visible;
-    for (const f of this.wallPool.values()) f.group.visible = visible;
-    for (const f of this.trenchPool.values()) f.mesh.visible = visible;
+    // FX overlays only show when their tile is STILL that kind (active) — never force
+    // a stale overlay back on just because the board became visible.
+    for (const o of this.obsidianPool.values()) o.visible = visible && (o.userData.active !== false);
+    for (const f of this.lavaPool.values()) f.group.visible = visible && f.active;
+    for (const f of this.holePool.values()) f.group.visible = visible && f.active;
+    for (const f of this.wallPool.values()) f.group.visible = visible && f.active;
+    for (const f of this.trenchPool.values()) f.mesh.visible = visible && f.active;
     this.selectionRing.visible = visible && this.selectionRing.visible;
     this.hoverRing.visible = visible && this.hoverRing.visible;
     this.sharedSelectionOutline.visible = visible && this.sharedSelectionOutline.visible;
@@ -755,17 +804,21 @@ export class View {
     }
 
     for (const [key, om] of this.obsidianPool) {
-      if (!seenObsidian.has(key)) om.visible = false;
+      const on = seenObsidian.has(key);
+      om.userData.active = on;
+      if (!on) om.visible = false;
     }
-    // Hide animated overlays whose tile is no longer that kind (mirrors the obsidian pool).
+    // Track active state + visibility (gated on boardVisible) for animated overlays so a
+    // tile that's no longer that kind goes dark — and STAYS dark when the board re-shows.
     for (const [key, e] of this.lavaPool) {
       const on = seenLava.has(key);
-      e.group.visible = on;
+      e.active = on;
+      e.group.visible = this.boardVisible && on;
       if (!on) { e.form = 0; e.surfaceMat.uniforms.uForm.value = 0; } // re-form on next eruption
     }
-    for (const [key, e] of this.holePool) e.group.visible = seenHole.has(key);
-    for (const [key, e] of this.wallPool) e.group.visible = seenWall.has(key);
-    for (const [key, e] of this.trenchPool) e.mesh.visible = seenTrench.has(key);
+    for (const [key, e] of this.holePool) { e.active = seenHole.has(key); e.group.visible = this.boardVisible && e.active; }
+    for (const [key, e] of this.wallPool) { e.active = seenWall.has(key); e.group.visible = this.boardVisible && e.active; }
+    for (const [key, e] of this.trenchPool) { e.active = seenTrench.has(key); e.mesh.visible = this.boardVisible && e.active; }
     this.firstTileSync = false; // subsequent syncs animate their transitions
   }
 
@@ -798,9 +851,10 @@ export class View {
       glow.renderOrder = 2;
       group.add(glow, surface, haze);
       this.scene.add(group);
-      e = { group, surfaceMat, hazeMat, glowMat, form: 0 };
+      e = { group, surfaceMat, hazeMat, glowMat, form: 0, active: true };
       this.lavaPool.set(key, e);
     }
+    e.active = true;
     e.group.position.set(this.worldX(x), 0, this.worldZ(y));
     e.group.visible = true;
   }
@@ -829,9 +883,10 @@ export class View {
         group.add(rock);
       }
       this.scene.add(group);
-      e = { group, abyssMat };
+      e = { group, abyssMat, active: true };
       this.holePool.set(key, e);
     }
+    e.active = true;
     e.group.position.set(this.worldX(x), 0, this.worldZ(y));
     e.group.visible = true;
   }
@@ -863,9 +918,10 @@ export class View {
         sides.push(m);
       }
       this.scene.add(group);
-      e = { group, sides, mat };
+      e = { group, sides, mat, active: true };
       this.wallPool.set(key, e);
     }
+    e.active = true;
     e.group.visible = true;
   }
 
@@ -879,9 +935,10 @@ export class View {
       const mesh = new THREE.Mesh(this.fxPlaneGeo, mat);
       mesh.renderOrder = 1;
       this.scene.add(mesh);
-      e = { mesh, mat };
+      e = { mesh, mat, active: true };
       this.trenchPool.set(key, e);
     }
+    e.active = true;
     e.mesh.position.set(this.worldX(x), 0, this.worldZ(y));
     e.mesh.visible = true;
   }
@@ -2115,6 +2172,241 @@ export class View {
     });
   }
 
+  // --- Killcam: cinematic elimination cutscene ------------------------------
+
+  /** True while a killcam owns the camera — the App suppresses input/highlights then. */
+  killcamRunning(): boolean { return this.killcamActive; }
+
+  /** Hard-stop any in-flight killcam (used on leave/kick): restores camera + bloom and
+   *  tears down the overlay. Safe to call when nothing is running. */
+  cancelKillcam(): void { if (this.killcamCleanup) { this.killcamCleanup(); this.killcamCleanup = null; } }
+
+  /** Stage a multi-shot cutscene when an enemy's LAST piece is destroyed: a side-above
+   *  hero push-in → top-down orbit → extreme close-up that fills the screen, then a smooth
+   *  return to the resting camera. Adds a colour-keyed death set-piece, letterbox bars
+   *  and a victim banner. OWNS the camera + bloom + tone-map exposure for its duration and
+   *  restores all three. Calls onComplete once the camera has settled back (the App then
+   *  shows the results screen / win-lose fanfare). */
+  startKillcam(plan: KillcamPlan, onComplete: () => void, onAudio: AudioCb): void {
+    // Cancel any in-flight killcam so a rapid second elimination can't double-drive the
+    // camera or leak its overlay.
+    if (this.killcamCleanup) { this.killcamCleanup(); this.killcamCleanup = null; }
+
+    const state = this.state;
+    if (!state) { onComplete(); return; }
+
+    const victim = new THREE.Color(plan.color);
+    const elev = state.tiles[plan.y * state.width + plan.x]?.elevation ?? 0;
+    const D = new THREE.Vector3(this.worldX(plan.x), this.tileTopY(elev), this.worldZ(plan.y));
+
+    // Framing basis: `dir` points from board centre out to the death tile (the hero shot
+    // comes from "outside" looking in); `side` is the horizontal perpendicular we truck
+    // across for the close-up.
+    const dir = new THREE.Vector3(D.x, 0, D.z);
+    if (dir.lengthSq() < 0.4) dir.set(0, 0, 1); else dir.normalize();
+    const side = new THREE.Vector3(-dir.z, 0, dir.x);
+    const UP = new THREE.Vector3(0, 1, 0);
+    const at = (a: number, b: number, c: number) =>
+      D.clone().addScaledVector(dir, a).addScaledVector(side, b).addScaledVector(UP, c);
+    const a0 = Math.atan2(dir.z, dir.x);
+    const orbit = (ang: number, r: number, h: number) =>
+      D.clone().add(new THREE.Vector3(Math.cos(ang) * r, h, Math.sin(ang) * r));
+
+    interface Shot { from: THREE.Vector3; to: THREE.Vector3; lookFrom: THREE.Vector3; lookTo: THREE.Vector3; dur: number; shake: number }
+    const savedPos = this.camera.position.clone();
+    const hold = plan.finalBlow ? 0.55 : 0.0; // linger a beat on the match-ending blow
+    // All shots look DOWN at the tile (a ~30-40° "side-above" pitch) so the board fills
+    // the frame rather than the (very bright) skybox horizon.
+    const shots: Shot[] = [
+      { // 1 — side-above hero push-in toward the rising pillar
+        from: at(3.4, 0.4, 2.4), to: at(1.9, 0.2, 1.7),
+        lookFrom: D.clone().addScaledVector(UP, 0.25), lookTo: D.clone().addScaledVector(UP, 0.2),
+        dur: 1.05, shake: 0.012 },
+      { // 2 — high orbit looking straight down as the spectacle blooms
+        from: orbit(a0 + 0.4, 2.2, 4.0), to: orbit(a0 + 1.15, 2.0, 3.6),
+        lookFrom: D.clone().addScaledVector(UP, 0.1), lookTo: D.clone().addScaledVector(UP, 0.2),
+        dur: 1.0, shake: 0.006 },
+      { // 3 — EXTREME close-up: truck across at a slight high angle so the tile fills the frame
+        from: at(0.4, 1.35, 1.15), to: at(0.4, -1.35, 1.05),
+        lookFrom: D.clone().addScaledVector(UP, 0.18), lookTo: D.clone().addScaledVector(UP, 0.12),
+        dur: 1.0 + hold, shake: 0.02 },
+      { // 4 — smooth return to the resting camera (no cut)
+        from: at(0.4, -1.35, 1.05), to: savedPos,
+        lookFrom: D.clone().addScaledVector(UP, 0.12), lookTo: new THREE.Vector3(0, 0, 0),
+        dur: 0.85, shake: 0 },
+    ];
+    const total = shots.reduce((s, sh) => s + sh.dur, 0);
+
+    // --- DOM overlay: letterbox bars + victim banner + impact flash ---
+    const overlay = document.createElement("div");
+    overlay.className = "killcam";
+    overlay.style.setProperty("--kc", plan.color);
+    const flash = document.createElement("div"); flash.className = "kc-flash";
+    const barTop = document.createElement("div"); barTop.className = "kc-bar kc-top";
+    const barBottom = document.createElement("div"); barBottom.className = "kc-bar kc-bottom";
+    const title = document.createElement("div"); title.className = "kc-title";
+    const kicker = document.createElement("div"); kicker.className = "kc-kicker";
+    kicker.textContent = plan.finalBlow ? "FINAL BLOW" : "ELIMINATED";
+    const who = document.createElement("div"); who.className = "kc-name"; who.textContent = plan.victimName;
+    const by = document.createElement("div"); by.className = "kc-by";
+    by.textContent = `${plan.finalBlow ? "victory" : "taken down"} — ${plan.killerName}`;
+    title.append(kicker, who, by);
+    overlay.append(flash, barTop, barBottom, title);
+    document.body.append(overlay);
+    requestAnimationFrame(() => {
+      overlay.classList.add("kc-on");        // bars slide in
+      flash.classList.add("kc-fire");         // impact flash pops...
+      requestAnimationFrame(() => flash.classList.remove("kc-fire")); // ...then fades
+    });
+    const titleTimer = window.setTimeout(() => overlay.classList.add("kc-show-title"), Math.round(shots[0].dur * 1000));
+
+    // --- death set-piece in the victim's colour ---
+    this.spawnKillcamSpectacle(D, victim, plan.finalBlow);
+    for (const d of plan.debris) {
+      const e2 = state.tiles[d.y * state.width + d.x]?.elevation ?? 0;
+      this.spawnShockwave(d.x, d.y, d.color);
+      this.spawnTilePuff(this.worldX(d.x), this.worldZ(d.y), this.tileTopY(e2) + 0.05, new THREE.Color(d.color).getHex(), 1.6);
+    }
+
+    // --- camera + bloom + exposure takeover ---
+    // Two levers, tuned together:
+    //  • exposure crush (EXP_FLOOR) → darkens the whole frame to a moody, near-resting
+    //    brightness so the close/low angles read cinematic, not pale.
+    //  • bloom stays near BASE — a big boost spreads the bright board reflections into a
+    //    white wash; the additive spectacle is bright enough to bloom hard on its own, so
+    //    against the crushed-down board it pops white-hot exactly where we want it.
+    this.killcamActive = true;
+    const bloomBase = this.bloom.strength;
+    const expBase = this.renderer.toneMappingExposure;
+    const EXP_FLOOR = 0.5;
+    onAudio(plan.finalBlow ? "killcam_final" : "killcam_hit", { intensity: plan.finalBlow ? 1 : 0.7 });
+
+    let elapsed = 0;
+    let lastShot = -1;
+    const tmpLook = new THREE.Vector3();
+    // teardown = restore camera/bloom + remove overlay (idempotent, no onComplete);
+    // finish = teardown + fire onComplete exactly once. cancelKillcam() runs teardown
+    // alone so a mid-cutscene leave doesn't surface the results screen.
+    let torn = false, finished = false;
+    const teardown = () => {
+      if (torn) return; torn = true;
+      window.clearTimeout(titleTimer);
+      this.camera.position.copy(savedPos);
+      this.camera.lookAt(0, 0, 0);
+      this.bloom.strength = bloomBase;
+      this.renderer.toneMappingExposure = expBase;
+      this.killcamActive = false;
+      overlay.classList.remove("kc-on", "kc-show-title");
+      window.setTimeout(() => overlay.remove(), 460); // let the bars slide back out
+      if (this.killcamCleanup === teardown) this.killcamCleanup = null;
+    };
+    const finish = () => { if (finished) return; finished = true; teardown(); onComplete(); };
+    this.killcamCleanup = teardown;
+
+    this.effects.push({
+      update: (dt) => {
+        if (!this.killcamActive) return false; // externally cancelled (teardown ran)
+        elapsed += dt;
+        let acc = 0, idx = 0;
+        for (; idx < shots.length; idx++) { if (elapsed < acc + shots[idx].dur) break; acc += shots[idx].dur; }
+        if (idx >= shots.length) { finish(); return false; }
+        const sh = shots[idx];
+        const local = (elapsed - acc) / sh.dur;
+        const e = local * local * (3 - 2 * local); // smoothstep drift
+        this.camera.position.lerpVectors(sh.from, sh.to, e);
+        if (sh.shake > 0) {
+          const tt = elapsed * 38;
+          this.camera.position.x += Math.sin(tt) * sh.shake;
+          this.camera.position.y += Math.sin(tt * 1.7 + 1.3) * sh.shake;
+        }
+        tmpLook.lerpVectors(sh.lookFrom, sh.lookTo, e);
+        this.camera.lookAt(tmpLook);
+        if (idx !== lastShot) { lastShot = idx; if (idx > 0 && idx < shots.length - 1) onAudio("killcam_whoosh", { i: idx }); }
+        // bloom envelope: a small restrained punch at impact, easing back across the cutscene.
+        const g = 1 - Math.min(1, elapsed / total);
+        this.bloom.strength = bloomBase + (plan.finalBlow ? 0.25 : 0.15) * g * g;
+        // exposure: snap-darken at the kill, then ease back to normal across the RETURN
+        // shot so we hand the resting camera a fully-lit board.
+        const ret = idx === shots.length - 1 ? e : 0; // smoothstep of the return shot
+        this.renderer.toneMappingExposure = expBase * (EXP_FLOOR + (1 - EXP_FLOOR) * ret);
+        return true;
+      },
+      // normal completion calls finish() itself; dispose is just a teardown safety net
+      // (an external cancel must NOT re-fire onComplete).
+      dispose: () => teardown(),
+    });
+  }
+
+  /** A vertical light pillar + flash sphere + halo ring + ember burst at a death tile,
+   *  all in the victim's colour. Pushed to this.effects (self-expiring + self-cleaning). */
+  private spawnKillcamSpectacle(D: THREE.Vector3, color: THREE.Color, big: boolean): void {
+    const H = big ? 6.5 : 4.8;
+    const pillarGeo = new THREE.CylinderGeometry(0.10, 0.5, H, 28, 1, true);
+    pillarGeo.translate(0, H / 2, 0);
+    const pillarMat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
+    const pillar = new THREE.Mesh(pillarGeo, pillarMat);
+    pillar.position.copy(D); pillar.renderOrder = 7;
+    this.scene.add(pillar);
+
+    const flashGeo = new THREE.SphereGeometry(0.5, 24, 16);
+    const flashMat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.95, depthWrite: false, blending: THREE.AdditiveBlending });
+    const flash = new THREE.Mesh(flashGeo, flashMat);
+    flash.position.copy(D); flash.position.y += 0.25; flash.renderOrder = 7;
+    this.scene.add(flash);
+
+    const haloGeo = new THREE.RingGeometry(0.2, 0.34, 48);
+    const haloMat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
+    const halo = new THREE.Mesh(haloGeo, haloMat);
+    halo.rotation.x = -Math.PI / 2; halo.position.copy(D); halo.position.y += 0.06; halo.renderOrder = 6;
+    this.scene.add(halo);
+
+    const COUNT = big ? 60 : 38;
+    const pos = new Float32Array(COUNT * 3);
+    const vel = new Float32Array(COUNT * 3);
+    for (let i = 0; i < COUNT; i++) {
+      pos[i * 3] = D.x; pos[i * 3 + 1] = D.y + 0.2; pos[i * 3 + 2] = D.z;
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 0.4 + Math.random() * 1.6;
+      vel[i * 3] = Math.cos(ang) * spd;
+      vel[i * 3 + 1] = 2.6 + Math.random() * 4.2;
+      vel[i * 3 + 2] = Math.sin(ang) * spd;
+    }
+    const pGeo = new THREE.BufferGeometry();
+    pGeo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    const pMat = new THREE.PointsMaterial({ size: 0.2, map: this.glowTex, color, transparent: true, opacity: 1, depthWrite: false, blending: THREE.AdditiveBlending, sizeAttenuation: true });
+    const pts = new THREE.Points(pGeo, pMat); pts.renderOrder = 7;
+    this.scene.add(pts);
+
+    const LIFE = big ? 3.2 : 2.6; let life = 0;
+    this.effects.push({
+      update: (dt) => {
+        life += dt; const k = Math.min(1, life / LIFE);
+        const grow = Math.min(1, life / 0.18);
+        pillarMat.opacity = (1 - k) * 0.85 * grow;
+        pillar.scale.set(1 + k * 0.2, 0.4 + grow * 0.6 + k * 0.5, 1 + k * 0.2);
+        pillar.rotation.y += dt * 0.8;
+        const fk = Math.min(1, life / 0.4);
+        flash.scale.setScalar(1 + fk * 5); flashMat.opacity = 0.95 * (1 - fk);
+        const hk = Math.min(1, life / 0.7);
+        const hs = 0.5 + hk * (big ? 9 : 6); halo.scale.set(hs, hs, hs); haloMat.opacity = 0.9 * (1 - hk);
+        const arr = pGeo.attributes.position.array as Float32Array;
+        for (let i = 0; i < COUNT; i++) {
+          vel[i * 3 + 1] -= 4.2 * dt;
+          arr[i * 3] += vel[i * 3] * dt; arr[i * 3 + 1] += vel[i * 3 + 1] * dt; arr[i * 3 + 2] += vel[i * 3 + 2] * dt;
+        }
+        pGeo.attributes.position.needsUpdate = true;
+        pMat.opacity = 1 - k; pMat.size = 0.2 * (1 - 0.5 * k);
+        return life < LIFE;
+      },
+      dispose: () => {
+        this.scene.remove(pillar); pillarGeo.dispose(); pillarMat.dispose();
+        this.scene.remove(flash); flashGeo.dispose(); flashMat.dispose();
+        this.scene.remove(halo); haloGeo.dispose(); haloMat.dispose();
+        this.scene.remove(pts); pGeo.dispose(); pMat.dispose();
+      },
+    });
+  }
+
   // --- Perfect Piece: Cell-face embossed tile + crackling team-color lightning --
 
   private activatePerfectPiece(pv: PieceView, color: THREE.Color): void {
@@ -2498,11 +2790,16 @@ export class View {
       if (!orient) return false;
       const area = this.affectedTileKeys(prevState, caster, orient);
       const isLearn = baseId === "learn";
+      // A piece is a valid source if it carries ANYTHING worth taking — consumables (own
+      // inventory or the public carry-orb count) OR a visible permanent upgrade. Without
+      // the permanent-cue check, observers (who can't see enemy inventories) miss pieces
+      // that carry only permanents and the animation silently no-ops for them (bug 5).
       const sources = prevState.pieces.filter(
         (p) =>
           area.has(p.x + "," + p.y) &&
-          (isLearn ? p.owner === pa.player : p.owner !== pa.player) &&
-          ((p.powers?.length ?? 0) > 0 || p.carriesPower),
+          p.id !== pa.pieceId &&
+          (isLearn ? this.clientAllied(prevState, p.owner, pa.player) : !this.clientAllied(prevState, p.owner, pa.player)) &&
+          this.pieceCarriesPower(p),
       );
       if (!sources.length) return false;
       this.startPilferLearnEffect(caster, sources, onComplete, onAudio);
@@ -2512,7 +2809,8 @@ export class View {
     if (baseId === "beneficiary") {
       const caster = prevState.pieces.find((p) => p.id === pa.pieceId);
       if (!caster) return false;
-      const allies = prevState.pieces.filter((p) => p.owner === pa.player && p.id !== pa.pieceId);
+      // Consolidates the whole squad — own pieces AND teammates in teams mode.
+      const allies = prevState.pieces.filter((p) => p.id !== pa.pieceId && this.clientAllied(prevState, p.owner, pa.player));
       if (!allies.length) return false;
       this.startBeneficiaryEffect(caster, allies, onComplete, onAudio);
       return true;
@@ -4984,6 +5282,24 @@ export class View {
       }
     }
     return set;
+  }
+
+  /** Client-side allegiance check (mirrors shared areAllies): same owner, or — in teams
+   *  mode — the same squad. Used so pilfer/learn/beneficiary cinematics pick the same
+   *  pieces the server resolver did. */
+  private clientAllied(state: ClientGameState, a: string, b: string): boolean {
+    if (a === b) return true;
+    const ta = state.players.find((p) => p.id === a)?.team ?? null;
+    const tb = state.players.find((p) => p.id === b)?.team ?? null;
+    return ta !== null && ta === tb;
+  }
+
+  /** Does this piece carry anything pilfer/learn could take? Consumables (own inventory or
+   *  the public carry-orb count) OR a visible permanent upgrade — the latter is the only
+   *  signal observers get for an enemy carrying permanents (so the animation still plays). */
+  private pieceCarriesPower(p: ClientPiece): boolean {
+    return (p.powers?.length ?? 0) > 0 || !!p.carriesPower ||
+      !!p.cueJumpProof || !!p.cueClimb || !!p.cueDiagonal || (p.cueGrow ?? 0) > 0;
   }
 }
 

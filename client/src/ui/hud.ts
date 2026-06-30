@@ -11,11 +11,13 @@ export interface HudCallbacks {
   getVolume: () => number;
   setVolume: (v: number) => void;
   onProfile: () => void;
+  onTick: (secondsLeft: number) => void; // countdown audio cue (final 5s of your turn)
 }
 
 const RING_R = 21;
 const RING_C = 2 * Math.PI * RING_R;
 const EMOTES = ["gg", "👍", "kys"];
+const QUICK_CHAT_COOLDOWN_MS = 3000; // anti-spam on the quick-chat emote buttons
 
 
 export class Hud {
@@ -34,6 +36,17 @@ export class Hud {
   private sweepEl: HTMLElement;
   private state: ClientGameState | null = null;
   private prevAlive = new Map<string, boolean>();
+  // Server/client wall-clock skew (serverTime − local Date.now()), so the countdown is
+  // correct even on a machine whose clock is wrong (bug 6: one player saw a frozen 0:00).
+  private clockOffset = 0;
+  private lastTickSecond = -1; // last whole-second the countdown cue fired for
+  // Private chat (whispers + team chat) lives client-side only — it never enters the
+  // shared game log. Each line is anchored just after the public log id it arrived with
+  // so it interleaves roughly chronologically. See addPrivateChat / renderLog.
+  private localLines: { key: number; render: () => HTMLElement }[] = [];
+  private localSeq = 0;
+  private emoteBtns: HTMLButtonElement[] = [];
+  private emoteCooldownUntil = 0;
 
   constructor(parent: HTMLElement, cb: HudCallbacks) {
     this.cb = cb;
@@ -46,7 +59,7 @@ export class Hud {
     // Circular countdown ring around the timer number.
     const ring = this.makeTimerRing();
 
-    const chatInput = h("input", { class: "chat", placeholder: "Chat / press Enter", maxlength: "200" }) as HTMLInputElement;
+    const chatInput = h("input", { class: "chat", placeholder: "Chat · /w <name> msg · /team msg", maxlength: "200" }) as HTMLInputElement;
     chatInput.addEventListener("keydown", (e) => {
       if ((e as KeyboardEvent).key === "Enter" && chatInput.value.trim()) {
         this.cb.onChat(chatInput.value.trim());
@@ -54,9 +67,10 @@ export class Hud {
       }
     });
 
-    // Quick-chat emotes.
-    const emotes = h("div", { class: "emotes" }, EMOTES.map((t) =>
-      h("button", { class: "emote", onclick: () => this.cb.onChat(t) }, [t])));
+    // Quick-chat emotes (rate-limited so they can't be spammed).
+    this.emoteBtns = EMOTES.map((t) =>
+      h("button", { class: "emote", onclick: () => this.sendQuickChat(t) }, [t]) as HTMLButtonElement);
+    const emotes = h("div", { class: "emotes" }, this.emoteBtns);
 
     this.muteBtn = h("button", { class: "wbtn", onclick: () => { const m = this.cb.onToggleMute(); this.muteBtn.textContent = m ? "🔇  Muted" : "🔊  Sound on"; } }, ["🔊  Sound on"]);
     this.settingsPop = this.makeSettingsPopover();
@@ -162,8 +176,42 @@ export class Hud {
     this.latencyEl.dataset.q = ms < 80 ? "good" : ms < 180 ? "ok" : "bad";
   }
 
+  /** Quick-chat with a short cooldown so the emote buttons can't be machine-gunned. */
+  private sendQuickChat(text: string): void {
+    const now = Date.now();
+    if (now < this.emoteCooldownUntil) return;
+    this.emoteCooldownUntil = now + QUICK_CHAT_COOLDOWN_MS;
+    this.cb.onChat(text);
+    for (const b of this.emoteBtns) b.disabled = true;
+    window.setTimeout(() => { for (const b of this.emoteBtns) b.disabled = false; }, QUICK_CHAT_COOLDOWN_MS);
+  }
+
+  /** Append a private (whisper / team) chat line — local only, never the shared log. */
+  addPrivateChat(m: { scope: "whisper" | "team"; from: string; fromColor: string; toName?: string; text: string; mine: boolean }): void {
+    const anchor = this.state?.log[this.state.log.length - 1]?.id ?? 0;
+    const seq = ++this.localSeq;
+    this.localLines.push({
+      key: anchor + 0.5 + seq * 1e-7,
+      render: () => {
+        const cls = m.scope === "whisper" ? "logline chat whisper" : "logline chat teamchat";
+        const who = m.scope === "whisper"
+          ? (m.mine ? `you → ${m.toName}` : `${m.from} → you`)
+          : (m.mine ? "[team] you" : `[team] ${m.from}`);
+        const line = h("div", { class: cls });
+        const name = h("span", { class: "pcname", style: `color:${m.fromColor}` }, [who + ": "]);
+        line.append(name, document.createTextNode(m.text));
+        return line;
+      },
+    });
+    if (this.localLines.length > 60) this.localLines.shift();
+    if (this.state) this.renderLog(this.state);
+  }
+
   update(state: ClientGameState): void {
     this.state = state;
+    // Re-derive the clock skew from this snapshot's server timestamp. Latency adds a few
+    // ms of slack (harmless for a 5–60s countdown); a wrong wall-clock is what this fixes.
+    if (typeof state.serverTime === "number") this.clockOffset = state.serverTime - Date.now();
     const maxOrb = Math.max(1, ...state.players.map((p) => p.orbControl));
 
     clear(this.rosterEl);
@@ -198,9 +246,15 @@ export class Hud {
 
   private renderLog(state: ClientGameState): void {
     clear(this.logEl);
-    for (const entry of state.log.slice(-40)) {
-      this.logEl.append(h("div", { class: "logline " + entry.kind }, [entry.text]));
-    }
+    // Merge the shared log with local-only private chat lines, ordered by key (public
+    // entries key on their log id; private lines anchor just after the id they arrived
+    // with), then show the last 40.
+    type Item = { key: number; node: () => HTMLElement };
+    const items: Item[] = [];
+    for (const entry of state.log) items.push({ key: entry.id, node: () => h("div", { class: "logline " + entry.kind }, [entry.text]) });
+    for (const l of this.localLines) items.push({ key: l.key, node: l.render });
+    items.sort((a, b) => a.key - b.key);
+    for (const it of items.slice(-40)) this.logEl.append(it.node());
     this.logEl.scrollTop = this.logEl.scrollHeight;
   }
 
@@ -210,19 +264,31 @@ export class Hud {
       this.timerEl.textContent = "—";
       this.timerEl.classList.remove("low");
       this.ringProg.style.strokeDashoffset = String(RING_C);
+      this.lastTickSecond = -1;
       return;
     }
-    const leftMs = Math.max(0, s.turnDeadline - Date.now());
+    // Use the server clock (corrected for local skew) so a wrong wall-clock can't freeze
+    // the countdown at 0:00.
+    const leftMs = Math.max(0, s.turnDeadline - (Date.now() + this.clockOffset));
     const left = Math.ceil(leftMs / 1000);
     const m = Math.floor(left / 60);
     const sec = left % 60;
     this.timerEl.textContent = `${m}:${sec.toString().padStart(2, "0")}`;
     const low = left <= 10;
     this.timerEl.classList.toggle("low", low);
-    // Ring drains as the turn elapses.
-    const frac = Math.max(0, Math.min(1, leftMs / 1000 / TURN_SECONDS));
+    // Ring drains over the host-chosen turn length (falls back to the default).
+    const total = s.turnSeconds || TURN_SECONDS;
+    const frac = Math.max(0, Math.min(1, leftMs / 1000 / total));
     this.ringProg.style.strokeDashoffset = String(RING_C * (1 - frac));
     this.ringProg.classList.toggle("low", low);
+
+    // Ticking clock: one cue per second over the final 5s of YOUR OWN turn.
+    const myTurn = s.currentPlayerId === s.youId;
+    if (myTurn && left >= 1 && left <= 5) {
+      if (left !== this.lastTickSecond) { this.lastTickSecond = left; this.cb.onTick(left); }
+    } else {
+      this.lastTickSecond = -1;
+    }
   }
 
   banner(text: string): void {

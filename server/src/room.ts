@@ -15,10 +15,12 @@ import {
   applyIntent,
   applyPickup,
   areAllies,
+  clampTurnSeconds,
   createGame,
   defaultFlags,
   isColorUnlocked,
   piecesOf,
+  playerHasLegalAction,
   playerName,
   pushLog,
   POWER_LIST,
@@ -57,6 +59,8 @@ export class Room {
   hostId = "";
   members = new Map<string, Member>();
   game: GameState | null = null;
+  /** Host-chosen seconds per turn (lobby control, 5–60). Applied at game start. */
+  private turnSeconds = TURN_SECONDS;
   private clock = new TurnClock();
   private store: ProfileStore;
   private seed: number = (Math.random() * 0x7fffffff) | 0;
@@ -168,6 +172,14 @@ export class Room {
     const m = this.members.get(playerId);
     if (!m) return;
     m.team = team;
+    this.broadcastLobby();
+  }
+
+  /** Host changes the per-turn time limit in the lobby (clamped to 5–60s). */
+  setTurnSeconds(requesterId: string, seconds: number): void {
+    if (this.game) return;                       // locked once the match begins
+    if (requesterId !== this.hostId) return;     // host-only control
+    this.turnSeconds = clampTurnSeconds(seconds);
     this.broadcastLobby();
   }
 
@@ -297,8 +309,9 @@ export class Room {
       ordered.map((m) => ({ id: m.id, name: m.name, color: colors.get(m.id), team: this.mode === "teams" ? (m.team ?? 0) : undefined })),
       this.mapId,
       this.playerCount,
+      this.turnSeconds,
     );
-    this.game.turnDeadline = Date.now() + TURN_SECONDS * 1000;
+    this.game.turnDeadline = Date.now() + this.game.turnSeconds * 1000;
     this.startedAt = Date.now();
     this.recorded = false; // arm the once-per-match stat write for the new game
     this.rematchVotes.clear();
@@ -385,6 +398,7 @@ export class Room {
       mode: this.mode,
       mapId: this.mapId,
       playerCount: this.playerCount,
+      turnSeconds: this.turnSeconds,
       phase: this.game ? this.game.phase : GamePhase.Lobby,
       players,
     };
@@ -396,6 +410,9 @@ export class Room {
       send(this.members.get(playerId)?.ws ?? null, { type: "error", message: "No game in progress" });
       return;
     }
+    // Chat slash-commands (/w whisper, /team) are delivered privately — they never
+    // touch the shared game log. A plain message falls through to normal public chat.
+    if (intent.type === "chat" && this.routePrivateChat(playerId, intent.text)) return;
     // Sandbox god-mode: act AS whoever owns the targeted piece (and make it their
     // turn) so a single human can drive any piece, anytime, with powers.
     const actorId = this.sandbox ? this.sandboxImpersonate(playerId, intent) : playerId;
@@ -406,9 +423,77 @@ export class Room {
       return;
     }
     this.accrue(actorId, events, owners);
+    this.autoSkipStuck(events);
     if (this.sandbox) this.game.turnDeadline = null; // sandbox never runs the clock
     this.broadcastState(events);
     this.syncClock();
+  }
+
+  /** A player's color (for chat styling) — the in-game seat colour, falling back to lobby. */
+  private memberColor(id: string): string {
+    return this.game?.players.find((p) => p.id === id)?.color ?? this.members.get(id)?.color ?? "#cfd8e3";
+  }
+
+  /**
+   * Route a `/w <name> <msg>` whisper or `/team <msg>` message to just the relevant
+   * sockets (never the broadcast log). Returns true if the text WAS such a command
+   * (so the caller skips public chat); false for an ordinary message.
+   */
+  private routePrivateChat(senderId: string, raw: string): boolean {
+    const text = raw.trim();
+    const lower = text.toLowerCase();
+    const sender = this.members.get(senderId);
+    if (!sender) return false;
+    const sp = text.indexOf(" ");
+
+    if (lower.startsWith("/w ") || lower.startsWith("/whisper ")) {
+      const body = sp < 0 ? "" : text.slice(sp + 1).trim();
+      const gap = body.indexOf(" ");
+      if (gap < 0) { send(sender.ws, { type: "error", message: "Usage: /w <player> <message>" }); return true; }
+      const targetName = body.slice(0, gap);
+      const msg = body.slice(gap + 1).trim().slice(0, 300);
+      if (!msg) return true;
+      const target = [...this.members.values()].find((m) => m.id !== senderId && m.name.toLowerCase() === targetName.toLowerCase());
+      if (!target) { send(sender.ws, { type: "error", message: `No player named "${targetName}"` }); return true; }
+      const fromColor = this.memberColor(senderId);
+      send(target.ws, { type: "chatMessage", scope: "whisper", from: sender.name, fromColor, toName: target.name, text: msg, mine: false });
+      send(sender.ws, { type: "chatMessage", scope: "whisper", from: sender.name, fromColor, toName: target.name, text: msg, mine: true });
+      return true;
+    }
+
+    if (lower.startsWith("/t ") || lower.startsWith("/team ")) {
+      if (this.mode !== "teams") { send(sender.ws, { type: "error", message: "Team chat is only available in teams mode" }); return true; }
+      const msg = (sp < 0 ? "" : text.slice(sp + 1).trim()).slice(0, 300);
+      if (!msg) return true;
+      const team = this.game?.players.find((p) => p.id === senderId)?.team ?? sender.team ?? null;
+      if (team == null) return true;
+      const fromColor = this.memberColor(senderId);
+      for (const m of this.members.values()) {
+        const mt = this.game?.players.find((p) => p.id === m.id)?.team ?? m.team ?? null;
+        if (mt === team) send(m.ws, { type: "chatMessage", scope: "team", from: sender.name, fromColor, text: msg, mine: m.id === senderId });
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Auto-end the turn for a current player who has no legal action at all (e.g. their
+   * only piece is EMP-disabled or boxed into a corner), so the table isn't forced to
+   * wait out the clock. Loops in case several players in a row are stuck; bounded by the
+   * player count so an all-stuck board can't spin forever.
+   */
+  private autoSkipStuck(events: GameEvent[]): void {
+    if (!this.game || this.sandbox) return;
+    let guard = this.game.players.length + 1;
+    while (this.game.phase === GamePhase.Playing && guard-- > 0) {
+      const cur = this.game.currentPlayerId;
+      const pl = this.game.players.find((p) => p.id === cur);
+      if (!pl || !pl.alive || playerHasLegalAction(this.game, cur)) break;
+      pushLog(this.game, "system", `${playerName(this.game, cur)} has no legal move — turn skipped`);
+      const r = applyIntent(this.game, cur, { type: "endTurn" }, Date.now());
+      for (const e of r.events) events.push(e);
+    }
   }
 
   /** Make the targeted piece's owner the current (alive) player so the human can
@@ -512,6 +597,7 @@ export class Room {
     const owners = this.ownerSnapshot();
     const { events } = applyIntent(this.game, cur, { type: "endTurn" }, Date.now());
     this.accrue(cur, events, owners);
+    this.autoSkipStuck(events);
     this.broadcastState(events);
     this.syncClock();
   }

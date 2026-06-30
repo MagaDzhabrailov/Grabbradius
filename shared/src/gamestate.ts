@@ -2,13 +2,13 @@
 // applies one player action, returning the events it produced. The server is the
 // only caller that mutates real state with this.
 
-import { PLAYER_COLORS, TEAMS_BOARD } from "./constants";
+import { PLAYER_COLORS, TEAMS_BOARD, TURN_SECONDS, clampTurnSeconds } from "./constants";
 import { resolveBoard } from "./maps";
-import { createTiles, orbAt, pieceAt, placeStartingPieces, placeTeamStartingPieces } from "./board";
+import { createTiles, orbAt, pieceAt, piecesOf, placeStartingPieces, placeTeamStartingPieces } from "./board";
 import { GamePhase } from "./types";
 import type { GameState } from "./types";
 import { makeRng } from "./rng";
-import { isLegalMove } from "./rules/movement";
+import { isLegalMove, legalMoves } from "./rules/movement";
 import { advanceTurn } from "./rules/turn";
 import { checkWin, rebuildTurnOrder, updateElimination } from "./rules/win";
 import { pickupOrb, spawnOrbs } from "./rules/orbs";
@@ -30,7 +30,7 @@ export interface IntentResult {
   error?: string;
 }
 
-export function createGame(seed: number, seeds: PlayerSeed[], mapId?: string, playerCount?: number): GameState {
+export function createGame(seed: number, seeds: PlayerSeed[], mapId?: string, playerCount?: number, turnSeconds?: number): GameState {
   const isTeams = seeds.some((s) => s.team != null);
   const board = isTeams ? TEAMS_BOARD : resolveBoard(mapId, playerCount ?? seeds.length);
 
@@ -54,6 +54,7 @@ export function createGame(seed: number, seeds: PlayerSeed[], mapId?: string, pl
     currentPlayerId: seeds[0].id,
     round: 0,
     ply: 0,
+    turnSeconds: turnSeconds === undefined ? TURN_SECONDS : clampTurnSeconds(turnSeconds),
     movedThisTurn: false,
     bonusMoves: 0,
     selectedPieceId: null,
@@ -232,4 +233,19 @@ function doResign(state: GameState, playerId: string, now: number, events: GameE
   if (checkWin(state, events)) return { events };
   if (wasCurrent) advanceTurn(state, now, events);
   return { events };
+}
+
+/**
+ * True if `playerId` could actually do something this turn — move a piece, or
+ * activate a consumable power. Used to auto-skip a turn where the player is fully
+ * stuck (e.g. their only piece is EMP-disabled or boxed into a corner) instead of
+ * forcing everyone to wait out the clock.
+ */
+export function playerHasLegalAction(state: GameState, playerId: string): boolean {
+  for (const p of piecesOf(state, playerId)) {
+    if (p.flags.disabledForTurns > 0) continue; // EMP'd piece can neither move nor cast
+    if (legalMoves(state, p).length > 0) return true;
+    if (p.powers.some((pw) => POWER_DEFS[pw.id]?.trigger === "consumable")) return true;
+  }
+  return false;
 }

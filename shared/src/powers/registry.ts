@@ -10,6 +10,7 @@ import { randInt, shuffle, weightedPick } from "../rng";
 import type { RngState } from "../rng";
 import { clampElevation } from "../util";
 import type { GameEvent } from "../protocol";
+import { areAllies } from "../rules/movement";
 import { rcrTiles } from "./aoe";
 import { PowerId } from "./types";
 import type { Orientation, PowerDef, PowerTarget, Rarity } from "./types";
@@ -237,10 +238,16 @@ const tectonicShift: PowerResolver = ({ state, events }) => {
   return null;
 };
 
-const collapseZone: PowerResolver = ({ state, target, events }) => {
+// Range within which Collapse Zone may be centred, from the casting piece (Grow extends
+// it). Previously unbounded, which let a single piece trap a 3×3 of enemies from anywhere
+// on the board — way too strong. Now it's a close-quarters terrain tool.
+const COLLAPSE_RANGE = 2;
+
+const collapseZone: PowerResolver = ({ state, piece, target, events }) => {
   const { x, y } = target;
   if (x === undefined || y === undefined) return "Pick a tile";
   if (!inBounds(state, x, y)) return "Out of bounds";
+  if (chebyshev(piece.x, piece.y, x, y) > COLLAPSE_RANGE + piece.flags.growLevel) return "Target is out of range";
   const changed: { x: number; y: number }[] = [];
   for (let dy = -1; dy <= 1; dy++) {
     for (let dx = -1; dx <= 1; dx++) {
@@ -471,11 +478,13 @@ const learn: PowerResolver = ({ state, piece, target }) => {
   const { orientation } = target;
   if (!orientation) return "Pick row, column, or radial";
   const set = tileKeySet(state, piece, orientation);
-  if (!Object.values(state.pieces).some((p) => p.owner === piece.owner && p.id !== piece.id && set.has(p.x + "," + p.y)))
-    return "No pieces in range";
+  // Learns from ALLIES (own pieces, and teammates in teams mode) — non-destructive.
+  // applyPickup re-applies permanent flags too, so Diagonal/Climb/Jump-Proof/Grow copy across.
+  if (!Object.values(state.pieces).some((p) => areAllies(state, p.owner, piece.owner) && p.id !== piece.id && set.has(p.x + "," + p.y)))
+    return "No allied pieces in range";
   for (const id of Object.keys(state.pieces)) {
     const p = state.pieces[id];
-    if (!p || p.owner !== piece.owner || p.id === piece.id) continue;
+    if (!p || p.id === piece.id || !areAllies(state, p.owner, piece.owner)) continue;
     if (set.has(p.x + "," + p.y)) for (const inst of [...p.powers]) applyPickup(piece, inst.id);
   }
   return null;
@@ -485,11 +494,12 @@ const pilfer: PowerResolver = ({ state, piece, target }) => {
   const { orientation } = target;
   if (!orientation) return "Pick row, column, or radial";
   const set = tileKeySet(state, piece, orientation);
-  if (!Object.values(state.pieces).some((p) => p.owner !== piece.owner && set.has(p.x + "," + p.y)))
-    return "No pieces in range";
+  // Steals from ENEMIES only (never allies / teammates).
+  if (!Object.values(state.pieces).some((p) => !areAllies(state, p.owner, piece.owner) && set.has(p.x + "," + p.y)))
+    return "No enemy pieces in range";
   for (const id of Object.keys(state.pieces)) {
     const p = state.pieces[id];
-    if (!p || p.owner === piece.owner) continue;
+    if (!p || areAllies(state, p.owner, piece.owner)) continue;
     if (set.has(p.x + "," + p.y)) {
       for (const inst of [...p.powers]) applyPickup(piece, inst.id);
       stripPowers(p);
@@ -499,9 +509,11 @@ const pilfer: PowerResolver = ({ state, piece, target }) => {
 };
 
 const beneficiary: PowerResolver = ({ state, piece }) => {
+  // Consolidates the whole squad's powers (own pieces AND teammates in teams mode)
+  // onto this single champion, stripping the donors. applyPickup carries permanents too.
   for (const id of Object.keys(state.pieces)) {
     const p = state.pieces[id];
-    if (!p || p.owner !== piece.owner || p.id === piece.id) continue;
+    if (!p || p.id === piece.id || !areAllies(state, p.owner, piece.owner)) continue;
     for (const inst of [...p.powers]) applyPickup(piece, inst.id);
     stripPowers(p);
   }

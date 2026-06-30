@@ -193,6 +193,30 @@ rooms behave specially, all server-gated so normal play is untouched:
   `canAct()` (= `isMyTurn() || state.sandbox`) and remembers the mode in `localStorage` so a
   refresh / hot-restart re-enters a fresh sandbox instead of the lobby.
 
+### 2.10 Killcam (elimination cutscene)
+
+When an enemy's **last** piece is destroyed, every client plays a short cinematic over the
+fresh aftermath. It's a renderer-owned set-piece, mirroring the power-cinematic pattern:
+
+- **Trigger (client):** `App.computeKillcamPlan` (in `main.ts`) inspects each state batch for a
+  `playerEliminated` event whose victim lost a real piece this turn (pure-`resign` and `sandbox`
+  are skipped). It builds a `KillcamPlan` {focus tile, victim/killer colours+names, `finalBlow`,
+  debris tiles} from the **pre-update** snapshot. The plan is stored, then consumed at the end of
+  `applyViewUpdate` after the board has settled (piece gone, capture burst fired).
+- **Cutscene (renderer):** `View.startKillcam` runs a hard-cut **shot list** (side-above hero
+  push-in → top-down orbit → extreme close-up that fills the screen → smooth return), driving the
+  camera each `frame()` while it owns `camera` + `bloom.strength` + `toneMappingExposure`. It also
+  spawns a colour-keyed death set-piece (`spawnKillcamSpectacle`: light pillar + flash + halo +
+  ember burst) and a DOM letterbox/banner overlay (`.killcam` in `style.css`). **Tuning note:** the
+  cinematic look comes from a tone-map **exposure crush** (≈0.5), *not* a big bloom boost — boosting
+  bloom on the close/low angles washes the very bright skybox/board reflections to white; a crushed
+  exposure darkens the frame so the additive spectacle pops white-hot instead.
+- **Hand-off:** `startKillcam(plan, onComplete, onAudio)` calls `onComplete` once the camera has
+  settled back; the App defers `finishStateUpdate` (results overlay + win/lose fanfare + outro
+  music) until then, so the match-ending blow plays its cutscene *before* the results screen. Input
+  is suppressed while `killcamRunning()`; `cancelKillcam()` hard-restores camera/bloom/exposure on
+  leave/kick/rematch. Audio cues: `killcam_hit` / `killcam_final` / `killcam_whoosh` (`audio.ts`).
+
 ---
 
 ## 3. File Index (The Map)
@@ -234,7 +258,7 @@ rooms behave specially, all server-gated so normal play is untouched:
 - **`client/src/main.ts`** ★★ — **`App`**: the orchestrator. Owns the `Connection`, `View`, all UI modules, `AudioManager`, and the local mirror (`state`, `selectedId`, `pending`, jukebox mirror, `profile`). Wires every callback, translates pointer/keyboard input into `Intent`s, drives `onState` (cinematic vs. immediate apply, highlights, music transitions), and admin keybinds (Ctrl+Alt+P piece style, Ctrl+Alt+O glass orbs). `window.__qr` debug handle. · *imports basically everything client-side + shared.*
 - **`client/src/net/connection.ts`** — thin WS wrapper to same-origin `/ws` (auto `wss://` on HTTPS); JSON encode/decode. · *used by App.*
 - **`client/src/input/rules.ts`** — `clientLegalMoves`: move-preview mirror of `shared/rules/movement` (intentionally still offers enemy tiles as capture *attempts* since the client can't see Jump Proof). · *used by App for highlights/click validation.*
-- **`client/src/render/view.ts`** ★★ — **the renderer monolith** (~5,200 lines). One `View` class: scene/camera/renderer + `EffectComposer` (bloom/GTAO/output), skybox + particles, board/tile build & sync (incl. lava/hole/wall/trench FX), piece build & sync (3 art styles: coin/crystal/totem; under-glow, fresnel rim, motes, power-up cues: shield/boosters/antenna/stars), raycast `pick`, highlights/selection, the animation `frame` loop, **and ~20 power cinematics** (`triggerPowerEffect` → clusterBomb/kamikaze/acid/lava/teleport/sniper/tectonic/multiply/refurb/pilfer/learn/beneficiary/EMP/orbicRehash/doubleTurn/recruit/shadowStep…), each with `onComplete` + `onAudio` hooks. · *imports orb, tileFx, shieldMaterial, three addons, shared. Driven by App.*
+- **`client/src/render/view.ts`** ★★ — **the renderer monolith** (~5,200 lines). One `View` class: scene/camera/renderer + `EffectComposer` (bloom/GTAO/output), skybox + particles, board/tile build & sync (incl. lava/hole/wall/trench FX), piece build & sync (3 art styles: coin/crystal/totem; under-glow, fresnel rim, motes, power-up cues: shield/boosters/antenna/stars), raycast `pick`, highlights/selection, the animation `frame` loop, **~20 power cinematics** (`triggerPowerEffect` → clusterBomb/kamikaze/acid/lava/teleport/sniper/tectonic/multiply/refurb/pilfer/learn/beneficiary/EMP/orbicRehash/doubleTurn/recruit/shadowStep…), each with `onComplete` + `onAudio` hooks, **and the elimination `startKillcam`** (multi-shot camera cutscene + colour-keyed death set-piece — owns camera/bloom/exposure, see §2.10). · *imports orb, tileFx, shieldMaterial, three addons, shared. Driven by App.*
 - **`client/src/render/orb.ts`** — power-orb jelly/glass shader visual (`createOrbVisual`/`createOrbBodyMesh`, aura+shadow+motes, refraction toggle). · *used by view.ts.*
 - **`client/src/render/tileFx.ts`** — animated tile-surface shader materials: lava/heat-haze/abyss(hole)/wall-shimmer/trench-pool/crater/particles. · *used by view.ts.*
 - **`client/src/render/shieldMaterial.ts`** — Jump-Proof flow-shield GLSL (verbatim pmndrs Droideka preset) + `uReveal` dissolve uniforms. · *used by view.ts.*

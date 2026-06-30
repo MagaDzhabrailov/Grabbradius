@@ -103,6 +103,8 @@ export interface ClientGameState {
   bonusMoves: number;
   selectedPieceId: string | null; // current player's selected piece — public, drives shared outline + theme
   turnDeadline: number | null;
+  turnSeconds: number;  // host-chosen seconds per turn (drives the countdown ring)
+  serverTime: number;   // server epoch ms at send time — lets the client correct for wall-clock skew
   winner: string | null;
   winningTeam: number | null; // teams mode: winning squad index (null in FFA / draw)
   youId: string;
@@ -169,6 +171,7 @@ export interface LobbyView {
   mode: GameMode;      // "ffa" or "teams"
   mapId: string;       // selected map (look up in GAME_MAPS for board/label)
   playerCount: number; // target number of players for this match (from the map)
+  turnSeconds: number; // host-chosen seconds per turn (5–60)
   phase: GamePhase;
   players: LobbyPlayer[];
 }
@@ -183,6 +186,7 @@ export type ClientMessage =
   | { type: "setReady"; ready: boolean }
   | { type: "setTeam"; team: number } // teams mode: pick a squad in the lobby
   | { type: "setColor"; hex: string } // lobby: pick your (room-unique) piece/ID colour
+  | { type: "setTurnSeconds"; seconds: number } // host: change seconds-per-turn in the lobby (5–60)
   | { type: "startGame" }
   | { type: "kickPlayer"; playerId: string } // host removes a member from the lobby
   | { type: "rematch"; vote: boolean }       // vote (or un-vote) to replay after a game ends
@@ -211,6 +215,10 @@ export type ServerMessage =
   | { type: "roomJoined"; code: string; youId: string; token: string; lobby: LobbyView }
   | { type: "lobby"; lobby: LobbyView }
   | { type: "state"; state: ClientGameState; events: GameEvent[] }
+  // Private chat delivered only to the relevant recipients (NOT in the shared game log):
+  // "whisper" = sender + one target; "team" = the sender's squad. `mine` marks the
+  // sender's own echo so the client can render it as "you → X" / "you (team)".
+  | { type: "chatMessage"; scope: "whisper" | "team"; from: string; fromColor: string; toName?: string; text: string; mine: boolean }
   | { type: "jukebox"; index: number; playing: boolean; nonce: number } // current in-game track
   | { type: "profile"; profile: PublicProfile; secret?: string } // secret present only on create
   | { type: "profileError"; message: string } // auth failed (e.g. DB reset) — client re-creates

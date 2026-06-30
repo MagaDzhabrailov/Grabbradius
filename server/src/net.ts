@@ -1,5 +1,5 @@
 import { WebSocket } from "ws";
-import { territoryControl, POWER_DEFS, TEAM_COLORS } from "@quadradius/shared";
+import { areAllies, territoryControl, POWER_DEFS, TEAM_COLORS } from "@quadradius/shared";
 import type { PowerInstance } from "@quadradius/shared";
 import type {
   ClientGameState,
@@ -78,9 +78,10 @@ export function buildClientState(game: GameState, recipientId: string, extras: S
       bugged: p.flags.bugged,
     };
     const motes = consumableCount(p.powers); // visible carry-orb count (consumables only)
-    // Own pieces — and EVERY piece in a sandbox room (god mode) — reveal their full
-    // inventory + flags so you can drive any piece and read its powers.
-    if (p.owner === recipientId || game.sandbox) {
+    // Own pieces, ALLIED teammates (teams mode), and EVERY piece in a sandbox room (god
+    // mode) reveal their full inventory + flags — so you can read your squad's powers and
+    // (in a sandbox) drive any piece.
+    if (areAllies(game, p.owner, recipientId) || game.sandbox) {
       pieces.push({ ...base, powers: p.powers, flags: p.flags, powersCount: motes });
       continue;
     }
@@ -119,6 +120,8 @@ export function buildClientState(game: GameState, recipientId: string, extras: S
     bonusMoves: game.bonusMoves,
     selectedPieceId: game.selectedPieceId,
     turnDeadline: game.turnDeadline,
+    turnSeconds: game.turnSeconds,
+    serverTime: Date.now(),
     winner: game.winner,
     winningTeam: game.winningTeam,
     youId: recipientId,

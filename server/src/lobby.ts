@@ -75,6 +75,8 @@ export class Hub {
         return this.withRoom(ctx, (room) => room.setTeam(ctx.playerId!, msg.team));
       case "setColor":
         return this.withRoom(ctx, (room) => room.setColor(ctx.playerId!, msg.hex));
+      case "setTurnSeconds":
+        return this.withRoom(ctx, (room) => room.setTurnSeconds(ctx.playerId!, msg.seconds));
       case "startGame":
         return this.withRoom(ctx, (room) => {
           const err = room.start(ctx.playerId!);

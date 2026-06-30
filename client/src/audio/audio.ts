@@ -18,10 +18,9 @@
 export let LOBBY_MUSIC_FILE  = "/music/theme.mp3";          // lobby background loop
 export let INGAME_MUSIC_FILE = "/music/doyoufeelreal.mp3";                          // in-game background loop
 export let PIECE_THEME_FILE  = "/music/perfect_theme.mp3";  // plays while a Perfect Piece is selected
-// End-game SUSPENSE / outro bed. Swells in (clear) as a side is whittled down to
-// its last piece or two, then ducks to a muffled, far-off version on the victory
-// screen. Drop your own file here — until the file exists this no-ops silently.
-export let OUTRO_MUSIC_FILE  = "/music/outro.opus";
+// End-game SUSPENSE / outro bed. REMOVED per playtest feedback — the swelling/muffled
+// outro wasn't enjoyable. Left as "" so startOutro() no-ops; set a path to re-enable.
+export let OUTRO_MUSIC_FILE  = "";
 
 // ───────────────────────────────────────────────────────────────────────────
 // OUTRO TUNING — tweak these two to taste:
@@ -152,6 +151,10 @@ export const SOUND_FILES: Record<string, string> = {
 // If a cue is not listed here it plays at the default 0.55.
 // Example: set "orb" to 0.28 to halve its volume.
 export const SOUND_VOLUMES: Partial<Record<string, number>> = {
+  // Pilfer / Learn drain SFX play from real files at the default 0.55 — far louder than
+  // the synth cast. Brought down to ~25% of the default so it sits with the other powers.
+  drain_start:      0.14,
+  drain_absorb:     0.14,
   // capture:          0.55,
   // orb:              0.55,
   // orbSpawn:         0.55,
@@ -221,6 +224,7 @@ export class AudioManager {
   private files: Partial<Record<string, HTMLAudioElement>> = {};
 
   // music
+  private unlockArmed = false; // a one-time gesture listener is waiting to retry blocked autoplay
   private lobbyAudio:  HTMLAudioElement | null = null;
   private ingameAudio: HTMLAudioElement | null = null;
   private ingameFade:  ReturnType<typeof setInterval> | null = null;
@@ -264,7 +268,28 @@ export class AudioManager {
     a.loop = true;
     a.volume = clamp01(0.03 * this.master);
     this.lobbyAudio = a;
-    void a.play().catch(() => {});
+    // The bed starts on page load — before any user gesture — so the browser's autoplay
+    // policy usually rejects this first play(). (Most visible over a LAN IP, which has no
+    // built-up media engagement; localhost is granted autoplay far more readily.) Arm a
+    // one-time gesture unlock that retries it the instant the user interacts.
+    void a.play().catch(() => this.armUnlock());
+  }
+
+  /** Retry music blocked by the autoplay policy on the user's first interaction.
+   *  Idempotent; self-removes once it fires. */
+  private armUnlock(): void {
+    if (this.unlockArmed || typeof document === "undefined") return;
+    this.unlockArmed = true;
+    const fire = () => {
+      document.removeEventListener("pointerdown", fire, true);
+      document.removeEventListener("keydown", fire, true);
+      document.removeEventListener("touchstart", fire, true);
+      this.unlockArmed = false;
+      this.resume(); // resumes the context AND retries the desired-but-paused lobby bed
+    };
+    document.addEventListener("pointerdown", fire, true);
+    document.addEventListener("keydown", fire, true);
+    document.addEventListener("touchstart", fire, true);
   }
 
   stopLobbyMusic(): void {
@@ -558,6 +583,10 @@ export class AudioManager {
   resume(): void {
     this.ensureCtx();
     if (this.ctx && this.ctx.state === "suspended") void this.ctx.resume();
+    // Retry the lobby bed if autoplay blocked its initial play() (non-null + paused ⇒ it
+    // is wanted but was rejected; fade/stop both null it out). Safe — resume() only runs
+    // from a user gesture.
+    if (this.lobbyAudio && this.lobbyAudio.paused) void this.lobbyAudio.play().catch(() => {});
   }
 
   toggleMute(): boolean {
@@ -787,12 +816,54 @@ const SYNTH: Record<string, Synth> = {
     a.tone({ f: 440, type: "sine", dur: 0.14, gain: 0.14 });
     a.tone({ f: 660, type: "sine", dur: 0.22, gain: 0.12, at: 0.08 });
   },
+  // Countdown clock: one dry "tock" per second over the final 5s of YOUR turn. info.i =
+  // seconds remaining (1..5); pitch + level rise as it runs out for mounting urgency.
+  tick: (a, info) => {
+    const left = info.i ?? 3;
+    const urgency = Math.max(0, Math.min(1, (6 - left) / 5));
+    const f = 640 + urgency * 520;
+    a.tone({ f, f2: f * 0.55, type: "square", dur: 0.06, gain: 0.09 + urgency * 0.06, attack: 0.001 });
+    a.noise({ dur: 0.025, type: "highpass", f: 5200, gain: 0.035 });
+  },
+  // The buzzer at 0:00 (turn about to time out / auto-skip).
+  tick_final: (a) => {
+    a.tone({ f: 320, f2: 150, type: "square", dur: 0.24, gain: 0.17 });
+    a.tone({ f: 150, f2: 78, type: "sawtooth", dur: 0.24, gain: 0.1 });
+    a.noise({ dur: 0.12, type: "lowpass", f: 1200, gain: 0.07 });
+  },
   error: (a) => {
     a.tone({ f: 180, f2: 90, type: "square", dur: 0.18, gain: 0.16 });
     a.tone({ f: 174, f2: 92, type: "sawtooth", dur: 0.18, gain: 0.08, detune: 30 });
   },
   win: (a) => { [523, 659, 784, 1047].forEach((f, i) => a.tone({ f, type: "triangle", dur: 0.5, gain: 0.16, at: i * 0.12 })); },
   lose: (a) => { [392, 330, 262, 196].forEach((f, i) => a.tone({ f, type: "sawtooth", dur: 0.5, gain: 0.12, at: i * 0.14 })); },
+
+  // ---- Killcam (elimination cutscene) ------------------------------------
+  // killcam_hit: the slow-motion impact stinger that opens the cutscene — a sub-bass
+  // boom, a low brass-ish swell ("braaam") and a metallic shimmer.
+  killcam_hit: (a, info) => {
+    const big = (info.intensity ?? 0.7) >= 1;
+    a.boom({ size: 1.8, color: 0.85 });
+    a.tone({ f: 68, f2: 40, type: "sine", dur: 1.2, gain: 0.3, attack: 0.04 });           // sub
+    [110, 138.6, 164.8].forEach((f) => a.tone({ f, f2: f * 0.82, type: "sawtooth", dur: big ? 1.5 : 1.0, gain: 0.06, attack: 0.08 })); // minor-ish low cluster
+    a.noise({ dur: 0.6, type: "lowpass", f: 1400, f2: 110, q: 0.7, gain: 0.18, attack: 0.003 });
+    a.tone({ f: 1800, f2: 600, type: "sawtooth", dur: 0.5, gain: 0.05, at: 0.02 });        // metallic ring
+  },
+  // killcam_final: the match-ending blow — heavier, longer, with a descending choir-ish
+  // low cluster under the boom.
+  killcam_final: (a) => {
+    a.boom({ size: 2.3, color: 1.05 });
+    a.tone({ f: 55, f2: 33, type: "sine", dur: 1.8, gain: 0.34, attack: 0.06 });           // deep sub
+    [98, 123, 147, 196].forEach((f, i) => a.tone({ f, f2: f * 0.78, type: "sawtooth", dur: 1.9, gain: 0.06, attack: 0.12, at: i * 0.04 }));
+    a.noise({ dur: 1.0, type: "lowpass", f: 1100, f2: 80, q: 0.6, gain: 0.2, attack: 0.004 });
+    a.tone({ f: 2200, f2: 500, type: "sawtooth", dur: 0.7, gain: 0.05, at: 0.03 });
+  },
+  // killcam_whoosh: a short filtered sweep on each hard camera cut.
+  killcam_whoosh: (a, info) => {
+    const up = (info.i ?? 0) % 2 === 0;
+    a.noise({ dur: 0.3, type: "bandpass", f: up ? 300 : 2800, f2: up ? 3000 : 320, q: 1.2, gain: 0.12, curve: "lin", attack: 0.02 });
+    a.tone({ f: up ? 500 : 900, f2: up ? 900 : 300, type: "sine", dur: 0.22, gain: 0.05 });
+  },
 
   // ---- generic power cast (fallback) -------------------------------------
   power:     (a) => { a.tone({ f: 240, f2: 520, type: "square", dur: 0.22, gain: 0.14 }); },

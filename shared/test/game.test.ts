@@ -20,6 +20,7 @@ import {
   defaultFlags,
   isLegalMove,
   legalMoves,
+  playerHasLegalAction,
   radialTiles,
   rcrVariant,
   rowTiles,
@@ -226,6 +227,47 @@ describe("game flow", () => {
     for (const id of ids) expect(countPieces(s, id)).toBe(BOARD_SPECS[3].piecesPerPlayer);
   });
 
+  // The 3/4/6-player starting formations are explicit, well-separated CORNER blocks
+  // (no two armies start adjacent). Verify each seat's pieces sit in its own block and
+  // that no two starting tiles are shared.
+  it("places 3 players in a balanced triangle (apex + two bottom corners)", () => {
+    const ids = ["A", "B", "C"];
+    const s = createGame(1, ids.map((id) => ({ id, name: id })), "standard", 3);
+    const within = (id: string, x0: number, y0: number, x1: number, y1: number) =>
+      Object.values(s.pieces).filter((p) => p.owner === id).every((p) => p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1);
+    expect(within("A", 4, 6, 7, 9)).toBe(true);  // apex
+    expect(within("B", 0, 0, 3, 3)).toBe(true);  // bottom-left
+    expect(within("C", 8, 0, 11, 3)).toBe(true); // bottom-right
+  });
+
+  it("places 4 players in the four corners, none adjacent", () => {
+    const ids = ["A", "B", "C", "D"];
+    const s = createGame(1, ids.map((id) => ({ id, name: id })), "standard", 4);
+    expect(s.width).toBe(14);
+    expect(s.height).toBe(12);
+    for (const id of ids) expect(countPieces(s, id)).toBe(12);
+    // Each piece is within ≤3 of a board corner — i.e. genuinely in a corner cluster.
+    const W = s.width, H = s.height;
+    for (const p of Object.values(s.pieces)) {
+      const nearX = p.x <= 3 || p.x >= W - 4;
+      const nearY = p.y <= 2 || p.y >= H - 3;
+      expect(nearX && nearY).toBe(true);
+    }
+  });
+
+  it("builds the compact 10×10 / 4-player map with 6 pieces in each corner", () => {
+    const ids = ["A", "B", "C", "D"];
+    const s = createGame(1, ids.map((id) => ({ id, name: id })), "compact", 4);
+    expect(s.width).toBe(10);
+    expect(s.height).toBe(10);
+    for (const id of ids) expect(countPieces(s, id)).toBe(6);
+    for (const p of Object.values(s.pieces)) {
+      const nearX = p.x <= 2 || p.x >= 7;
+      const nearY = p.y <= 1 || p.y >= 8;
+      expect(nearX && nearY).toBe(true);
+    }
+  });
+
   it("rejects out-of-turn actions and auto-ends the turn on a move", () => {
     const s = createGame(1, [{ id: "A", name: "A" }, { id: "B", name: "B" }]);
     const aPiece = Object.values(s.pieces).find((p) => p.owner === "A" && p.y === 1)!;
@@ -278,6 +320,23 @@ describe("game flow", () => {
     expect(legalMoves(s, b1).length).toBeGreaterThan(0);
   });
 
+  it("playerHasLegalAction reflects whether a stuck player can do anything", () => {
+    const s = freshState();
+    const p = put(s, "a", "A", 5, 4);
+    put(s, "b", "B", 0, 0);
+    expect(playerHasLegalAction(s, "A")).toBe(true); // open board → can move
+
+    p.flags.disabledForTurns = 2; // EMP'd, lone piece → nothing to do (auto-skip case)
+    expect(playerHasLegalAction(s, "A")).toBe(false);
+
+    // Boxed in (no moves) but carrying a consumable → can still act.
+    p.flags.disabledForTurns = 0;
+    p.powers = [{ id: PowerId.Teleport }];
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) tileAt(s, 5 + dx, 4 + dy).kind = TileKind.Hole;
+    expect(legalMoves(s, p)).toHaveLength(0);
+    expect(playerHasLegalAction(s, "A")).toBe(true);
+  });
+
   it("resign hands the win to the last player standing", () => {
     const s = freshState();
     put(s, "a", "A", 5, 4);
@@ -307,8 +366,8 @@ describe("map catalog", () => {
   });
 
   it("sanitizeSelection clamps invalid pairs to a startable map + count", () => {
-    // Compact can't host 3 players → count clamps into its supported set (5).
-    expect(sanitizeSelection("compact", 3)).toEqual({ mapId: "compact", count: 5 });
+    // Compact can't host 3 players → count clamps into its supported set (4–5, first = 4).
+    expect(sanitizeSelection("compact", 3)).toEqual({ mapId: "compact", count: 4 });
     // Coming-soon / unknown maps fall back to Standard.
     expect(sanitizeSelection("boss-core", 5).mapId).toBe("standard");
     expect(sanitizeSelection("ghost", 4)).toEqual({ mapId: "standard", count: 4 });

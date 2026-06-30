@@ -66,14 +66,23 @@ describe("terrain powers", () => {
     expect(tileAt(s, 6, 5).elevation).toBe(-1);
   });
 
-  it("Collapse Zone flattens a 3x3 to minimum", () => {
+  it("Collapse Zone flattens a 3x3 to minimum within range", () => {
     const s = freshState();
-    put(s, "a", "A", 5, 4, [PowerId.CollapseZone]);
+    put(s, "a", "A", 3, 3, [PowerId.CollapseZone]); // within Chebyshev 2 of the (2,2) centre
     keeper(s);
     act(s, "A", "a", PowerId.CollapseZone, { x: 2, y: 2 });
     expect(tileAt(s, 2, 2).elevation).toBe(ELEV_MIN);
     expect(tileAt(s, 1, 1).elevation).toBe(ELEV_MIN);
     expect(tileAt(s, 3, 3).elevation).toBe(ELEV_MIN);
+  });
+
+  it("Collapse Zone rejects a target out of the caster's reach", () => {
+    const s = freshState();
+    put(s, "a", "A", 5, 4, [PowerId.CollapseZone]); // Chebyshev 3 from (2,2) — too far now
+    keeper(s);
+    const res = act(s, "A", "a", PowerId.CollapseZone, { x: 2, y: 2 });
+    expect(res.error).toMatch(/range/i);
+    expect(tileAt(s, 2, 2).elevation).toBe(0); // untouched
   });
 
   it("Refurb clears a hole back to normal", () => {
@@ -270,6 +279,51 @@ describe("permanent pickups", () => {
   it("every declared power is now implemented", () => {
     const s = freshState();
     expect(s.phase).toBe(GamePhase.Playing);
+  });
+});
+
+describe("teams synergy", () => {
+  // A and B share team 0; C is the lone enemy on team 1. A far-off C keeper keeps
+  // team 1 alive so a power that touches a teammate doesn't end the match mid-test.
+  function teamsState(): GameState {
+    const s = createGame(1, [
+      { id: "A", name: "A", team: 0 },
+      { id: "B", name: "B", team: 0 },
+      { id: "C", name: "C", team: 1 },
+    ]);
+    s.pieces = {};
+    s.orbs = {};
+    put(s, "ck", "C", 9, 9);
+    return s;
+  }
+
+  it("Learn copies a teammate's powers (incl. permanents) without stripping them", () => {
+    const s = teamsState();
+    put(s, "a", "A", 5, 4, [rcrVariant(PowerId.Learn, "radial")]);
+    const mate = put(s, "b", "B", 5, 5, [rcrVariant(PowerId.AcidicBlast, "row")]);
+    applyPickup(mate, PowerId.DiagonalMove); // a permanent lives in powers[] + sets the flag
+    act(s, "A", "a", rcrVariant(PowerId.Learn, "radial"));
+    expect(s.pieces["a"].powers.some((p) => p.id === rcrVariant(PowerId.AcidicBlast, "row"))).toBe(true);
+    expect(s.pieces["a"].flags.diagonal).toBe(true);        // permanent copied across
+    expect(s.pieces["b"].powers.length).toBeGreaterThan(0); // teammate keeps theirs (non-destructive)
+  });
+
+  it("Beneficiary consolidates a teammate's powers onto the caster (strips the teammate)", () => {
+    const s = teamsState();
+    put(s, "a", "A", 5, 4, [PowerId.Beneficiary]);
+    put(s, "b", "B", 1, 1, [PowerId.Teleport]);
+    act(s, "A", "a", PowerId.Beneficiary, {});
+    expect(s.pieces["a"].powers.some((p) => p.id === PowerId.Teleport)).toBe(true);
+    expect(s.pieces["b"].powers).toHaveLength(0); // teammate stripped
+  });
+
+  it("Pilfer never targets a teammate", () => {
+    const s = teamsState();
+    put(s, "a", "A", 5, 4, [rcrVariant(PowerId.Pilfer, "radial")]);
+    put(s, "b", "B", 5, 5, [PowerId.Teleport]); // adjacent teammate — only piece in range
+    const res = act(s, "A", "a", rcrVariant(PowerId.Pilfer, "radial"));
+    expect(res.error).toMatch(/enemy/i);          // nothing valid to steal
+    expect(s.pieces["b"].powers).toHaveLength(1);  // teammate untouched
   });
 });
 
