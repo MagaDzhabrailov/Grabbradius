@@ -100,6 +100,11 @@ const STANDARD_BLOCKS: Record<number, Block[]> = {
 
 // Compact Arena (tight 10×10, 6 pieces each). 4 players = four corners (3×2);
 // 5 players = the classic five-corner spread (3×2 / 2×3).
+const COMPACT_3_BLOCKS: Block[] = [
+  { x0: 0, y0: 8, x1: 2, y1: 9 }, // P1 top-left
+  { x0: 7, y0: 8, x1: 9, y1: 9 }, // P2 top-right
+  { x0: 3, y0: 0, x1: 5, y1: 1 }, // P3 bottom-center
+];
 const COMPACT_4_BLOCKS: Block[] = [
   { x0: 0, y0: 0, x1: 2, y1: 1 }, // P1 bottom-left
   { x0: 0, y0: 8, x1: 2, y1: 9 }, // P2 top-left
@@ -136,13 +141,13 @@ const COMPACT: GameMap = {
   name: "Compact Arena",
   blurb: "A tight 10×10 skirmish — corner squads, fewer pieces.",
   category: "special",
-  supportedCounts: [4, 5],
+  supportedCounts: [3, 4, 5],
   board(count) {
     return {
       width: 10,
       height: 10,
       piecesPerPlayer: 6,
-      blocks: count === 4 ? COMPACT_4_BLOCKS : COMPACT_5_BLOCKS,
+      blocks: count === 3 ? COMPACT_3_BLOCKS : count === 4 ? COMPACT_4_BLOCKS : COMPACT_5_BLOCKS,
     };
   },
 };
@@ -156,7 +161,7 @@ const BOSS_CORE: GameMap = {
   name: "The Core",
   blurb: "Majin Buu looms at the center, warping the board. Outlast your rivals — or land the killing blow.",
   category: "boss",
-  supportedCounts: [4, 5, 6],
+  supportedCounts: [3, 4, 5, 6],
   board(count) {
     return { ...STANDARD.board(count), boss: true };
   },
