@@ -54,6 +54,17 @@ export const FUSION_LIVES = 2;
 export const MIN_PLAYERS = 2;
 export const MAX_PLAYERS = 6;
 
+// --- Boss Mode (Majin Buu) --------------------------------------------------
+/** Buu's name (shown on the health bar) and stats. */
+export const BOSS_NAME = "Majin Buu";
+/** Hit points. Each ram (a piece sacrificed onto the footprint) or offensive
+ *  ability landed on Buu's tiles deals 1; the killing blow wins the match. */
+export const BOSS_MAX_HP = 5;
+/** Mayhem actions Buu takes at the top of each round (tile-warp / lava drop). */
+export const BOSS_MOVES_PER_ROUND = 2;
+/** Side length of Buu's square footprint at the board centre (3 → a 3×3 block). */
+export const BOSS_FOOTPRINT = 3;
+
 /**
  * Board size + pieces-per-player by player count (GDD §10 table).
  * §10 text says "2–5" but the table goes to 6, so we support 2–6 (superset).

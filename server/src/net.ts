@@ -119,6 +119,7 @@ export function buildClientState(game: GameState, recipientId: string, extras: S
     pieces,
     orbs: Object.values(game.orbs),
     turrets: Object.values(game.turrets),
+    boss: game.boss, // Boss Mode: nothing hidden — copied verbatim for the client
     players,
     currentPlayerId: game.currentPlayerId,
     round: game.round,

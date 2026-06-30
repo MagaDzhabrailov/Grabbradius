@@ -18,6 +18,7 @@ export * from "./powers/registry";
 export * from "./rules/movement";
 export * from "./rules/win";
 export * from "./rules/orbs";
+export * from "./rules/boss";
 export * from "./rules/turn";
 
 export * from "./gamestate";

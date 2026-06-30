@@ -368,14 +368,17 @@ describe("map catalog", () => {
   it("sanitizeSelection clamps invalid pairs to a startable map + count", () => {
     // Compact can't host 3 players → count clamps into its supported set (4–5, first = 4).
     expect(sanitizeSelection("compact", 3)).toEqual({ mapId: "compact", count: 4 });
-    // Coming-soon / unknown maps fall back to Standard.
-    expect(sanitizeSelection("boss-core", 5).mapId).toBe("standard");
+    // The boss map is startable (4–6 players) — a valid pair stays put.
+    expect(sanitizeSelection("boss-core", 5)).toEqual({ mapId: "boss-core", count: 5 });
+    // Unknown maps fall back to Standard.
     expect(sanitizeSelection("ghost", 4)).toEqual({ mapId: "standard", count: 4 });
   });
 
-  it("marks placeholder maps as coming soon (not startable)", () => {
+  it("exposes a startable boss map that resolves a boss board", () => {
     const boss = MAP_BY_ID["boss-core"];
-    expect(boss.comingSoon).toBe(true);
+    expect(boss.category).toBe("boss");
+    expect(boss.comingSoon).toBeFalsy();
+    expect(boss.board(4).boss).toBe(true);
     expect(GAME_MAPS.some((m) => m.category === "boss")).toBe(true);
   });
 });

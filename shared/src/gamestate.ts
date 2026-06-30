@@ -2,9 +2,11 @@
 // applies one player action, returning the events it produced. The server is the
 // only caller that mutates real state with this.
 
-import { KING_CRIMSON_COOLDOWN_PLIES, PLAYER_COLORS, TEAMS_BOARD, TURN_SECONDS, clampTurnSeconds } from "./constants";
+import { BOSS_MAX_HP, BOSS_MOVES_PER_ROUND, BOSS_NAME, KING_CRIMSON_COOLDOWN_PLIES, PLAYER_COLORS, TEAMS_BOARD, TURN_SECONDS, clampTurnSeconds } from "./constants";
 import { resolveBoard } from "./maps";
-import { createTiles, destroyPiece, orbAt, pieceAt, piecesOf, placeStartingPieces, placeTeamStartingPieces } from "./board";
+import type { MapBoard } from "./maps";
+import { bossCenter, createTiles, destroyPiece, isBossTile, orbAt, pieceAt, piecesOf, placeStartingPieces, placeTeamStartingPieces } from "./board";
+import { bossTileHitByPower, damageBoss } from "./rules/boss";
 import { GamePhase } from "./types";
 import type { GameState } from "./types";
 import { makeRng } from "./rng";
@@ -75,6 +77,19 @@ export function createGame(seed: number, seeds: PlayerSeed[], mapId?: string, pl
   } else {
     placeStartingPieces(state, state.players.map((p) => p.id), board as Parameters<typeof placeStartingPieces>[2]);
   }
+
+  // Boss Mode: drop Majin Buu on the centre 3×3. FFA only. The standard corner
+  // layouts leave the centre empty, but clear any stray piece off the footprint
+  // defensively before reserving it.
+  if (!isTeams && (board as MapBoard).boss) {
+    const c = bossCenter(state.width, state.height);
+    state.boss = { name: BOSS_NAME, cx: c.x, cy: c.y, hp: BOSS_MAX_HP, maxHp: BOSS_MAX_HP, movesPerRound: BOSS_MOVES_PER_ROUND };
+    for (const id of Object.keys(state.pieces)) {
+      const p = state.pieces[id];
+      if (isBossTile(state, p.x, p.y)) delete state.pieces[id];
+    }
+  }
+
   rebuildTurnOrder(state);
   pushLog(state, "system", "Game started");
   return state;
@@ -137,6 +152,27 @@ function doMove(
   if (state.movedThisTurn) return { events, error: "You already moved this turn" };
   if (piece.flags.disabledForTurns > 0) return { events, error: "That piece is disabled" };
   if (!isLegalMove(state, piece, intent.x, intent.y)) return { events, error: "Illegal move" };
+
+  // Boss Mode — ram: a legal "move" onto Buu's footprint sacrifices the piece (it does
+  // not relocate) and deals 1 damage. A Dragonball-Fusion life soaks the charge instead,
+  // and Buu takes no hit (the piece survives where it stood).
+  if (state.boss && isBossTile(state, intent.x, intent.y)) {
+    const hx = intent.x;
+    const hy = intent.y;
+    const sacrificed = destroyPiece(state, piece, "destroy", events);
+    if (sacrificed) {
+      pushLog(state, "capture", `${playerName(state, playerId)} hurled a piece at ${state.boss.name}`, playerId);
+      if (damageBoss(state, playerId, hx, hy, events)) return { events }; // killing blow ended the match
+    } else {
+      pushLog(state, "capture", `${playerName(state, playerId)}'s fused piece survived the charge`, playerId);
+    }
+    state.movedThisTurn = true;
+    updateElimination(state, events);
+    if (checkWin(state, events)) return { events };
+    if (state.bonusMoves > 0) { state.bonusMoves--; state.movedThisTurn = false; return { events }; }
+    advanceTurn(state, now, events);
+    return { events };
+  }
 
   const fromX = piece.x;
   const fromY = piece.y;
@@ -215,6 +251,7 @@ function doActivate(
   // at least as many as it cleared (refresh positions, don't shrink the pool).
   const prevOrbCount = intent.power === PowerId.OrbicRehash ? Object.keys(state.orbs).length : 0;
 
+  const evBefore = events.length; // boss-hit detection scans only this activation's events
   const error = resolver({ state, piece, target: intent.target, now, events });
   if (error) return { events, error };
 
@@ -222,6 +259,12 @@ function doActivate(
   if (intent.power === PowerId.OrbicRehash) spawnOrbs(state, events, prevOrbCount); // respawn a fresh set
   events.push({ type: "powerActivated", pieceId: piece.id, power: intent.power, player: playerId });
   pushLog(state, "power", `${playerName(state, playerId)} activated ${def.name}`, playerId);
+
+  // Boss Mode — an offensive ability whose area covers Buu's footprint deals 1 damage.
+  if (state.boss) {
+    const hit = bossTileHitByPower(state, piece, intent.power, events.slice(evBefore));
+    if (hit && damageBoss(state, playerId, hit.x, hit.y, events)) return { events }; // killing blow ended the match
+  }
 
   updateElimination(state, events);
   checkWin(state, events); // a power can win the game; if so, no further turns

@@ -5,14 +5,18 @@ import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js"
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { ShaderPass } from "three/addons/postprocessing/ShaderPass.js";
 import { GTAOPass } from "three/addons/postprocessing/GTAOPass.js";
-import { TileKind, ELEV_MIN } from "@quadradius/shared";
+import { TileKind, ELEV_MIN, BOSS_FOOTPRINT } from "@quadradius/shared";
 import type { ClientGameState, ClientPiece, GameEvent } from "@quadradius/shared";
 import { createShieldMaterial, applyDroidekaPreset } from "./shieldMaterial";
 import { createLavaSurfaceMaterial, createHeatHazeMaterial, createAbyssMaterial, createWallShimmerMaterial, createTrenchPoolMaterial, createParticleMaterial } from "./tileFx";
 import { createOrbVisual, createOrbBodyMesh, setOrbRefraction, ORB_BODY_RADIUS, type OrbVisual } from "./orb";
+import { BossToken } from "./boss";
 
 const TILE = 1.0; // tiles fill the whole cell so they sit flush/connected — clean grid
 const SLAB = 0.7;
+// Boss token (Majin Buu): a thick cylinder spanning the 3×3 footprint.
+const BOSS_RADIUS = (BOSS_FOOTPRINT * TILE) / 2 * 0.94;
+const BOSS_HEIGHT = 0.95;
 const ELEV_STEP = 0.25; // halved — walls/trenches stay visible from top-down angle
 const PIECE_LIFT = 0.02;
 // Emissive intensity for the team-coloured piece cores/rings. Kept deliberately low
@@ -219,6 +223,7 @@ export class View {
     return g;
   })();
   private glowTex = makeGlowTexture();
+  private boss: BossToken | null = null; // Boss Mode: the central Majin Buu token
   private starTex = makeStarTexture();
   private twoxTex = makeTwoxTexture();
 
@@ -559,6 +564,7 @@ export class View {
 
   // --- board build ----------------------------------------------------------
   private buildBoard(state: ClientGameState): void {
+    this.boss?.dispose(); this.boss = null; // a fresh board recreates the boss in syncBoss
     for (const m of this.tileMeshes) {
       const ud = m.userData as any;
       ud.topMat?.dispose();
@@ -654,7 +660,20 @@ export class View {
     this.syncOrbs(state);
     this.syncTurrets(state);
     this.syncImmuneDrones(state);
+    this.syncBoss(state);
     this.setBoardVisible(true);
+  }
+
+  /** Create / move / tear down the Majin Buu token from boss state. */
+  private syncBoss(state: ClientGameState): void {
+    const b = state.boss;
+    if (!b) {
+      if (this.boss) { this.boss.dispose(); this.boss = null; }
+      return;
+    }
+    if (!this.boss) this.boss = new BossToken(this.scene, { radius: BOSS_RADIUS, height: BOSS_HEIGHT });
+    // The footprint centre never warps its own elevation, so it rests on tileTopY(0).
+    this.boss.setPosition(this.worldX(b.cx), this.tileTopY(0), this.worldZ(b.cy));
   }
 
   /** Show/hide everything that belongs to a match (board, pieces, orbs, tile FX,
@@ -683,6 +702,7 @@ export class View {
     for (const v of this.turretViews.values()) v.group.visible = visible;
     for (const d of this.droneViews.values()) d.group.visible = visible;
     for (const m of this.specialOrbMarkers.values()) m.group.visible = visible;
+    this.boss?.setVisible(visible);
   }
 
   private syncTiles(state: ClientGameState): void {
@@ -2063,6 +2083,7 @@ export class View {
     }
     if (this.effects.length)
       this.effects = this.effects.filter((e) => { const a = e.update(dt); if (!a) e.dispose(); return a; });
+    this.boss?.update(dt, t); // Majin Buu: idle look-around, facing ease, squash/flash
     // Almost-imperceptible rim-light drift so highlights crawl and the scene never freezes.
     this.rimCyan.position.x = -12 + Math.sin(t * 0.07) * 2.5;
     this.rimViolet.position.x = 12 + Math.cos(t * 0.05) * 2.5;
@@ -2130,6 +2151,111 @@ export class View {
         this.scene.remove(pts); geo.dispose(); mat.dispose();
         this.scene.remove(wisp); (wisp.material as THREE.SpriteMaterial).dispose();
       },
+    });
+  }
+
+  // --- Boss Mode (Majin Buu) -------------------------------------------------
+
+  /** Buu warps terrain: rotate to face the targeted cluster, then fire a pink/orange
+   *  beam from the token to it and punch each affected tile with a shockwave. */
+  bossAct(action: "tiles" | "lava", targetX: number, targetY: number, tiles: { x: number; y: number }[]): void {
+    if (!this.boss || !this.state) return;
+    const b = this.state.boss;
+    if (b) {
+      const dx = this.worldX(targetX) - this.worldX(b.cx);
+      const dz = this.worldZ(targetY) - this.worldZ(b.cy);
+      this.boss.face(Math.atan2(dx, dz));
+    }
+    const color = action === "lava" ? "#ff6a2b" : "#ff3bd0";
+    this.spawnBossBeam(targetX, targetY, color);
+    for (const c of tiles) this.spawnShockwave(c.x, c.y, color);
+  }
+
+  /** Buu takes a hit at (x,y): squash/stretch + red flash on the token, impact on the tile. */
+  bossHit(x: number, y: number): void {
+    this.boss?.hit();
+    this.spawnShockwave(x, y, "#ff2233");
+  }
+
+  /** A glowing additive beam from the boss cap to a target tile, fading over ~0.5s. */
+  private spawnBossBeam(toX: number, toY: number, colorHex: string): void {
+    if (!this.boss || !this.state) return;
+    const from = this.boss.muzzle(new THREE.Vector3());
+    const elev = this.state.tiles[toY * this.state.width + toX]?.elevation ?? 0;
+    const to = new THREE.Vector3(this.worldX(toX), this.tileTopY(elev) + 0.12, this.worldZ(toY));
+    const dir = to.clone().sub(from);
+    const len = Math.max(0.01, dir.length());
+
+    const geo = new THREE.CylinderGeometry(0.05, 0.18, len, 10, 1, true);
+    geo.translate(0, len / 2, 0); // base at the muzzle
+    const mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(colorHex), transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+    const beam = new THREE.Mesh(geo, mat);
+    beam.position.copy(from);
+    beam.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+    beam.renderOrder = 8;
+    this.scene.add(beam);
+
+    const LIFE = 0.5;
+    let life = 0;
+    this.effects.push({
+      update: (dt) => {
+        life += dt;
+        const k = Math.min(1, life / LIFE);
+        mat.opacity = 0.95 * (1 - k);
+        const w = 1 + Math.sin(k * Math.PI) * 0.6; // brief swell then thin out
+        beam.scale.set(w, 1, w);
+        return life < LIFE;
+      },
+      dispose: () => { this.scene.remove(beam); geo.dispose(); mat.dispose(); },
+    });
+  }
+
+  /** Buu is felled: a big pink blast at his centre. The token is already removed from
+   *  state (syncBoss disposed it), so this draws purely from the event coordinates. */
+  bossDefeated(x: number, y: number): void {
+    if (!this.state) return;
+    const elev = this.state.tiles[y * this.state.width + x]?.elevation ?? 0;
+    const cx = this.worldX(x), cy = this.tileTopY(elev) + 0.5, cz = this.worldZ(y);
+    this.spawnShockwave(x, y, "#ff3bd0");
+
+    const COUNT = 70;
+    const positions = new Float32Array(COUNT * 3);
+    const vel = new Float32Array(COUNT * 3);
+    for (let i = 0; i < COUNT; i++) {
+      positions[i * 3] = cx; positions[i * 3 + 1] = cy; positions[i * 3 + 2] = cz;
+      const ang = Math.random() * Math.PI * 2;
+      const up = Math.random() * Math.PI * 0.6;
+      const spd = 2 + Math.random() * 4;
+      vel[i * 3] = Math.cos(ang) * Math.cos(up) * spd;
+      vel[i * 3 + 1] = Math.sin(up) * spd + 1.6;
+      vel[i * 3 + 2] = Math.sin(ang) * Math.cos(up) * spd;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    const mat = new THREE.PointsMaterial({ size: 0.3, map: this.glowTex, color: new THREE.Color("#ff7fe0"), transparent: true, opacity: 1, depthWrite: false, blending: THREE.AdditiveBlending, sizeAttenuation: true });
+    const pts = new THREE.Points(geo, mat);
+    pts.renderOrder = 7;
+    this.scene.add(pts);
+
+    const LIFE = 1.1;
+    let life = 0;
+    this.effects.push({
+      update: (dt) => {
+        life += dt;
+        const k = Math.min(1, life / LIFE);
+        const arr = geo.attributes.position.array as Float32Array;
+        for (let i = 0; i < COUNT; i++) {
+          vel[i * 3 + 1] -= 4.0 * dt;
+          arr[i * 3] += vel[i * 3] * dt;
+          arr[i * 3 + 1] += vel[i * 3 + 1] * dt;
+          arr[i * 3 + 2] += vel[i * 3 + 2] * dt;
+        }
+        geo.attributes.position.needsUpdate = true;
+        mat.opacity = 1 - k;
+        mat.size = 0.3 * (1 - 0.5 * k);
+        return life < LIFE;
+      },
+      dispose: () => { this.scene.remove(pts); geo.dispose(); mat.dispose(); },
     });
   }
 

@@ -90,6 +90,21 @@ export interface Turret {
   expiresRound: number; // removed once state.round passes this
 }
 
+/** Boss Mode: an AI-controlled neutral hazard (Majin Buu) occupying a fixed
+ *  BOSS_FOOTPRINT×BOSS_FOOTPRINT block at the board centre. It is NOT a Player —
+ *  it never appears in `players`/`turnOrder` and is excluded from win/elimination
+ *  checks. It acts at the top of each round (see runBossTurn), takes damage when
+ *  rammed or hit by an offensive ability, and a killing blow wins the match for
+ *  the attacker. */
+export interface BossState {
+  name: string;
+  cx: number;            // centre tile of the footprint
+  cy: number;
+  hp: number;            // current hit points
+  maxHp: number;
+  movesPerRound: number; // mayhem actions per round
+}
+
 export enum GamePhase {
   Lobby = "lobby",
   Playing = "playing",
@@ -132,4 +147,5 @@ export interface GameState {
   nextLogId: number;
   log: LogEntry[];
   sandbox?: boolean; // dev/sandbox match: win/elimination never ends it (see checkWin)
+  boss?: BossState;  // Boss Mode only: the central AI hazard (see BossState)
 }

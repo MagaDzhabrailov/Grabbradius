@@ -6,7 +6,7 @@ import {
   ELEV_MAX, ELEV_MIN, FUSION_LIVES, IMMUNITY_TURNS, KING_CRIMSON_COOLDOWN_PLIES,
   LAVA_TURNS, MAX_GROW, POWER_SPAWN_WEIGHTS, RARITY_WEIGHTS, TURRET_ROUNDS,
 } from "../constants";
-import { destroyPiece, inBounds, orbAt, pieceAt, tileAt } from "../board";
+import { destroyPiece, inBounds, isBossTile, orbAt, pieceAt, tileAt } from "../board";
 import { TileKind, defaultFlags } from "../types";
 import type { GameState, Piece } from "../types";
 import { randInt, shuffle, weightedPick } from "../rng";
@@ -87,6 +87,7 @@ const teleport: PowerResolver = ({ state, piece, events }) => {
     for (let tx = 0; tx < state.width; tx++) {
       if (tx === piece.x && ty === piece.y) continue;
       if (tileAt(state, tx, ty).kind !== TileKind.Normal) continue;
+      if (isBossTile(state, tx, ty)) continue; // never teleport into Buu
       if (pieceAt(state, tx, ty)) continue;
       if (orbAt(state, tx, ty)) continue;
       valid.push({ x: tx, y: ty });
@@ -177,6 +178,7 @@ const multiply: PowerResolver = ({ state, piece, target, events }) => {
   if (!inBounds(state, x, y)) return "Out of bounds";
   if (chebyshev(piece.x, piece.y, x, y) !== 1) return "Tile must be adjacent";
   if (tileAt(state, x, y).kind !== TileKind.Normal) return "Can't spawn there";
+  if (isBossTile(state, x, y)) return "Can't spawn there";
   if (pieceAt(state, x, y)) return "That tile is occupied";
   if (orbAt(state, x, y)) return "That tile has an orb";
   const id = "p" + state.nextPieceId++;
@@ -194,6 +196,7 @@ const spire: PowerResolver = ({ state, piece, target, events }) => {
   if (chebyshev(piece.x, piece.y, x, y) !== 1) return "Tile must be adjacent";
   const t = tileAt(state, x, y);
   if (t.kind === TileKind.Hole || t.kind === TileKind.Scorched) return "Can't change this tile";
+  if (isBossTile(state, x, y)) return "Can't change this tile";
   t.elevation = ELEV_MAX;
   events.push({ type: "tilesChanged", tiles: [{ x, y }] });
   return null;
@@ -404,7 +407,7 @@ const switcheroo: PowerResolver = ({ state, piece, target, events }) => {
 const scramble: PowerResolver = ({ state, piece, target, events }) => {
   const { orientation } = target;
   if (!orientation) return "Pick row, column, or radial";
-  const tiles = rcrTiles(state, piece, orientation, piece.flags.growLevel).filter((c) => tileAt(state, c.x, c.y).kind === TileKind.Normal);
+  const tiles = rcrTiles(state, piece, orientation, piece.flags.growLevel).filter((c) => tileAt(state, c.x, c.y).kind === TileKind.Normal && !isBossTile(state, c.x, c.y));
   const set = new Set(tiles.map((t) => t.x + "," + t.y));
   const inRange: Piece[] = [];
   for (const id of Object.keys(state.pieces)) {
@@ -439,6 +442,7 @@ const vortex: PowerResolver = ({ state, piece, events }) => {
     if (!inBounds(state, nx, ny)) continue;
     if (nx === piece.x && ny === piece.y) continue;
     if (tileAt(state, nx, ny).kind === TileKind.Hole) continue;
+    if (isBossTile(state, nx, ny)) continue; // can't pull a piece into Buu
     if (pieceAt(state, nx, ny)) continue;
     const key = nx + "," + ny;
     if (claimed.has(key)) continue;
@@ -590,6 +594,7 @@ const turret: PowerResolver = ({ state, piece, target, events }) => {
   if (!inBounds(state, x, y)) return "Out of bounds";
   if (chebyshev(piece.x, piece.y, x, y) !== 1) return "Tile must be adjacent";
   if (tileAt(state, x, y).kind !== TileKind.Normal) return "Can't deploy there";
+  if (isBossTile(state, x, y)) return "Can't deploy there";
   if (pieceAt(state, x, y)) return "That tile is occupied";
   if (orbAt(state, x, y)) return "That tile has an orb";
   if (turretAt(state, x, y)) return "A turret is already there";

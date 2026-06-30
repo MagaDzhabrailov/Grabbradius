@@ -1,7 +1,7 @@
 // Wire contracts between client and server, plus the redacted client-facing view
 // of game state (the bluff layer is enforced by what the server puts in here).
 
-import type { GamePhase, LogEntry, Orb, PieceFlags, Tile, Turret } from "./types";
+import type { BossState, GamePhase, LogEntry, Orb, PieceFlags, Tile, Turret } from "./types";
 import type { PowerId, PowerInstance, PowerTarget } from "./powers/types";
 
 // ---------------------------------------------------------------------------
@@ -42,6 +42,10 @@ export type GameEvent =
   | { type: "kingCrimsonTriggered"; pieceId: string; x: number; y: number; attackerId: string; fromX: number; fromY: number } // attacker cancelled & rewound
   | { type: "fusionPerformed"; pieceId: string; x: number; y: number; fromX: number; fromY: number } // two pieces merged into one at (x,y), the other came from (fromX,fromY)
   | { type: "playerEliminated"; player: string }
+  // --- Boss Mode (Majin Buu) ---
+  | { type: "bossActed"; action: "tiles" | "lava"; tiles: { x: number; y: number }[]; targetX: number; targetY: number } // Buu warps terrain — face + beam toward (targetX,targetY)
+  | { type: "bossDamaged"; hp: number; maxHp: number; x: number; y: number } // hit at (x,y); drives the squash/flash + health bar
+  | { type: "bossDefeated"; player: string; x: number; y: number } // killing blow at (x,y) → this player wins (a gameOver follows)
   | { type: "turnChanged"; player: string; round: number; deadline: number | null }
   | { type: "gameOver"; winner: string | null; winningTeam?: number | null };
 
@@ -115,6 +119,7 @@ export interface ClientGameState {
   pieces: ClientPiece[];
   orbs: Orb[];
   turrets: Turret[];
+  boss?: BossState; // Boss Mode only: the central AI hazard (nothing hidden — copied verbatim)
   players: ClientPlayer[];
   currentPlayerId: string;
   round: number;

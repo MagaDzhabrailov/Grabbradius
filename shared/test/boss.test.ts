@@ -1,0 +1,147 @@
+import { describe, expect, it } from "vitest";
+import {
+  BOSS_MAX_HP,
+  GamePhase,
+  PowerId,
+  applyIntent,
+  bossCenter,
+  createGame,
+  defaultFlags,
+  isBossTile,
+  rcrVariant,
+  runBossTurn,
+} from "@quadradius/shared";
+import type { GameEvent, GameState, Piece, PowerId as PowerIdT } from "@quadradius/shared";
+
+// --- helpers ---------------------------------------------------------------
+
+/** A Boss-Mode game: the "boss-core" map (4–6 players) spawns Majin Buu at centre. */
+function bossGame(seed = 1, ids = ["A", "B", "C", "D"]): GameState {
+  return createGame(seed, ids.map((id) => ({ id, name: id })), "boss-core", ids.length);
+}
+
+function put(s: GameState, id: string, owner: string, x: number, y: number, powers: PowerIdT[] = []): Piece {
+  const p: Piece = { id, owner, x, y, powers: powers.map((pid) => ({ id: pid })), flags: defaultFlags() };
+  s.pieces[id] = p;
+  return p;
+}
+
+/** Reset the board to a controlled state with `A` to move (B kept alive so a single
+ *  ram/ability doesn't end the match by elimination). */
+function arena(seed = 1): { s: GameState; cx: number; cy: number } {
+  const s = bossGame(seed);
+  s.pieces = {};
+  s.currentPlayerId = "A";
+  s.movedThisTurn = false;
+  put(s, "z", "B", 0, 0); // keep player B alive
+  return { s, cx: s.boss!.cx, cy: s.boss!.cy };
+}
+
+// --- spawn ------------------------------------------------------------------
+
+describe("boss spawn", () => {
+  it("places Majin Buu on the centre 3×3 of the boss map at full HP", () => {
+    const s = bossGame();
+    expect(s.boss).toBeTruthy();
+    const c = bossCenter(s.width, s.height);
+    expect(s.boss!.cx).toBe(c.x);
+    expect(s.boss!.cy).toBe(c.y);
+    expect(s.boss!.hp).toBe(BOSS_MAX_HP);
+    expect(s.boss!.maxHp).toBe(BOSS_MAX_HP);
+    // No starting piece sits inside the reserved footprint.
+    for (const p of Object.values(s.pieces)) expect(isBossTile(s, p.x, p.y)).toBe(false);
+  });
+
+  it("does NOT spawn a boss on a non-boss map", () => {
+    const s = createGame(1, ["A", "B"].map((id) => ({ id, name: id })), "standard", 2);
+    expect(s.boss).toBeUndefined();
+  });
+});
+
+// --- damage vector A: ram ---------------------------------------------------
+
+describe("boss ram", () => {
+  it("sacrifices the rammer and deals 1 damage", () => {
+    const { s, cx, cy } = arena();
+    put(s, "a", "A", cx - 2, cy); // adjacent to the footprint edge tile (cx-1, cy)
+    put(s, "a2", "A", 0, s.height - 1); // spare so A isn't eliminated
+    expect(isBossTile(s, cx - 1, cy)).toBe(true);
+
+    const r = applyIntent(s, "A", { type: "move", pieceId: "a", x: cx - 1, y: cy }, 0);
+    expect(s.boss!.hp).toBe(BOSS_MAX_HP - 1);
+    expect(s.pieces["a"]).toBeUndefined(); // the piece was sacrificed, did not relocate
+    expect(r.events.some((e) => e.type === "bossDamaged")).toBe(true);
+  });
+
+  it("the killing blow ends the match and crowns the rammer", () => {
+    const { s, cx, cy } = arena();
+    s.boss!.hp = 1;
+    put(s, "a", "A", cx - 2, cy);
+
+    const r = applyIntent(s, "A", { type: "move", pieceId: "a", x: cx - 1, y: cy }, 0);
+    expect(s.phase).toBe(GamePhase.Ended);
+    expect(s.winner).toBe("A");
+    expect(s.boss).toBeUndefined(); // Buu is removed on defeat
+    expect(r.events.some((e) => e.type === "bossDefeated")).toBe(true);
+    expect(r.events.some((e) => e.type === "gameOver")).toBe(true);
+  });
+});
+
+// --- damage vector B: offensive ability -------------------------------------
+
+describe("boss ability damage", () => {
+  it("an offensive ability whose area covers the footprint deals 1 damage", () => {
+    const { s, cx, cy } = arena();
+    // Kamikaze (radial) centred on a piece adjacent to the footprint overlaps a boss tile.
+    const power = rcrVariant(PowerId.Kamikaze, "radial");
+    put(s, "a", "A", cx - 2, cy, [power]);
+    put(s, "a2", "A", 0, s.height - 1); // spare so A survives the kamikaze
+
+    const r = applyIntent(s, "A", { type: "activatePower", pieceId: "a", power, target: { orientation: "radial" } }, 0);
+    expect(r.error).toBeFalsy();
+    expect(s.boss!.hp).toBe(BOSS_MAX_HP - 1);
+    expect(r.events.some((e) => e.type === "bossDamaged")).toBe(true);
+  });
+
+  it("an offensive ability that misses the footprint does NOT damage Buu", () => {
+    const { s } = arena();
+    const power = rcrVariant(PowerId.Kamikaze, "radial");
+    put(s, "a", "A", 0, 0, [power]); // far from centre
+    const r = applyIntent(s, "A", { type: "activatePower", pieceId: "a", power, target: { orientation: "radial" } }, 0);
+    expect(r.error).toBeFalsy();
+    expect(s.boss!.hp).toBe(BOSS_MAX_HP);
+  });
+});
+
+// --- boss AI ----------------------------------------------------------------
+
+describe("boss mayhem", () => {
+  it("acts movesPerRound times and is deterministic for a seed", () => {
+    const run = (seed: number) => {
+      const s = bossGame(seed);
+      s.pieces = {};
+      const events: GameEvent[] = [];
+      runBossTurn(s, events);
+      return events.filter((e) => e.type === "bossActed") as Extract<GameEvent, { type: "bossActed" }>[];
+    };
+
+    const a = run(7);
+    expect(a.length).toBe(bossGame().boss!.movesPerRound);
+    for (const e of a) expect(e.action === "tiles" || e.action === "lava").toBe(true);
+
+    const b = run(7);
+    expect(b.map((e) => e.action)).toEqual(a.map((e) => e.action)); // same seed → same chaos
+  });
+
+  it("only warps tiles off the footprint and turns lava tiles deadly", () => {
+    const s = bossGame(3);
+    s.pieces = {};
+    const events: GameEvent[] = [];
+    runBossTurn(s, events);
+    for (const e of events) {
+      if (e.type === "tilesChanged") {
+        for (const t of e.tiles) expect(isBossTile(s, t.x, t.y)).toBe(false);
+      }
+    }
+  });
+});

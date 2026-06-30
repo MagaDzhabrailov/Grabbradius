@@ -109,7 +109,7 @@ export class LobbyUI {
     b.avatarSlot.append(avatar(name, color, 40));
     b.nameEl.textContent = name;
     clear(b.metaEl);
-    if (p?.alphaTester) b.metaEl.append(h("span", { class: "alpha-badge", title: "Alpha Tester — thanks for playtesting before launch" }, ["α Alpha Tester"]));
+    if (p?.alphaTester) b.metaEl.append(h("span", { class: "alpha-badge", title: "Alpha Tester — thanks for playtesting before launch" }, ["Alpha Tester"]));
     b.metaEl.append(h("span", {}, [`Lv ${prog.level} · ${prog.rank}`]));
     if (stats.games > 0) {
       const wr = Math.round((stats.wins / stats.games) * 100);

@@ -27,6 +27,8 @@ export interface MapBoard {
   /** Explicit per-seat starting blocks; when omitted the generic edge layout
    *  (LAYOUTS in board.ts) is used instead. */
   blocks?: Block[];
+  /** Boss Mode: spawn the central AI hazard (Majin Buu) at the board centre. */
+  boss?: boolean;
 }
 
 export type MapCategory = "standard" | "special" | "boss";
@@ -145,17 +147,18 @@ const COMPACT: GameMap = {
   },
 };
 
-// Locked placeholder that proves the boss/special path + the locked-card UI.
-// Not startable yet; its board() only backs the thumbnail preview.
+// Boss Mode FFA. Standard corner squads (which leave the centre empty) plus Majin
+// Buu occupying a 3×3 at the board centre. Ram him with a piece or hit him with an
+// offensive ability; survive his per-round tile-warp / lava mayhem; the killing blow
+// wins. See createGame (spawns the boss) and rules/boss.ts (AI + damage).
 const BOSS_CORE: GameMap = {
   id: "boss-core",
   name: "The Core",
-  blurb: "A boss looms at the center. Coming soon.",
+  blurb: "Majin Buu looms at the center, warping the board. Outlast your rivals — or land the killing blow.",
   category: "boss",
   supportedCounts: [4, 5, 6],
-  comingSoon: true,
   board(count) {
-    return STANDARD.board(count);
+    return { ...STANDARD.board(count), boss: true };
   },
 };
 

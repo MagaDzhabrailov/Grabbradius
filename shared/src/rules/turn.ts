@@ -8,6 +8,7 @@ import type { GameState } from "../types";
 import type { GameEvent } from "../protocol";
 import { spawnOrbs } from "./orbs";
 import { areAllies } from "./movement";
+import { runBossTurn } from "./boss";
 import { checkWin, updateElimination } from "./win";
 
 function chebyshev(ax: number, ay: number, bx: number, by: number): number {
@@ -137,4 +138,6 @@ function onRoundStart(state: GameState, events: GameEvent[]): void {
   if (state.round > 0 && state.round % ORB_SPAWN_EVERY_ROUNDS === 0) {
     spawnOrbs(state, events);
   }
+  // Boss Mode: Buu's distinct phase — it unleashes its mayhem at the top of each round.
+  if (state.boss) runBossTurn(state, events);
 }

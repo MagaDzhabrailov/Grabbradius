@@ -313,7 +313,7 @@ export class ProfileCard {
     // title + rank chips under the name
     clear(this.titleRow);
     const prog = getProgression(stats);
-    if (p?.alphaTester) this.titleRow.append(h("span", { class: "alpha-badge", title: "Alpha Tester — thanks for playtesting before launch" }, ["α Alpha Tester"]));
+    if (p?.alphaTester) this.titleRow.append(h("span", { class: "alpha-badge", title: "Alpha Tester — thanks for playtesting before launch" }, ["Alpha Tester"]));
     this.titleRow.append(h("span", { class: "pc-lvchip" }, [`Lv ${prog.level} · ${prog.rank}`]));
     const eq = achievementById(p?.title ?? null);
     if (eq) this.titleRow.append(h("span", { class: "pc-titlechip" }, [`${eq.icon} ${eq.name}`]));

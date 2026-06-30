@@ -3,7 +3,7 @@
 import {
   GAMBIT_ORB_CHANCE, NUKE_ORB_CHANCE, NUKE_ORB_ROUNDS, ORB_MIN_PER_SPAWN, ORB_SPAWN_DIVISOR,
 } from "../constants";
-import { orbAt, pieceAt, tileAt } from "../board";
+import { isBossTile, orbAt, pieceAt, tileAt } from "../board";
 import { TileKind } from "../types";
 import type { GameState, Orb, Piece, Vec2 } from "../types";
 import { nextFloat, weightedPick } from "../rng";
@@ -68,6 +68,7 @@ export function spawnOrbs(state: GameState, events: GameEvent[], minCount = 0): 
   for (let y = 0; y < state.height; y++) {
     for (let x = 0; x < state.width; x++) {
       if (tileAt(state, x, y).kind !== TileKind.Normal) continue;
+      if (isBossTile(state, x, y)) continue; // Buu's footprint is reserved
       if (pieceAt(state, x, y) || orbAt(state, x, y)) continue;
       empties.push({ x, y });
     }

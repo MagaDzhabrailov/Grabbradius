@@ -1675,3 +1675,26 @@ body.cb-mode .rar-rare { border-left-width: 5px; border-left-style: double; }
 .nukecam .kc-bar { height: 15vh; }
 .nukecam .kc-kicker { animation: nuke-warn 0.5s steps(2, end) infinite; }
 @keyframes nuke-warn { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+/* Boss Mode — Majin Buu health bar (top-centre overlay, flat fills, no gradients).
+   Pink foreground fill + a slow red "damage trail" behind it; segment dividers per HP. */
+.bossbar {
+  position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
+  z-index: 60; width: min(620px, 72vw);
+  display: flex; flex-direction: column; align-items: center; gap: 7px;
+  pointer-events: none;
+}
+.bossbar-name {
+  font-weight: 800; letter-spacing: 0.2em; text-transform: uppercase; font-size: 15px;
+  color: #ffb3ec; text-shadow: 0 2px 12px rgba(255, 59, 208, 0.55);
+}
+.bossbar-track {
+  position: relative; width: 100%; height: 22px; border-radius: 4px; overflow: hidden;
+  background: #1a0a18; border: 2px solid #ff3bd0; box-shadow: 0 0 18px rgba(255, 59, 208, 0.35);
+}
+.bossbar-trail, .bossbar-fill { position: absolute; left: 0; top: 0; height: 100%; width: 100%; }
+.bossbar-trail { background: #ff2a2a; }                 /* slow-draining damage trail (behind) */
+.bossbar-fill { background: #ff3bd0; z-index: 1; transition: width 120ms linear; } /* current HP */
+.bossbar-pips { position: absolute; inset: 0; z-index: 2; display: flex; }
+.bossbar-pips > span { flex: 1 1 0; border-right: 2px solid rgba(8, 3, 10, 0.7); }
+.bossbar-pips > span:last-child { border-right: none; }

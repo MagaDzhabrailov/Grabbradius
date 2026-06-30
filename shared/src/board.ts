@@ -1,9 +1,10 @@
 // Board construction, coordinate helpers, and starting-piece placement.
 
 import { TileKind, defaultFlags } from "./types";
-import type { GameState, Piece, Tile, Vec2 } from "./types";
+import type { BossState, GameState, Piece, Tile, Vec2 } from "./types";
 import type { MapBoard } from "./maps";
 import type { GameEvent } from "./protocol";
+import { BOSS_FOOTPRINT } from "./constants";
 
 /** Cause tags carried on a `captured` event. */
 export type CaptureCause = "capture" | "destroy" | "acid" | "resign" | "lava" | "bomb";
@@ -35,6 +36,37 @@ export function inBounds(state: GameState, x: number, y: number): boolean {
 
 export function tileAt(state: GameState, x: number, y: number): Tile {
   return state.tiles[idx(state.width, x, y)];
+}
+
+// --- Boss Mode footprint helpers -------------------------------------------
+/** Centre tile for Buu's footprint on a board of this size, clamped so the whole
+ *  BOSS_FOOTPRINT×BOSS_FOOTPRINT block stays in bounds. */
+export function bossCenter(width: number, height: number): Vec2 {
+  const half = (BOSS_FOOTPRINT - 1) >> 1; // 1 for a 3×3
+  const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+  return {
+    x: clamp(Math.floor(width / 2), half, width - 1 - half),
+    y: clamp(Math.floor(height / 2), half, height - 1 - half),
+  };
+}
+
+/** The nine (BOSS_FOOTPRINT²) tiles Buu occupies. */
+export function bossTiles(boss: BossState): Vec2[] {
+  const half = (BOSS_FOOTPRINT - 1) >> 1;
+  const out: Vec2[] = [];
+  for (let dy = -half; dy <= half; dy++) {
+    for (let dx = -half; dx <= half; dx++) out.push({ x: boss.cx + dx, y: boss.cy + dy });
+  }
+  return out;
+}
+
+/** True if (x,y) is inside Buu's footprint. Boss tiles are reserved: nothing may
+ *  occupy them (orbs/pieces are kept off), and moving onto one is a ram, not a step. */
+export function isBossTile(state: GameState, x: number, y: number): boolean {
+  const b = state.boss;
+  if (!b) return false;
+  const half = (BOSS_FOOTPRINT - 1) >> 1;
+  return Math.abs(x - b.cx) <= half && Math.abs(y - b.cy) <= half;
 }
 
 export function pieceAt(state: GameState, x: number, y: number): Piece | undefined {

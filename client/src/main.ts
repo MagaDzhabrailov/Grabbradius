@@ -1,5 +1,5 @@
 import "./style.css";
-import { rcrTiles, POWER_DEFS } from "@quadradius/shared";
+import { rcrTiles, POWER_DEFS, BOSS_FOOTPRINT } from "@quadradius/shared";
 import type {
   ClientGameState,
   ClientPiece,
@@ -23,8 +23,9 @@ import { ProfileCard } from "./ui/profile";
 import { GambitMenu } from "./ui/gambitmenu";
 import { Jukebox } from "./ui/jukebox";
 import { SandboxPanel } from "./ui/sandbox";
+import { BossBar } from "./ui/bossbar";
 import { JUKEBOX_TRACKS } from "./jukebox/tracks";
-import { AudioManager } from "./audio/audio";
+import { AudioManager, BOSS_MUSIC_FILE } from "./audio/audio";
 import { clientLegalMoves } from "./input/rules";
 
 const MOVE_COLOR = 0x3bdc8c;
@@ -51,9 +52,12 @@ class App {
   private profileCard: ProfileCard;
   private jukebox: Jukebox;
   private sandbox: SandboxPanel;
+  private bossbar!: BossBar;
   private gambitMenu!: GambitMenu;
   private audio = new AudioManager();
   private pingAt = 0;
+  // Boss Mode: periodic taunting laugh while Buu is alive.
+  private bossLaughTimer: number | null = null;
 
   // Persistent player profile (guest-token identity, server-authoritative stats).
   private profile: PublicProfile | null = null;
@@ -147,6 +151,7 @@ class App {
       onRematch: (vote) => this.conn.send({ type: "rematch", vote }),
       onLeave: () => this.goHome(),
     });
+    this.bossbar = new BossBar(ui);
     this.profileCard = new ProfileCard(ui, {
       onRename: (name) => this.conn.send({ type: "updateProfile", name }),
       onColor: (color) => this.conn.send({ type: "updateProfile", color }),
@@ -401,6 +406,8 @@ class App {
     this.audio.stopOutro();
     this.audio.stopIngameMusic();
     this.audio.fadePieceTheme();
+    this.bossbar.hide();
+    this.stopBossLaugh();
     this.jukebox.hide();
     this.jukeLoadedUrl = null;
     location.hash = "";
@@ -432,6 +439,8 @@ class App {
     this.audio.stopOutro();
     this.audio.stopIngameMusic();
     this.audio.fadePieceTheme();
+    this.bossbar.hide();
+    this.stopBossLaugh();
     this.jukebox.hide();
     this.jukeLoadedUrl = null;
     location.hash = "";
@@ -526,6 +535,8 @@ class App {
     this.view.consumeOrbPickups(events);
     this.view.setState(state);
     this.hud.update(state);
+    this.bossbar.update(state);
+    this.updateBossLaugh(state);
     this.panel.update(state, this.selectedId);
     this.jukebox.setHost(this.isHost()); // only the host gets transport controls
     if (state.sandbox) this.sandbox.show(state); else this.sandbox.hide();
@@ -594,6 +605,22 @@ class App {
       this.results.hide();
       this.hud.clearBanner();
     }
+  }
+
+  /** Start/stop Buu's periodic taunting laugh while he's alive and the match is live. */
+  private updateBossLaugh(state: ClientGameState): void {
+    const active = !!state.boss && state.phase === "playing";
+    if (active && this.bossLaughTimer == null) {
+      this.bossLaughTimer = window.setInterval(() => {
+        if (Math.random() < 0.5) this.audio.cue("boss_laugh"); // cue() no-ops while muted
+      }, 9000);
+    } else if (!active) {
+      this.stopBossLaugh();
+    }
+  }
+
+  private stopBossLaugh(): void {
+    if (this.bossLaughTimer != null) { clearInterval(this.bossLaughTimer); this.bossLaughTimer = null; }
   }
 
   /** Build a killcam plan when an enemy's LAST piece is destroyed this batch, else null.
@@ -725,6 +752,20 @@ class App {
           this.audio.cue("perfect_form");
           this.view.startFusionDance(e.x, e.y, e.fromX, e.fromY);
           break;
+        // --- Boss Mode (Majin Buu) ---
+        case "bossActed":
+          this.audio.cue(e.action === "lava" ? "boss_destroy" : "boss_stomp");
+          this.audio.cue("boss_laser");
+          this.view.bossAct(e.action, e.targetX, e.targetY, e.tiles);
+          break;
+        case "bossDamaged":
+          this.audio.cue("boss_hit");
+          this.view.bossHit(e.x, e.y); // squash/stretch + red flash (bar already drained from state)
+          break;
+        case "bossDefeated":
+          this.audio.cue("boss_destroy");
+          this.view.bossDefeated(e.x, e.y);
+          break;
         // powerActivated cast is handled in onState (immediate feedback / cinematic-owned).
         case "gameOver": {
           const myTeam = this.state?.players.find((p) => p.id === this.youId)?.team ?? null;
@@ -774,11 +815,17 @@ class App {
     this.jukeIndex = idx;
     this.jukePlaying = playing;
 
-    if (playing && track) {
-      if (this.jukeLoadedUrl !== track.url) {
-        this.audio.playJukeboxTrack(track.url);
-        this.jukeLoadedUrl = track.url;
-        this.jukebox.announce(track); // "Now Playing" card slides up for a few seconds
+    // Boss Mode: the default bed (track 0) is Majin Buu's theme. The host can still skip
+    // to another track, which plays normally. (If boss_theme.mp3 is absent the bed is just
+    // silent — procedural boss SFX keep the fight audible.)
+    const bossBed = !!this.state?.boss && idx === 0;
+    const url = bossBed ? BOSS_MUSIC_FILE : track?.url ?? null;
+
+    if (playing && url) {
+      if (this.jukeLoadedUrl !== url) {
+        this.audio.playJukeboxTrack(url);
+        this.jukeLoadedUrl = url;
+        if (!bossBed && track) this.jukebox.announce(track); // "Now Playing" card slides up
       } else {
         this.audio.resumeJukebox();
       }
@@ -1182,6 +1229,14 @@ class App {
     this.view.setHighlights(tiles.map((t) => ({ x: t.x, y: t.y, color: TARGET_COLOR })));
   }
 
+  /** True if (x,y) is inside Buu's footprint (mirror of the shared isBossTile). */
+  private isBossTile(x: number, y: number): boolean {
+    const b = this.state?.boss;
+    if (!b) return false;
+    const half = (BOSS_FOOTPRINT - 1) >> 1;
+    return Math.abs(x - b.cx) <= half && Math.abs(y - b.cy) <= half;
+  }
+
   private recomputeHighlights(): void {
     if (!this.state) return;
     const list: Highlight[] = [];
@@ -1196,7 +1251,9 @@ class App {
         const occupied = new Map(this.state.pieces.map((q) => [q.x + "," + q.y, q] as const));
         for (const m of clientLegalMoves(this.state, sel)) {
           const occ = occupied.get(m.x + "," + m.y);
-          list.push({ x: m.x, y: m.y, color: occ && occ.owner !== this.youId ? CAPTURE_COLOR : MOVE_COLOR });
+          // A boss-footprint tile is a ram (sacrifice the piece, damage Buu) — flag it red.
+          const color = this.isBossTile(m.x, m.y) ? TARGET_COLOR : occ && occ.owner !== this.youId ? CAPTURE_COLOR : MOVE_COLOR;
+          list.push({ x: m.x, y: m.y, color });
         }
       }
     } else {

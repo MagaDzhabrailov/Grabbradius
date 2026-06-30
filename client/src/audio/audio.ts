@@ -18,6 +18,7 @@
 export let LOBBY_MUSIC_FILE  = "/music/theme.mp3";          // lobby background loop
 export let INGAME_MUSIC_FILE = "/music/doyoufeelreal.mp3";                          // in-game background loop
 export let PIECE_THEME_FILE  = "/music/perfect_theme.mp3";  // plays while a Perfect Piece is selected
+export const BOSS_MUSIC_FILE = "/music/boss_theme.mp3";     // Boss Mode bed (Majin Buu); silent until the file is added
 // End-game SUSPENSE / outro bed. REMOVED per playtest feedback — the swelling/muffled
 // outro wasn't enjoyable. Left as "" so startOutro() no-ops; set a path to re-enable.
 export let OUTRO_MUSIC_FILE  = "";
@@ -843,6 +844,40 @@ const SYNTH: Record<string, Synth> = {
   },
   win: (a) => { [523, 659, 784, 1047].forEach((f, i) => a.tone({ f, type: "triangle", dur: 0.5, gain: 0.16, at: i * 0.12 })); },
   lose: (a) => { [392, 330, 262, 196].forEach((f, i) => a.tone({ f, type: "sawtooth", dur: 0.5, gain: 0.12, at: i * 0.14 })); },
+
+  // ---- Boss Mode (Majin Buu) ---------------------------------------------
+  // Eye-beam: a screaming descending laser zap with a bright sizzle tail.
+  boss_laser: (a) => {
+    a.tone({ f: 2200, f2: 320, type: "sawtooth", dur: 0.5, gain: 0.16, attack: 0.004 });
+    a.tone({ f: 1100, f2: 160, type: "square", dur: 0.5, gain: 0.07, detune: 14 });
+    a.noise({ dur: 0.45, type: "bandpass", f: 3200, f2: 600, q: 4, gain: 0.12, curve: "exp" });
+  },
+  // Heavy footstep / body slam when Buu warps the ground.
+  boss_stomp: (a) => {
+    a.thump({ f: 120, f2: 38, dur: 0.42, gain: 0.55 });
+    a.noise({ dur: 0.3, type: "lowpass", f: 800, f2: 120, q: 0.8, gain: 0.2, attack: 0.002 });
+  },
+  // Tile obliterated / lava drop — a meaty explosion with a sub tail.
+  boss_destroy: (a) => {
+    a.boom({ size: 1.3, color: 0.7 });
+    a.tone({ f: 92, f2: 40, type: "sawtooth", dur: 0.6, gain: 0.18, attack: 0.02 });
+  },
+  // Buu takes a hit — a squishy, rubbery impact (he's made of goo) that boings back.
+  boss_hit: (a) => {
+    a.thump({ f: 260, f2: 70, dur: 0.2, gain: 0.42 });
+    a.tone({ f: 620, f2: 180, type: "sine", dur: 0.22, gain: 0.16 });
+    a.tone({ f: 420, f2: 940, type: "sine", dur: 0.18, gain: 0.1, at: 0.05 });
+    a.noise({ dur: 0.14, type: "bandpass", f: 1400, q: 2, gain: 0.1 });
+  },
+  // A goofy, taunting chuckle ("hu hu hu hu").
+  boss_laugh: (a) => {
+    const base = 300;
+    for (let i = 0; i < 4; i++) {
+      const f = base + (i % 2 === 0 ? 55 : -25) + i * 8;
+      a.tone({ f, f2: f * 0.72, type: "sawtooth", dur: 0.12, gain: 0.12, at: i * 0.13 });
+      a.tone({ f: f * 1.5, type: "triangle", dur: 0.08, gain: 0.05, at: i * 0.13 + 0.01 });
+    }
+  },
 
   // ---- Killcam (elimination cutscene) ------------------------------------
   // killcam_hit: the slow-motion impact stinger that opens the cutscene — a sub-bass
