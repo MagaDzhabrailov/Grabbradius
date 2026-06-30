@@ -3,6 +3,27 @@
 import { TileKind, defaultFlags } from "./types";
 import type { GameState, Piece, Tile, Vec2 } from "./types";
 import type { MapBoard } from "./maps";
+import type { GameEvent } from "./protocol";
+
+/** Cause tags carried on a `captured` event. */
+export type CaptureCause = "capture" | "destroy" | "acid" | "resign" | "lava" | "bomb";
+
+/**
+ * Remove a piece as a casualty — UNLESS it has Dragonball Fusion extra lives, in which
+ * case it spends one and survives. Returns true if the piece was actually destroyed.
+ * This is the single chokepoint for piece death so lives protect against every source
+ * (capture, power kills, lava, turret spray). Resign bypasses lives (you're leaving).
+ */
+export function destroyPiece(state: GameState, p: Piece, cause: CaptureCause, events: GameEvent[]): boolean {
+  if (cause !== "resign" && p.flags.lives > 0) {
+    p.flags.lives--;
+    events.push({ type: "tilesChanged", tiles: [{ x: p.x, y: p.y }] }); // poke a cue re-render
+    return false;
+  }
+  delete state.pieces[p.id];
+  events.push({ type: "captured", pieceId: p.id, x: p.x, y: p.y, cause });
+  return true;
+}
 
 export function idx(width: number, x: number, y: number): number {
   return y * width + x;

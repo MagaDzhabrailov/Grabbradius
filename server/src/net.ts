@@ -75,6 +75,10 @@ export function buildClientState(game: GameState, recipientId: string, extras: S
       cueClimb: p.flags.climb,
       cueGrow: p.flags.growLevel,
       cueDiagonal: p.flags.diagonal,
+      cueImmune: p.flags.immuneForTurns > 0,
+      cueKingCrimson: p.flags.kingCrimson,
+      cueFused: p.flags.doubleTurnPerm,
+      cueLives: p.flags.lives,
       bugged: p.flags.bugged,
     };
     const motes = consumableCount(p.powers); // visible carry-orb count (consumables only)
@@ -114,6 +118,7 @@ export function buildClientState(game: GameState, recipientId: string, extras: S
     tiles: game.tiles,
     pieces,
     orbs: Object.values(game.orbs),
+    turrets: Object.values(game.turrets),
     players,
     currentPlayerId: game.currentPlayerId,
     round: game.round,

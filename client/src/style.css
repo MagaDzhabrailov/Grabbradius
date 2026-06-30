@@ -1307,6 +1307,72 @@ select.field {
   color: var(--text-dim); background: var(--surface-2); border: 1px solid var(--line);
   padding: 2px 9px; border-radius: var(--r-pill);
 }
+/* Alpha Tester badge — a filled amber pill so the pre-launch crowd reads as
+   special at a glance. Flat (no gradient), per the house theme. */
+.alpha-badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-family: var(--font-ui); font-weight: 700; font-size: 10.5px;
+  letter-spacing: 0.05em; text-transform: uppercase; white-space: nowrap;
+  color: var(--accent-ink); background: var(--accent);
+  border: 1px solid rgb(var(--accent-rgb) / 0.6);
+  padding: 2px 8px; border-radius: var(--r-pill);
+  box-shadow: 0 0 14px -2px var(--accent-glow), inset 0 1px 0 rgba(255, 240, 210, 0.45);
+}
+/* Compact variant for tight rows (e.g. the friends list) — just the α glyph. */
+.alpha-badge.mini {
+  margin-left: 5px; padding: 0 6px; font-size: 10px; letter-spacing: 0;
+  box-shadow: 0 0 10px -3px var(--accent-glow);
+}
+
+/* Premove queued chip — floats above the HUD; click to cancel. */
+.premove-chip {
+  position: fixed; left: 50%; bottom: 92px; transform: translateX(-50%);
+  z-index: 90; font-family: var(--font-ui); font-weight: 600; font-size: 12px;
+  letter-spacing: 0.03em; color: var(--accent-ink); background: var(--accent);
+  border: 1px solid rgb(var(--accent-rgb) / 0.6); padding: 6px 14px;
+  border-radius: var(--r-pill); cursor: pointer;
+  box-shadow: 0 6px 22px -8px var(--accent-glow), inset 0 1px 0 rgba(255, 240, 210, 0.45);
+  animation: premove-pulse 1.6s ease-in-out infinite;
+}
+.premove-chip:hover { filter: brightness(1.08); }
+@keyframes premove-pulse { 0%, 100% { opacity: 0.92; } 50% { opacity: 0.7; } }
+
+/* King Crimson (Time Skip) screen-glitch overlay — a brief RGB-split / scanline flash. */
+.kc-glitch {
+  position: fixed; inset: 0; z-index: 200; pointer-events: none; opacity: 0;
+  mix-blend-mode: screen;
+  background: repeating-linear-gradient(0deg, rgba(255,45,120,0) 0, rgba(255,45,120,0.13) 2px, rgba(0,0,0,0) 3px, rgba(0,0,0,0) 6px);
+  transition: opacity 0.06s linear;
+}
+.kc-glitch.on { opacity: 1; animation: kc-shift 0.36s steps(6) 1; }
+@keyframes kc-shift {
+  0% { transform: translateX(-7px); filter: hue-rotate(0deg); }
+  50% { transform: translateX(9px); filter: hue-rotate(45deg); }
+  100% { transform: translateX(0); filter: hue-rotate(0deg); }
+}
+
+/* Gambit reward menu */
+.gambit-scrim {
+  position: fixed; inset: 0; z-index: 150; display: grid; place-items: center;
+  background: rgba(5,4,2,0.62); opacity: 0; transition: opacity 0.2s;
+}
+.gambit-scrim.show { opacity: 1; }
+.gambit-card { width: min(680px, 92vw); max-height: 86vh; overflow: auto; padding: 22px; }
+.gambit-head h2 { margin: 0 0 4px; color: var(--accent); font-family: var(--font-display, inherit); }
+.gambit-head p { margin: 0 0 14px; color: var(--text-dim); font-size: 13px; }
+.gambit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.gambit-opt {
+  text-align: left; padding: 12px 14px; border-radius: var(--r-sm);
+  background: var(--surface-2); border: 1px solid var(--line); color: var(--text);
+  cursor: pointer; transition: all 0.15s;
+}
+.gambit-opt:hover { border-color: var(--line-bright); transform: translateY(-1px); }
+.gambit-opt.ultra { border-color: rgb(var(--accent-rgb) / 0.5); background: rgb(var(--accent-rgb) / 0.08); }
+.gambit-opt-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.gambit-opt-name { font-weight: 700; font-size: 14px; }
+.gambit-opt-tag { font-size: 9px; font-weight: 700; letter-spacing: 0.06em; color: var(--accent-ink); background: var(--accent); padding: 2px 6px; border-radius: var(--r-pill); white-space: nowrap; }
+.gambit-opt-desc { margin: 0; font-size: 12px; color: var(--text-dim); line-height: 1.35; }
+.gambit-cancel { margin-top: 14px; }
 .pc-close {
   flex: 0 0 auto; width: 32px; height: 32px; display: grid; place-items: center;
   background: var(--inset); border: 1px solid var(--line); border-radius: var(--r-sm);
@@ -1603,3 +1669,9 @@ body.cb-mode .rar-rare { border-left-width: 5px; border-left-style: double; }
   color: var(--text-dim);
   margin-top: 10px;
 }
+
+/* NUKE detonation cutscene — reuses .killcam chrome with a radioactive accent + a
+   pulsing warning kicker. (Created/removed by View.startNukeCinematic.) */
+.nukecam .kc-bar { height: 15vh; }
+.nukecam .kc-kicker { animation: nuke-warn 0.5s steps(2, end) infinite; }
+@keyframes nuke-warn { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }

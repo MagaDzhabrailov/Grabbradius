@@ -147,6 +147,11 @@ export class View {
   private orbMeshes = new Map<string, OrbVisual>();
   private orbFading = new Set<OrbVisual>(); // collect-fade animations still playing out
   private orbsSuppressSpawn = false;        // rehash handles its own landing pop
+  // New-ability attachments (reconciled from state, animated in updateAttachments):
+  private turretViews = new Map<string, { group: THREE.Group; head: THREE.Object3D; color: THREE.Color }>();
+  private droneViews = new Map<string, { group: THREE.Group; phase: number }>();        // Immunity Counter-UAV by piece id
+  private specialOrbMarkers = new Map<string, { group: THREE.Group; ring: THREE.Mesh }>(); // nuke/gambit overlays by orb id
+  private attachT = 0; // local clock for attachment idle motion
   private prevFlags = new Map<string, { outline: boolean; boosters: boolean; eyes: boolean; grow: number }>();
   // Pieces a cinematic has ALREADY destroyed on-screen (lava sink, acid dissolve, …). When
   // the post-cinematic state drops them, syncPieces removes them instantly instead of
@@ -257,6 +262,13 @@ export class View {
   // + spectacle if a fresh state interrupts an in-flight cutscene.
   private killcamActive = false;
   private killcamCleanup: (() => void) | null = null;
+
+  // --- nuke detonation cutscene ---------------------------------------------
+  // Mirrors the killcam: while it runs it OWNS the camera + bloom + tone-map exposure
+  // and restores all three on cleanup. nukeCleanup tears down the set-piece if a fresh
+  // state (or a leave/rematch) interrupts the in-flight cutscene.
+  private nukeActive = false;
+  private nukeCleanup: (() => void) | null = null;
 
   // Floating space-dust particle field (ambient depth around the board).
   private dust: THREE.Points | null = null;
@@ -640,6 +652,8 @@ export class View {
     this.syncTiles(state);
     this.syncPieces(state);
     this.syncOrbs(state);
+    this.syncTurrets(state);
+    this.syncImmuneDrones(state);
     this.setBoardVisible(true);
   }
 
@@ -665,6 +679,10 @@ export class View {
     if (this.embers) this.embers.visible = visible;
     if (this.holeMotes) this.holeMotes.visible = visible;
     if (this.ashMotes) this.ashMotes.visible = visible;
+    // New-ability attachments live directly in the scene (not boardGroup) — toggle them too.
+    for (const v of this.turretViews.values()) v.group.visible = visible;
+    for (const d of this.droneViews.values()) d.group.visible = visible;
+    for (const m of this.specialOrbMarkers.values()) m.group.visible = visible;
   }
 
   private syncTiles(state: ClientGameState): void {
@@ -1651,6 +1669,20 @@ export class View {
     pv.ownerTurn = state.phase === "playing" && p.owner === state.currentPlayerId;
     for (const m of pv.motes.children) ((m as THREE.Sprite).material as THREE.SpriteMaterial).color.copy(color);
 
+    // Gambit ultra-rare skins (override the base body tint; intensity still pulses in frame):
+    //  • King Crimson → a distinct pink/red (Diavolo) skin.
+    //  • Dragonball Fusion → a glowing golden champion.
+    if (p.cueKingCrimson) {
+      const kc = new THREE.Color("#ff2d78");
+      pv.glowMat.color.copy(kc); pv.glowMat.emissive.copy(kc);
+      if (pv.rimMat) pv.rimMat.uniforms.uColor.value.copy(kc);
+    } else if (p.cueFused) {
+      const gold = new THREE.Color("#ffd766");
+      pv.glowMat.color.lerp(gold, 0.55); pv.glowMat.emissive.lerp(gold, 0.55);
+      if (pv.rimMat) pv.rimMat.uniforms.uColor.value.lerp(gold, 0.55);
+      pv.halo.visible = true;
+    }
+
     // Perfect Piece: all four permanent flags active simultaneously.
     const isPerfect = !!p.cueJumpProof && !!p.cueClimb && !!p.cueDiagonal && (p.cueGrow ?? 0) > 0;
     if (isPerfect !== pv.perfectCell) {
@@ -1744,7 +1776,9 @@ export class View {
       }
       const elev = state.tiles[orb.y * state.width + orb.x]?.elevation ?? 0;
       s.group.position.set(this.worldX(orb.x), this.tileTopY(elev), this.worldZ(orb.y));
+      this.syncSpecialOrbMarker(orb.id, orb.kind, this.worldX(orb.x), this.tileTopY(elev), this.worldZ(orb.y));
     }
+    for (const [mid] of this.specialOrbMarkers) if (!seen.has(mid)) this.syncSpecialOrbMarker(mid, undefined, 0, 0, 0);
     for (const [id, s] of this.orbMeshes) {
       if (!seen.has(id)) {
         this.orbMeshes.delete(id);
@@ -2007,6 +2041,7 @@ export class View {
       if (pv.disabled) this.animateSparks(pv, t);
       if (pv.perfectCell) this.animatePerfectLightning(pv, t);
     }
+    this.updateAttachments(t, dt); // turrets spin, immune drones orbit, special-orb markers bob
     // Ease tile columns toward their target height/lift — rise/sink/erupt transitions.
     const tileEase = 1 - Math.pow(0.004, dt);
     for (const mesh of this.tileMeshes) {
@@ -2098,6 +2133,666 @@ export class View {
     });
   }
 
+  /** Jump-Proof shield shatters (Sniper Sight balance): an icy crack-ring plus a
+   *  burst of glassy shards at the piece. The shield sphere itself dissolves on the
+   *  next state reconcile (cueJumpProof flips off → pv.shieldVisible false), so this
+   *  is the punchy "it broke, but the piece lives" accent on top. */
+  spawnShieldShatter(x: number, y: number): void {
+    if (!this.state) return;
+    const elev = this.state.tiles[y * this.state.width + x]?.elevation ?? 0;
+    const cx = this.worldX(x), cy = this.tileTopY(elev) + 0.55, cz = this.worldZ(y);
+    const tint = new THREE.Color("#bdefff"); // icy shield blue-white
+
+    // Expanding crack-ring around the broken shield shell.
+    const ringGeo = new THREE.RingGeometry(0.5, 0.66, 48);
+    const ringMat = new THREE.MeshBasicMaterial({ color: tint, transparent: true, opacity: 0.95, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending });
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.position.set(cx, cy, cz);
+    ring.lookAt(this.camera.position);
+    ring.renderOrder = 7;
+    this.scene.add(ring);
+
+    // Glass shards flung out spherically, then pulled down by gravity.
+    const COUNT = 28;
+    const positions = new Float32Array(COUNT * 3);
+    const vel = new Float32Array(COUNT * 3);
+    for (let i = 0; i < COUNT; i++) {
+      positions[i * 3] = cx; positions[i * 3 + 1] = cy; positions[i * 3 + 2] = cz;
+      const ang = Math.random() * Math.PI * 2;
+      const pitch = (Math.random() - 0.25) * Math.PI; // bias slightly upward
+      const spd = 1.7 + Math.random() * 2.6;
+      vel[i * 3] = Math.cos(ang) * Math.cos(pitch) * spd;
+      vel[i * 3 + 1] = Math.sin(pitch) * spd + 0.7;
+      vel[i * 3 + 2] = Math.sin(ang) * Math.cos(pitch) * spd;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    const mat = new THREE.PointsMaterial({ size: 0.13, map: this.glowTex, color: tint, transparent: true, opacity: 1, depthWrite: false, blending: THREE.AdditiveBlending, sizeAttenuation: true });
+    const pts = new THREE.Points(geo, mat);
+    pts.renderOrder = 7;
+    this.scene.add(pts);
+
+    const LIFE = 0.72; let life = 0;
+    this.effects.push({
+      update: (dt) => {
+        life += dt; const k = Math.min(1, life / LIFE);
+        const arr = geo.attributes.position.array as Float32Array;
+        for (let i = 0; i < COUNT; i++) {
+          vel[i * 3 + 1] -= 6.2 * dt; // gravity
+          arr[i * 3] += vel[i * 3] * dt;
+          arr[i * 3 + 1] += vel[i * 3 + 1] * dt;
+          arr[i * 3 + 2] += vel[i * 3 + 2] * dt;
+        }
+        geo.attributes.position.needsUpdate = true;
+        mat.opacity = 1 - k;
+        ring.scale.setScalar(1 + k * 2.8);
+        ringMat.opacity = 0.95 * (1 - k);
+        return life < LIFE;
+      },
+      dispose: () => {
+        this.scene.remove(pts); geo.dispose(); mat.dispose();
+        this.scene.remove(ring); ringGeo.dispose(); ringMat.dispose();
+      },
+    });
+  }
+
+  /** Player communication ping: a faint radar-style beacon in the pinging player's
+   *  colour — a soft sprite bloom plus three staggered ground rings that expand and
+   *  fade. Purely cosmetic; driven by the networked boardPing message. */
+  spawnPing(x: number, y: number, colorHex: string): void {
+    if (!this.state) return;
+    const elev = this.state.tiles[y * this.state.width + x]?.elevation ?? 0;
+    const cx = this.worldX(x), cy = this.tileTopY(elev) + 0.06, cz = this.worldZ(y);
+    const color = new THREE.Color(colorHex);
+
+    // Soft beacon that blooms up off the tile, then fades.
+    const beacon = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color, transparent: true, opacity: 0, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending }));
+    beacon.position.set(cx, cy + 0.28, cz);
+    beacon.renderOrder = 9;
+    this.scene.add(beacon);
+
+    // Concentric ground rings (radar ping) staggered in time.
+    const rings: { mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial; geo: THREE.RingGeometry; delay: number }[] = [];
+    for (let i = 0; i < 3; i++) {
+      const geo = new THREE.RingGeometry(0.16, 0.30, 44);
+      const mat = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.position.set(cx, cy, cz);
+      mesh.renderOrder = 8;
+      this.scene.add(mesh);
+      rings.push({ mesh, mat, geo, delay: i * 0.24 });
+    }
+
+    const LIFE = 1.7; let life = 0;
+    this.effects.push({
+      update: (dt) => {
+        life += dt; const k = Math.min(1, life / LIFE);
+        const bk = Math.min(1, life / 0.2); // 0.2s bloom-in
+        (beacon.material as THREE.SpriteMaterial).opacity = 0.7 * bk * (1 - k);
+        beacon.scale.setScalar(0.45 + 0.45 * bk + k * 0.35);
+        for (const r of rings) {
+          if (life <= r.delay) continue;
+          const t = Math.min(1, (life - r.delay) / (LIFE - r.delay));
+          r.mesh.scale.setScalar(0.6 + t * 3.4);
+          r.mat.opacity = 0.5 * (1 - t);
+        }
+        return life < LIFE;
+      },
+      dispose: () => {
+        this.scene.remove(beacon); (beacon.material as THREE.SpriteMaterial).dispose();
+        for (const r of rings) { this.scene.remove(r.mesh); r.geo.dispose(); r.mat.dispose(); }
+      },
+    });
+  }
+
+  // ===========================================================================
+  //  New-ability visuals (Phase 3/4): turrets, special orbs, immune drones,
+  //  and the Nuke / King Crimson / Fusion cinematics.
+  // ===========================================================================
+
+  private disposeGroup(o: THREE.Object3D): void {
+    o.traverse((c) => {
+      const m = c as THREE.Mesh;
+      if (m.geometry) m.geometry.dispose();
+      const mat = m.material as THREE.Material | THREE.Material[] | undefined;
+      if (Array.isArray(mat)) mat.forEach((x) => x.dispose());
+      else if (mat && (mat as THREE.Material).dispose) (mat as THREE.Material).dispose();
+    });
+  }
+
+  private symbolCache = new Map<string, THREE.Texture>();
+  private symbolTexture(char: string, color: THREE.Color): THREE.Texture {
+    const key = char + color.getHexString();
+    const cached = this.symbolCache.get(key);
+    if (cached) return cached;
+    const c = document.createElement("canvas"); c.width = c.height = 128;
+    const ctx = c.getContext("2d")!;
+    ctx.font = "bold 88px sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.shadowColor = "#" + color.getHexString(); ctx.shadowBlur = 22;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(char, 64, 72);
+    const tex = new THREE.CanvasTexture(c); tex.needsUpdate = true;
+    this.symbolCache.set(key, tex);
+    return tex;
+  }
+
+  // --- turrets ---------------------------------------------------------------
+  private makeTurret(color: THREE.Color): { group: THREE.Group; head: THREE.Object3D; color: THREE.Color } {
+    const group = new THREE.Group();
+    const dark = new THREE.MeshStandardMaterial({ color: 0x171a21, metalness: 0.82, roughness: 0.34 });
+    const accent = new THREE.MeshStandardMaterial({ color: color.clone(), emissive: color.clone(), emissiveIntensity: 1.4, metalness: 0.5, roughness: 0.3 });
+    const base = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.44, 0.18, 8), dark);
+    base.position.y = 0.09; group.add(base);
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.3, 0.035, 8, 24), accent);
+    ring.rotation.x = Math.PI / 2; ring.position.y = 0.2; group.add(ring);
+    const head = new THREE.Group(); head.position.y = 0.34;
+    head.add(new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.26, 0.4), dark));
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.085, 16, 16), accent);
+    eye.position.set(0, 0.03, 0.2); head.add(eye);
+    for (const dx of [-0.09, 0.09]) {
+      const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.034, 0.034, 0.36, 10), dark);
+      barrel.rotation.x = Math.PI / 2; barrel.position.set(dx, -0.02, 0.33); head.add(barrel);
+    }
+    group.add(head);
+    group.renderOrder = 3;
+    return { group, head, color: color.clone() };
+  }
+
+  private syncTurrets(state: ClientGameState): void {
+    const seen = new Set<string>();
+    for (const tr of state.turrets) {
+      seen.add(tr.id);
+      let v = this.turretViews.get(tr.id);
+      if (!v) {
+        const color = new THREE.Color(state.players.find((p) => p.id === tr.owner)?.color ?? "#ff5a4d");
+        v = this.makeTurret(color);
+        this.scene.add(v.group);
+        this.turretViews.set(tr.id, v);
+        const grp = v.group; grp.scale.setScalar(0.01); // deploy pop-in
+        this.effects.push({ update: (dt) => { const s = Math.min(1, grp.scale.x + dt * 4.5); grp.scale.setScalar(s); return s < 1; }, dispose: () => {} });
+      }
+      const elev = state.tiles[tr.y * state.width + tr.x]?.elevation ?? 0;
+      v.group.position.set(this.worldX(tr.x), this.tileTopY(elev), this.worldZ(tr.y));
+      v.group.visible = this.boardVisible;
+    }
+    for (const [id, v] of this.turretViews) {
+      if (!seen.has(id)) {
+        this.turretViews.delete(id);
+        this.scene.remove(v.group);
+        this.disposeGroup(v.group);
+      }
+    }
+  }
+
+  /** Turret spray: twin tracer beams from the turret to the target + an impact flash. */
+  spawnTurretSpray(fromX: number, fromY: number, x: number, y: number): void {
+    if (!this.state) return;
+    const fe = this.state.tiles[fromY * this.state.width + fromX]?.elevation ?? 0;
+    const te = this.state.tiles[y * this.state.width + x]?.elevation ?? 0;
+    const a = new THREE.Vector3(this.worldX(fromX), this.tileTopY(fe) + 0.34, this.worldZ(fromY));
+    const b = new THREE.Vector3(this.worldX(x), this.tileTopY(te) + 0.3, this.worldZ(y));
+    const col = new THREE.Color("#ffd24a");
+    const beams: THREE.Line[] = [];
+    for (const off of [-0.06, 0.06]) {
+      const geo = new THREE.BufferGeometry().setFromPoints([a.clone().setX(a.x + off), b.clone()]);
+      const mat = new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 1, blending: THREE.AdditiveBlending, depthWrite: false });
+      const line = new THREE.Line(geo, mat); line.renderOrder = 8; this.scene.add(line); beams.push(line);
+    }
+    const flash = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color: col, transparent: true, opacity: 1, depthWrite: false, blending: THREE.AdditiveBlending }));
+    flash.position.copy(b); flash.scale.setScalar(0.6); flash.renderOrder = 9; this.scene.add(flash);
+    const LIFE = 0.32; let life = 0;
+    this.effects.push({
+      update: (dt) => {
+        life += dt; const k = Math.min(1, life / LIFE);
+        for (const l of beams) (l.material as THREE.LineBasicMaterial).opacity = 1 - k;
+        (flash.material as THREE.SpriteMaterial).opacity = 1 - k;
+        flash.scale.setScalar(0.6 + k * 0.7);
+        return life < LIFE;
+      },
+      dispose: () => {
+        for (const l of beams) { this.scene.remove(l); l.geometry.dispose(); (l.material as THREE.Material).dispose(); }
+        this.scene.remove(flash); (flash.material as THREE.SpriteMaterial).dispose();
+      },
+    });
+    this.spawnCaptureBurst(x, y, "#ffce6b");
+  }
+
+  // --- special orbs (nuke / gambit markers) ----------------------------------
+  private makeSpecialOrbMarker(kind: "nuke" | "gambit"): { group: THREE.Group; ring: THREE.Mesh } {
+    const group = new THREE.Group();
+    const col = kind === "nuke" ? new THREE.Color("#5cff66") : new THREE.Color("#ff3b48");
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.34, 0.46, 36), new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending }));
+    ring.rotation.x = -Math.PI / 2; ring.position.y = 0.03; group.add(ring);
+    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color: col, transparent: true, opacity: 0.55, depthWrite: false, blending: THREE.AdditiveBlending }));
+    halo.scale.setScalar(1.3); halo.position.y = 0.45; group.add(halo);
+    const sym = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.symbolTexture(kind === "nuke" ? "☢" : "◆", col), transparent: true, depthWrite: false, depthTest: false }));
+    sym.scale.setScalar(0.5); sym.position.y = 0.95; sym.renderOrder = 11; group.add(sym);
+    return { group, ring };
+  }
+
+  /** Attach/refresh a nuke/gambit marker on its orb; called from syncOrbs. */
+  private syncSpecialOrbMarker(orbId: string, kind: "nuke" | "gambit" | undefined, wx: number, topY: number, wz: number): void {
+    const have = this.specialOrbMarkers.get(orbId);
+    if (!kind) { if (have) { this.scene.remove(have.group); this.disposeGroup(have.group); this.specialOrbMarkers.delete(orbId); } return; }
+    let m = have;
+    if (!m) { m = this.makeSpecialOrbMarker(kind); this.scene.add(m.group); this.specialOrbMarkers.set(orbId, m); }
+    m.group.position.set(wx, topY, wz);
+    m.group.visible = this.boardVisible;
+  }
+
+  // --- immunity drones -------------------------------------------------------
+  private makeDrone(): THREE.Group {
+    const g = new THREE.Group();
+    const body = new THREE.Mesh(new THREE.SphereGeometry(0.12, 16, 12), new THREE.MeshStandardMaterial({ color: 0x20242c, metalness: 0.7, roughness: 0.4 }));
+    body.scale.y = 0.62; g.add(body);
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.05, 12, 12), new THREE.MeshBasicMaterial({ color: 0x6fe3ff }));
+    eye.position.set(0, 0, 0.1); g.add(eye);
+    for (let i = 0; i < 4; i++) {
+      const ang = i * Math.PI / 2;
+      const arm = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.015, 0.03), new THREE.MeshStandardMaterial({ color: 0x33373f }));
+      arm.position.set(Math.cos(ang) * 0.12, 0.02, Math.sin(ang) * 0.12); arm.rotation.y = -ang; g.add(arm);
+      const rotor = new THREE.Mesh(new THREE.CircleGeometry(0.06, 12), new THREE.MeshBasicMaterial({ color: 0x6fe3ff, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending }));
+      rotor.rotation.x = -Math.PI / 2; rotor.position.set(Math.cos(ang) * 0.22, 0.04, Math.sin(ang) * 0.22); g.add(rotor);
+    }
+    g.scale.setScalar(0.9);
+    return g;
+  }
+
+  private syncImmuneDrones(state: ClientGameState): void {
+    const immune = new Set<string>();
+    for (const p of state.pieces) if (p.cueImmune) immune.add(p.id);
+    for (const id of immune) {
+      if (!this.droneViews.has(id)) {
+        const g = this.makeDrone(); this.scene.add(g);
+        this.droneViews.set(id, { group: g, phase: Math.random() * Math.PI * 2 });
+      }
+    }
+    for (const [id, d] of this.droneViews) {
+      if (!immune.has(id)) { this.scene.remove(d.group); this.disposeGroup(d.group); this.droneViews.delete(id); }
+    }
+  }
+
+  /** Drone sacrifices itself intercepting an attack (burst at the piece). */
+  spawnDroneIntercept(x: number, y: number): void { this.dronePop(x, y, "#6fe3ff", true); }
+  /** Drone runs out of power and breaks off (gentler puff). */
+  spawnDronePowerDown(x: number, y: number): void { this.dronePop(x, y, "#8aa0b4", false); }
+
+  private dronePop(x: number, y: number, colorHex: string, sharp: boolean): void {
+    if (!this.state) return;
+    const elev = this.state.tiles[y * this.state.width + x]?.elevation ?? 0;
+    const cx = this.worldX(x), cy = this.tileTopY(elev) + 0.85, cz = this.worldZ(y);
+    const col = new THREE.Color(colorHex);
+    const N = sharp ? 18 : 10;
+    const pos = new Float32Array(N * 3), vel = new Float32Array(N * 3);
+    for (let i = 0; i < N; i++) {
+      pos[i * 3] = cx; pos[i * 3 + 1] = cy; pos[i * 3 + 2] = cz;
+      const a = Math.random() * Math.PI * 2, sp = sharp ? 1.2 + Math.random() * 1.8 : 0.3 + Math.random() * 0.6;
+      vel[i * 3] = Math.cos(a) * sp; vel[i * 3 + 1] = sharp ? (Math.random() - 0.3) * 2 : -0.4 - Math.random(); vel[i * 3 + 2] = Math.sin(a) * sp;
+    }
+    const geo = new THREE.BufferGeometry(); geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    const mat = new THREE.PointsMaterial({ size: 0.12, map: this.glowTex, color: col, transparent: true, opacity: 1, depthWrite: false, blending: THREE.AdditiveBlending });
+    const pts = new THREE.Points(geo, mat); pts.renderOrder = 9; this.scene.add(pts);
+    const LIFE = sharp ? 0.5 : 0.75; let life = 0;
+    this.effects.push({
+      update: (dt) => {
+        life += dt; const k = Math.min(1, life / LIFE); const arr = geo.attributes.position.array as Float32Array;
+        for (let i = 0; i < N; i++) { vel[i * 3 + 1] -= 4 * dt; arr[i * 3] += vel[i * 3] * dt; arr[i * 3 + 1] += vel[i * 3 + 1] * dt; arr[i * 3 + 2] += vel[i * 3 + 2] * dt; }
+        geo.attributes.position.needsUpdate = true; mat.opacity = 1 - k; return life < LIFE;
+      },
+      dispose: () => { this.scene.remove(pts); geo.dispose(); mat.dispose(); },
+    });
+  }
+
+  private updateAttachments(t: number, dt: number): void {
+    this.attachT += dt;
+    for (const v of this.turretViews.values()) v.head.rotation.y = Math.sin(t * 0.6) * 0.7;
+    for (const [pid, d] of this.droneViews) {
+      const pv = this.pieceMeshes.get(pid);
+      if (!pv) continue;
+      const ang = t * 2.2 + d.phase;
+      d.group.position.set(pv.group.position.x + Math.cos(ang) * 0.6, pv.group.position.y + 0.85 + Math.sin(t * 3) * 0.05, pv.group.position.z + Math.sin(ang) * 0.6);
+      d.group.rotation.y = -ang + Math.PI / 2;
+      d.group.visible = this.boardVisible;
+    }
+    for (const m of this.specialOrbMarkers.values()) m.ring.rotation.z = t * 1.2;
+  }
+
+  /** A short, decaying camera shake (skipped while a killcam owns the camera). */
+  private cameraShake(intensity: number, duration: number): void {
+    if (this.killcamRunning() || this.nukeActive) return; // a cutscene owns the camera
+    const base = this.camera.position.clone();
+    let life = 0;
+    this.effects.push({
+      update: (dt) => {
+        life += dt; const k = Math.max(0, 1 - life / duration); const amp = intensity * k * k;
+        this.camera.position.set(base.x + (Math.random() - 0.5) * amp, base.y + (Math.random() - 0.5) * amp, base.z + (Math.random() - 0.5) * amp);
+        if (life >= duration) { this.camera.position.copy(base); return false; }
+        return true;
+      },
+      dispose: () => { this.camera.position.copy(base); },
+    });
+  }
+
+  // --- King Crimson (Time Skip) ----------------------------------------------
+  /** A glitch flash + a rewind streak from where the attacker tried to go back to its
+   *  origin — the attack is "erased" and time skips. */
+  startKingCrimsonGlitch(x: number, y: number, fromX: number, fromY: number): void {
+    if (!this.state) return;
+    // DOM RGB-split glitch overlay.
+    const g = document.createElement("div"); g.className = "kc-glitch"; document.body.append(g);
+    requestAnimationFrame(() => g.classList.add("on"));
+    setTimeout(() => { g.classList.remove("on"); setTimeout(() => g.remove(), 320); }, 360);
+    this.cameraShake(0.05, 0.4);
+
+    // Pink/red distortion ripple over the King Crimson piece.
+    const elev = this.state.tiles[y * this.state.width + x]?.elevation ?? 0;
+    const cx = this.worldX(x), cy = this.tileTopY(elev) + 0.4, cz = this.worldZ(y);
+    const col = new THREE.Color("#ff2d78");
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.3, 0.06, 10, 32), new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.95, blending: THREE.AdditiveBlending, depthWrite: false }));
+    ring.position.set(cx, cy, cz); ring.rotation.x = -Math.PI / 2; ring.renderOrder = 9; this.scene.add(ring);
+    // Rewind streak from the attacker's intended tile back to its origin.
+    const te = this.state.tiles[fromY * this.state.width + fromX]?.elevation ?? 0;
+    const trailMat = new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false });
+    const trail = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(cx, cy, cz), new THREE.Vector3(this.worldX(fromX), this.tileTopY(te) + 0.3, this.worldZ(fromY))]), trailMat);
+    trail.renderOrder = 9; this.scene.add(trail);
+    const LIFE = 0.6; let life = 0;
+    this.effects.push({
+      update: (dt) => {
+        life += dt; const k = Math.min(1, life / LIFE);
+        ring.scale.setScalar(1 + k * 2.5); (ring.material as THREE.MeshBasicMaterial).opacity = 0.95 * (1 - k);
+        trailMat.opacity = 0.9 * (1 - k);
+        return life < LIFE;
+      },
+      dispose: () => { this.scene.remove(ring); ring.geometry.dispose(); (ring.material as THREE.Material).dispose(); this.scene.remove(trail); trail.geometry.dispose(); trailMat.dispose(); },
+    });
+  }
+
+  // --- Dragonball Fusion -----------------------------------------------------
+  /** Fusion dance: a converging streak from the partner's tile, a blinding white flash,
+   *  and an expanding golden aura ring around the new champion. */
+  startFusionDance(x: number, y: number, fromX: number, fromY: number): void {
+    if (!this.state) return;
+    const elev = this.state.tiles[y * this.state.width + x]?.elevation ?? 0;
+    const cx = this.worldX(x), cy = this.tileTopY(elev) + 0.4, cz = this.worldZ(y);
+    const gold = new THREE.Color("#ffe08a");
+
+    // Converging energy streak from the partner.
+    const fe = this.state.tiles[fromY * this.state.width + fromX]?.elevation ?? 0;
+    const wisp = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color: gold, transparent: true, opacity: 0.95, depthWrite: false, blending: THREE.AdditiveBlending }));
+    const start = new THREE.Vector3(this.worldX(fromX), this.tileTopY(fe) + 0.4, this.worldZ(fromY));
+    const end = new THREE.Vector3(cx, cy, cz);
+    wisp.position.copy(start); wisp.scale.setScalar(0.6); wisp.renderOrder = 9; this.scene.add(wisp);
+
+    // Blinding flash + expanding aura ring (added at converge).
+    const flash = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color: 0xffffff, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
+    flash.position.copy(end); flash.scale.setScalar(0.1); flash.renderOrder = 10; this.scene.add(flash);
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.3, 0.5, 40), new THREE.MeshBasicMaterial({ color: gold, transparent: true, opacity: 0, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending }));
+    ring.position.copy(end); ring.position.y = this.tileTopY(elev) + 0.05; ring.rotation.x = -Math.PI / 2; ring.renderOrder = 8; this.scene.add(ring);
+
+    const CONV = 0.5, BLOOM = 0.9; const TOTAL = CONV + BLOOM; let life = 0;
+    this.cameraShake(0.04, TOTAL);
+    this.effects.push({
+      update: (dt) => {
+        life += dt;
+        if (life < CONV) {
+          const k = life / CONV; wisp.position.lerpVectors(start, end, k); wisp.scale.setScalar(0.6 + k * 0.5);
+          (wisp.material as THREE.SpriteMaterial).opacity = 0.95;
+        } else {
+          const k = Math.min(1, (life - CONV) / BLOOM);
+          (wisp.material as THREE.SpriteMaterial).opacity = 0;
+          (flash.material as THREE.SpriteMaterial).opacity = Math.sin(Math.min(1, k * 1.4) * Math.PI) * 1.0;
+          flash.scale.setScalar(0.1 + k * 3.2);
+          (ring.material as THREE.MeshBasicMaterial).opacity = (1 - k) * 0.9; ring.scale.setScalar(1 + k * 3.5);
+        }
+        return life < TOTAL;
+      },
+      dispose: () => {
+        this.scene.remove(wisp); (wisp.material as THREE.SpriteMaterial).dispose();
+        this.scene.remove(flash); (flash.material as THREE.SpriteMaterial).dispose();
+        this.scene.remove(ring); ring.geometry.dispose(); (ring.material as THREE.Material).dispose();
+      },
+    });
+  }
+
+  // --- Nuke ------------------------------------------------------------------
+  /** The showpiece, staged as a full camera-driven cutscene (mirrors the killcam): an
+   *  obsidian box rises and seals the shielded piece, a warhead screams down out of the
+   *  sky, then a blinding flash + screen-shaking mushroom cloud erupts over the board and
+   *  a shockwave scours every tile. OWNS the camera + bloom + tone-map exposure for its
+   *  duration and restores all three. Calls onComplete once the camera has settled back
+   *  (the App then shows the results screen / win fanfare). */
+  startNukeCinematic(savedX: number, savedY: number, onComplete: () => void, onAudio: AudioCb): void {
+    // Cancel any in-flight nuke so a freak double-detonation can't double-drive the camera.
+    if (this.nukeCleanup) { this.nukeCleanup(); this.nukeCleanup = null; }
+    const state = this.state;
+    if (!state) { onComplete(); return; }
+
+    const selev = state.tiles[savedY * state.width + savedX]?.elevation ?? 0;
+    const sx = this.worldX(savedX), sz = this.worldZ(savedY), sy = this.tileTopY(selev);
+    // Blast origin: the centre of the board.
+    const cxw = this.worldX((state.width - 1) / 2), czw = this.worldZ((state.height - 1) / 2);
+    const cyw = sy; // ground reference at board level
+
+    // 1) Obsidian box: six dark panels that rise and seal around the shielded piece.
+    const box = new THREE.Group();
+    const obs = new THREE.MeshStandardMaterial({ color: 0x05060a, metalness: 0.7, roughness: 0.25, emissive: 0x0a0e1a, emissiveIntensity: 0.5 });
+    const S = 0.92, H = 1.25;
+    const panels: { mesh: THREE.Mesh; to: THREE.Vector3 }[] = [];
+    const faces: [THREE.Vector3, THREE.Euler, [number, number]][] = [
+      [new THREE.Vector3(0, H / 2, S / 2), new THREE.Euler(0, 0, 0), [S, H]],
+      [new THREE.Vector3(0, H / 2, -S / 2), new THREE.Euler(0, Math.PI, 0), [S, H]],
+      [new THREE.Vector3(S / 2, H / 2, 0), new THREE.Euler(0, Math.PI / 2, 0), [S, H]],
+      [new THREE.Vector3(-S / 2, H / 2, 0), new THREE.Euler(0, -Math.PI / 2, 0), [S, H]],
+      [new THREE.Vector3(0, H, 0), new THREE.Euler(-Math.PI / 2, 0, 0), [S, S]],
+    ];
+    for (const [to, rot, [w, h]] of faces) {
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), obs);
+      m.rotation.copy(rot); m.position.copy(to).multiplyScalar(0.0); m.position.y = -H; // start sunk
+      box.add(m); panels.push({ mesh: m, to: to.clone() });
+    }
+    box.position.set(sx, sy, sz); box.renderOrder = 4; this.scene.add(box);
+
+    // 2) Warhead that screams down out of the sky to the board centre.
+    const warhead = new THREE.Mesh(new THREE.CapsuleGeometry(0.16, 0.5, 6, 12), new THREE.MeshStandardMaterial({ color: 0x2a2f38, metalness: 0.6, roughness: 0.4 }));
+    const skyY = cyw + 18;
+    warhead.position.set(cxw, skyY, czw); warhead.renderOrder = 6; warhead.visible = false; this.scene.add(warhead);
+    // A faint contrail sprite trailing the falling warhead.
+    const trail = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color: 0xbfd0e0, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
+    trail.renderOrder = 6; this.scene.add(trail);
+
+    // 3) Detonation flash + mushroom cloud (stem + billowing cap) + ground shockwave ring.
+    const flash = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color: 0xfff2c0, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
+    flash.position.set(cxw, cyw + 0.6, czw); flash.scale.setScalar(0.1); flash.renderOrder = 11; this.scene.add(flash);
+
+    const cloud = new THREE.Group(); cloud.position.set(cxw, cyw, czw); this.scene.add(cloud);
+    const smokeCol = new THREE.Color("#9fb0a2");
+    const puffs: THREE.Sprite[] = [];
+    for (let i = 0; i < 34; i++) {
+      const cap = i < 22;
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.glowTex, color: smokeCol, transparent: true, opacity: 0, depthWrite: false }));
+      sp.userData = { ring: cap, ang: Math.random() * Math.PI * 2, r: cap ? 1.8 + Math.random() * 1.6 : 0.2 + Math.random() * 0.35, yoff: cap ? Math.random() * 0.5 : Math.random() };
+      cloud.add(sp); puffs.push(sp);
+    }
+    // Expanding ground shockwave ring that scours out across the whole board.
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.4, 0.7, 64), new THREE.MeshBasicMaterial({ color: 0xffd089, transparent: true, opacity: 0, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending }));
+    ring.rotation.x = -Math.PI / 2; ring.position.set(cxw, cyw + 0.05, czw); ring.renderOrder = 8; this.scene.add(ring);
+
+    // --- camera shot list (drives camera each frame; restores at the end) ---
+    const UP = new THREE.Vector3(0, 1, 0);
+    const Cw = new THREE.Vector3(cxw, cyw, czw);   // blast centre
+    const Sw = new THREE.Vector3(sx, sy, sz);      // shielded piece
+    const savedPos = this.camera.position.clone();
+    // View axis = horizontal direction from board centre out to the resting camera, so the
+    // RETURN shot eases back along a natural line. `side` is the horizontal perpendicular.
+    const dir = new THREE.Vector3(savedPos.x - cxw, 0, savedPos.z - czw);
+    if (dir.lengthSq() < 0.4) dir.set(0, 0, 1); else dir.normalize();
+    const side = new THREE.Vector3(-dir.z, 0, dir.x);
+    const rel = (base: THREE.Vector3, f: number, s: number, u: number) =>
+      base.clone().addScaledVector(dir, f).addScaledVector(side, s).addScaledVector(UP, u);
+
+    interface Shot { from: THREE.Vector3; to: THREE.Vector3; lookFrom: THREE.Vector3; lookTo: THREE.Vector3; dur: number }
+    const SEAL = 1.25, FALL = 1.15, BLOOM = 2.7, RETURN = 0.95;
+    const shots: Shot[] = [
+      { // 1 — push in low on the shielded piece as the obsidian box rises and seals
+        from: rel(Sw, 3.0, 0.8, 1.9), to: rel(Sw, 2.0, 0.5, 1.4),
+        lookFrom: Sw.clone().addScaledVector(UP, 0.35), lookTo: Sw.clone().addScaledVector(UP, 0.55), dur: SEAL },
+      { // 2 — crane up to a high wide shot looking down at centre as the warhead falls
+        from: rel(Cw, 5.5, 0.2, 6.8), to: rel(Cw, 5.0, 0.0, 6.2),
+        lookFrom: Cw.clone().addScaledVector(UP, 1.5), lookTo: Cw.clone().addScaledVector(UP, 0.3), dur: FALL },
+      { // 3 — slow drift around the blast, tilting UP to watch the mushroom cloud climb
+        from: rel(Cw, 8.0, -2.4, 3.0), to: rel(Cw, 9.2, 2.6, 4.2),
+        lookFrom: Cw.clone().addScaledVector(UP, 1.0), lookTo: Cw.clone().addScaledVector(UP, 3.8), dur: BLOOM },
+      { // 4 — smooth return to the resting camera (no cut)
+        from: rel(Cw, 9.2, 2.6, 4.2), to: savedPos,
+        lookFrom: Cw.clone().addScaledVector(UP, 3.0), lookTo: new THREE.Vector3(0, 0, 0), dur: RETURN },
+    ];
+    const tDet = SEAL + FALL; // detonation moment (start of shot 3)
+
+    // --- DOM overlay: letterbox bars + warning banner (reuses the killcam styling) ---
+    const overlay = document.createElement("div");
+    overlay.className = "killcam nukecam";
+    overlay.style.setProperty("--kc", "#ffce54");
+    const dflash = document.createElement("div"); dflash.className = "kc-flash";
+    const barTop = document.createElement("div"); barTop.className = "kc-bar kc-top";
+    const barBottom = document.createElement("div"); barBottom.className = "kc-bar kc-bottom";
+    const title = document.createElement("div"); title.className = "kc-title";
+    const kicker = document.createElement("div"); kicker.className = "kc-kicker"; kicker.textContent = "☢ DETONATION ☢";
+    const who = document.createElement("div"); who.className = "kc-name"; who.textContent = "NUKE";
+    const by = document.createElement("div"); by.className = "kc-by"; by.textContent = "total annihilation";
+    title.append(kicker, who, by);
+    overlay.append(dflash, barTop, barBottom, title);
+    document.body.append(overlay);
+    requestAnimationFrame(() => overlay.classList.add("kc-on"));
+    // Reveal the warning banner the instant the warhead detonates.
+    const titleTimer = window.setTimeout(() => overlay.classList.add("kc-show-title"), Math.round((SEAL + FALL) * 1000));
+
+    // --- camera + bloom + exposure takeover ---
+    this.nukeActive = true;
+    const bloomBase = this.bloom.strength;
+    const expBase = this.renderer.toneMappingExposure;
+    onAudio("nuke_box");
+
+    let elapsed = 0, lastShot = -1, detonated = false, sealAudioDone = false;
+    const tmpLook = new THREE.Vector3();
+    const from0 = new THREE.Vector3(cxw, skyY, czw), to0 = new THREE.Vector3(cxw, cyw + 0.55, czw);
+
+    // teardown = restore camera/bloom/exposure + remove props/overlay (idempotent, no
+    // onComplete). finish = teardown + fire onComplete exactly once. cancelNuke() runs
+    // teardown alone so a mid-cutscene leave doesn't surface the results screen.
+    let torn = false, finished = false;
+    const teardown = () => {
+      if (torn) return; torn = true;
+      window.clearTimeout(titleTimer);
+      this.camera.position.copy(savedPos);
+      this.camera.lookAt(0, 0, 0);
+      this.bloom.strength = bloomBase;
+      this.renderer.toneMappingExposure = expBase;
+      this.nukeActive = false;
+      this.scene.remove(box); this.disposeGroup(box);
+      this.scene.remove(warhead); warhead.geometry.dispose(); (warhead.material as THREE.Material).dispose();
+      this.scene.remove(trail); (trail.material as THREE.SpriteMaterial).dispose();
+      this.scene.remove(flash); (flash.material as THREE.SpriteMaterial).dispose();
+      this.scene.remove(cloud); for (const sp of puffs) (sp.material as THREE.SpriteMaterial).dispose();
+      this.scene.remove(ring); ring.geometry.dispose(); (ring.material as THREE.Material).dispose();
+      overlay.classList.remove("kc-on");
+      window.setTimeout(() => overlay.remove(), 460);
+      if (this.nukeCleanup === teardown) this.nukeCleanup = null;
+    };
+    const finish = () => { if (finished) return; finished = true; teardown(); onComplete(); };
+    this.nukeCleanup = teardown;
+
+    this.effects.push({
+      update: (dt) => {
+        if (!this.nukeActive) return false; // externally cancelled (teardown ran)
+        elapsed += dt;
+
+        // box panels rise/seal over the SEAL phase (smoothstep)
+        const bkRaw = Math.min(1, elapsed / SEAL);
+        const bk = bkRaw * bkRaw * (3 - 2 * bkRaw);
+        for (const p of panels) p.mesh.position.lerpVectors(new THREE.Vector3(p.to.x, -H, p.to.z), p.to, bk);
+
+        // warhead screams down through the FALL phase, then detonates
+        if (elapsed >= SEAL && elapsed < tDet) {
+          if (!sealAudioDone) { sealAudioDone = true; onAudio("nuke_incoming"); }
+          warhead.visible = true;
+          const k = (elapsed - SEAL) / FALL; const ke = k * k; // accelerate
+          warhead.position.lerpVectors(from0, to0, ke); warhead.rotation.x += dt * 8;
+          trail.position.copy(warhead.position).addScaledVector(UP, 0.9);
+          trail.scale.set(0.5, 1.6 + (1 - k) * 2.0, 0.5);
+          (trail.material as THREE.SpriteMaterial).opacity = 0.5 * Math.min(1, k * 2);
+        } else if (elapsed >= tDet && !detonated) {
+          detonated = true; warhead.visible = false; (trail.material as THREE.SpriteMaterial).opacity = 0;
+          onAudio("nuke_blast", { intensity: 1 });
+        }
+
+        // detonation flash + mushroom cloud + shockwave ring over the BLOOM phase
+        if (elapsed >= tDet) {
+          const d2 = elapsed - tDet;
+          const fk = Math.min(1, d2 / 0.45);
+          (flash.material as THREE.SpriteMaterial).opacity = Math.sin(fk * Math.PI) * 1.0;
+          flash.scale.setScalar(0.1 + fk * 11);
+
+          const gk = Math.min(1, d2 / BLOOM);
+          for (const sp of puffs) {
+            const ud = sp.userData as { ring: boolean; ang: number; r: number; yoff: number };
+            (sp.material as THREE.SpriteMaterial).opacity = Math.sin(Math.min(1, gk * 1.25) * Math.PI) * 0.92;
+            if (ud.ring) { // billowing cap, climbing as it grows
+              const rr = ud.r * gk;
+              sp.position.set(Math.cos(ud.ang) * rr, 4.8 * gk + ud.yoff + Math.sin(ud.ang * 2) * 0.4, Math.sin(ud.ang) * rr);
+              sp.scale.setScalar(1.6 + gk * 2.0);
+            } else { // rising stem
+              sp.position.set(Math.cos(ud.ang) * 0.45, (0.5 + ud.yoff * 4.4) * gk, Math.sin(ud.ang) * 0.45);
+              sp.scale.setScalar(1.0 + gk * 0.9);
+            }
+          }
+          // ground shockwave: a bright ring scouring outward, fading as it widens
+          const rk = Math.min(1, d2 / 1.1);
+          const rs = 0.5 + rk * Math.max(state.width, state.height) * 0.9;
+          ring.scale.set(rs, rs, rs);
+          (ring.material as THREE.MeshBasicMaterial).opacity = 0.85 * (1 - rk);
+        }
+
+        // camera: walk the shot list (smoothstep within each shot) + post-blast shake
+        let acc = 0, idx = 0;
+        for (; idx < shots.length; idx++) { if (elapsed < acc + shots[idx].dur) break; acc += shots[idx].dur; }
+        if (idx >= shots.length) { finish(); return false; }
+        const sh = shots[idx];
+        const local = (elapsed - acc) / sh.dur;
+        const e = local * local * (3 - 2 * local);
+        this.camera.position.lerpVectors(sh.from, sh.to, e);
+        // screen shake: a hard kick at detonation that decays across the bloom
+        const shake = detonated ? 0.42 * Math.max(0, 1 - (elapsed - tDet) / 1.6) : 0;
+        if (shake > 0) {
+          const tt = elapsed * 46;
+          this.camera.position.x += Math.sin(tt) * shake;
+          this.camera.position.y += Math.sin(tt * 1.7 + 1.3) * shake;
+          this.camera.position.z += Math.cos(tt * 1.3) * shake * 0.6;
+        }
+        tmpLook.lerpVectors(sh.lookFrom, sh.lookTo, e);
+        this.camera.lookAt(tmpLook);
+        if (idx !== lastShot) { lastShot = idx; if (idx === 1) onAudio("killcam_whoosh", { i: 0 }); }
+
+        // bloom punches at the flash then eases off; exposure spikes white at detonation
+        // and eases back to base across the RETURN shot so we hand off a fully-lit board.
+        if (detonated) {
+          const fade = Math.max(0, 1 - (elapsed - tDet) / BLOOM);
+          this.bloom.strength = bloomBase + 0.5 * fade * fade;
+          const spike = Math.max(0, 1 - (elapsed - tDet) / 0.5); // bright white flash kick, 1→0
+          const ret = idx === shots.length - 1 ? e : 0;          // smoothstep of the return shot
+          // Mood: smoke sits slightly crushed (0.78×), easing back to full (1.0×) on the
+          // return shot; the flash adds a bright white spike on top at the detonation.
+          const mood = 0.78 + 0.22 * ret;
+          this.renderer.toneMappingExposure = expBase * (mood + 1.8 * spike * spike);
+        }
+        return true;
+      },
+      // normal completion calls finish() itself; dispose is a teardown safety net (an
+      // external cancel must NOT re-fire onComplete).
+      dispose: () => teardown(),
+    });
+  }
+
   /** A small puff of particles at a tile, used when a tile transitions state
    *  (wall rises / trench sinks / lava erupts / hole caves in). `rise` drives the
    *  upward velocity — positive embers/dust float up, negative debris falls in. */
@@ -2180,6 +2875,12 @@ export class View {
   /** Hard-stop any in-flight killcam (used on leave/kick): restores camera + bloom and
    *  tears down the overlay. Safe to call when nothing is running. */
   cancelKillcam(): void { if (this.killcamCleanup) { this.killcamCleanup(); this.killcamCleanup = null; } }
+
+  nukeRunning(): boolean { return this.nukeActive; }
+
+  /** Hard-stop any in-flight nuke cutscene (used on leave/kick/rematch): restores camera
+   *  + bloom + exposure and tears down the set-piece. Safe to call when nothing runs. */
+  cancelNuke(): void { if (this.nukeCleanup) { this.nukeCleanup(); this.nukeCleanup = null; } }
 
   /** Stage a multi-shot cutscene when an enemy's LAST piece is destroyed: a side-above
    *  hero push-in → top-down orbit → extreme close-up that fills the screen, then a smooth

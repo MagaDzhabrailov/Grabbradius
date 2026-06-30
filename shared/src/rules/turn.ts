@@ -1,12 +1,18 @@
 // Turn advancement: pick the next alive player by seat, track rounds, expire
 // per-turn effects, and trigger periodic orb spawns.
 
-import { ORB_SPAWN_EVERY_ROUNDS, TURN_SECONDS } from "../constants";
-import { piecesOf } from "../board";
+import { ORB_SPAWN_EVERY_ROUNDS, TURN_SECONDS, TURRET_RANGE } from "../constants";
+import { destroyPiece, piecesOf } from "../board";
 import { TileKind } from "../types";
 import type { GameState } from "../types";
 import type { GameEvent } from "../protocol";
 import { spawnOrbs } from "./orbs";
+import { areAllies } from "./movement";
+import { checkWin, updateElimination } from "./win";
+
+function chebyshev(ax: number, ay: number, bx: number, by: number): number {
+  return Math.max(Math.abs(ax - bx), Math.abs(ay - by));
+}
 
 export function advanceTurn(state: GameState, now: number, events: GameEvent[]): void {
   const finishing = state.currentPlayerId;
@@ -46,6 +52,18 @@ export function advanceTurn(state: GameState, now: number, events: GameEvent[]):
   state.ply++;
   state.turnDeadline = now + (state.turnSeconds || TURN_SECONDS) * 1000;
 
+  // Start-of-turn per-piece upkeep for the incoming player:
+  //  • Immunity (Counter-UAV) counts down here (not at activation) so the activation
+  //    turn isn't burned and it shields the intervening enemy turns.
+  //  • Dragonball Fusion grants a bonus action per fused piece → "act twice per round".
+  for (const pc of piecesOf(state, next.id)) {
+    if (pc.flags.immuneForTurns > 0) {
+      pc.flags.immuneForTurns--;
+      if (pc.flags.immuneForTurns === 0) events.push({ type: "immunityExpired", pieceId: pc.id, x: pc.x, y: pc.y });
+    }
+    if (pc.flags.doubleTurnPerm) state.bonusMoves++;
+  }
+
   // Kill any pieces standing on lava tiles. Mark the tile so it becomes Scorched
   // (permanent obsidian) when the lava expires rather than reverting to Normal.
   for (const id of Object.keys(state.pieces)) {
@@ -71,7 +89,48 @@ export function advanceTurn(state: GameState, now: number, events: GameEvent[]):
   }
   if (reverted.length) events.push({ type: "tilesChanged", tiles: reverted });
 
+  // Deployed turrets scan + spray, and any time-limited special orbs expire.
+  const turretKilled = tickTurrets(state, events);
+  expireSpecialOrbs(state);
+  if (turretKilled) {
+    updateElimination(state, events);
+    if (checkWin(state, events)) return; // a turret kill can end the match
+  }
+
   events.push({ type: "turnChanged", player: next.id, round: state.round, deadline: state.turnDeadline });
+}
+
+/** Each turret sprays every non-Jump-Proof enemy inside its 5×5 footprint, then
+ *  retires once its lifetime elapses. Returns true if anything was destroyed. */
+function tickTurrets(state: GameState, events: GameEvent[]): boolean {
+  // Retire expired turrets first.
+  for (const id of Object.keys(state.turrets)) {
+    if (state.round > state.turrets[id].expiresRound) delete state.turrets[id];
+  }
+  let killed = false;
+  for (const tid of Object.keys(state.turrets)) {
+    const tr = state.turrets[tid];
+    for (const pid of Object.keys(state.pieces)) {
+      const p = state.pieces[pid];
+      if (!p) continue;
+      if (areAllies(state, p.owner, tr.owner)) continue;          // never hits the owner / allies
+      if (chebyshev(tr.x, tr.y, p.x, p.y) > TURRET_RANGE) continue;
+      if (p.flags.jumpProof) continue;                             // Jump Proof = turret-immune
+      const px = p.x, py = p.y;
+      events.push({ type: "turretFired", turretId: tr.id, fromX: tr.x, fromY: tr.y, x: px, y: py });
+      if (destroyPiece(state, p, "destroy", events)) killed = true; // Fusion lives may soak it
+    }
+  }
+  return killed;
+}
+
+/** Remove time-limited special orbs (e.g. the Nuke orb) that weren't collected in time.
+ *  The client reconciles `orbs` from state, so no explicit event is needed. */
+function expireSpecialOrbs(state: GameState): void {
+  for (const id of Object.keys(state.orbs)) {
+    const o = state.orbs[id];
+    if (o.expiresRound !== undefined && state.round >= o.expiresRound) delete state.orbs[id];
+  }
 }
 
 function onRoundStart(state: GameState, events: GameEvent[]): void {

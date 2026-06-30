@@ -30,6 +30,7 @@ export interface FriendRow {
   color: string | null;
   games: number;
   wins: number;
+  alphaTester: boolean;
 }
 
 /** Row shape returned by SELECT * FROM profiles (snake_case columns). */
@@ -52,6 +53,7 @@ interface ProfileRow {
   current_streak: number;
   best_streak: number;
   recent: string;
+  alpha_tester: number;
 }
 
 function newId(): string {
@@ -91,7 +93,8 @@ export class ProfileStore {
         playtime_ms      INTEGER NOT NULL DEFAULT 0,
         current_streak   INTEGER NOT NULL DEFAULT 0,
         best_streak      INTEGER NOT NULL DEFAULT 0,
-        recent           TEXT NOT NULL DEFAULT ''
+        recent           TEXT NOT NULL DEFAULT '',
+        alpha_tester     INTEGER NOT NULL DEFAULT 0
       )
     `);
     this.db.exec(`
@@ -116,8 +119,18 @@ export class ProfileStore {
       ["current_streak", "ALTER TABLE profiles ADD COLUMN current_streak INTEGER NOT NULL DEFAULT 0"],
       ["best_streak", "ALTER TABLE profiles ADD COLUMN best_streak INTEGER NOT NULL DEFAULT 0"],
       ["recent", "ALTER TABLE profiles ADD COLUMN recent TEXT NOT NULL DEFAULT ''"],
+      ["alpha_tester", "ALTER TABLE profiles ADD COLUMN alpha_tester INTEGER NOT NULL DEFAULT 0"],
     ];
     for (const [col, sql] of add) if (!have.has(col)) this.db.exec(sql);
+
+    // One-time Alpha Tester backfill: the FIRST time the alpha_tester column is
+    // introduced on an existing DB, flag every profile already saved as an alpha
+    // tester. New profiles (column default 0) created after launch won't get it, so
+    // this is a permanent reward for the pre-launch crowd. Runs once because after
+    // the ALTER the column exists on the next boot and this branch is skipped.
+    if (!have.has("alpha_tester")) {
+      this.db.exec("UPDATE profiles SET alpha_tester = 1");
+    }
   }
 
   // --- identity -----------------------------------------------------------
@@ -237,14 +250,18 @@ export class ProfileStore {
 
   /** Friend roster with light stats (online status is added by the caller). */
   friendInfos(selfId: string): FriendRow[] {
-    return this.db
+    const rows = this.db
       .prepare(
-        `SELECT p.id, p.name, p.color, p.games, p.wins
+        `SELECT p.id, p.name, p.color, p.games, p.wins, p.alpha_tester
            FROM friends f JOIN profiles p ON p.id = f.friend_id
           WHERE f.profile_id = ?
           ORDER BY p.name COLLATE NOCASE`,
       )
-      .all(selfId) as unknown as FriendRow[];
+      .all(selfId) as unknown as (Omit<FriendRow, "alphaTester"> & { alpha_tester: number })[];
+    return rows.map((r) => ({
+      id: r.id, name: r.name, color: r.color, games: r.games, wins: r.wins,
+      alphaTester: r.alpha_tester === 1,
+    }));
   }
 
   close(): void {
@@ -264,6 +281,7 @@ export class ProfileStore {
       color: row.color,
       title: row.title,
       createdAt: row.created_at,
+      alphaTester: row.alpha_tester === 1,
       stats: statsOf(row),
     };
   }

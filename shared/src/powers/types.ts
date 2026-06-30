@@ -43,6 +43,14 @@ export const PowerId = {
   Learn: "learn", // split
   Pilfer: "pilfer", // split
   Beneficiary: "beneficiary",
+  // New standard orbs (Phase 3)
+  Turret: "turret",
+  Immunity: "immunity",
+  Nuke: "nuke",       // special orb only (not in the random roll pool)
+  Gambit: "gambit",   // special orb only
+  // Gambit ultra-rares (Phase 4) — obtained only via the Gambit choice menu
+  KingCrimson: "king_crimson",
+  Fusion: "fusion",
 } as const;
 
 export type PowerId = string;
@@ -69,7 +77,20 @@ export interface PowerTarget {
   delta?: 1 | -1;
   orientation?: Orientation;
   pieceId?: string;
+  /** Gambit: the reward the player picked from the choice menu (a PowerId), e.g.
+   *  "jump_proof", "king_crimson", "fusion". The sacrificed/fused piece is `pieceId`. */
+  choice?: string;
 }
+
+/** Gambit reward menu — four permanent upgrades plus the two ultra-rares. */
+export const GAMBIT_CHOICES = [
+  "diagonal_move",
+  "climb_tile",
+  "jump_proof",
+  "grow_quadradius",
+  "king_crimson",
+  "fusion",
+] as const;
 
 /** A single carried power on a piece's inventory. */
 export interface PowerInstance {
@@ -92,4 +113,7 @@ export interface PowerDef {
   signed?: boolean;
   /** A split power's fixed orientation (so the panel can preview its area). */
   bakedOrientation?: Orientation;
+  /** False = never appears in the random orb roll (granted only by a special orb or
+   *  the Gambit menu). Defaults to true. */
+  spawnable?: boolean;
 }

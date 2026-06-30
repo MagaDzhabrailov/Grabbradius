@@ -109,6 +109,7 @@ export class LobbyUI {
     b.avatarSlot.append(avatar(name, color, 40));
     b.nameEl.textContent = name;
     clear(b.metaEl);
+    if (p?.alphaTester) b.metaEl.append(h("span", { class: "alpha-badge", title: "Alpha Tester — thanks for playtesting before launch" }, ["α Alpha Tester"]));
     b.metaEl.append(h("span", {}, [`Lv ${prog.level} · ${prog.rank}`]));
     if (stats.games > 0) {
       const wr = Math.round((stats.wins / stats.games) * 100);
@@ -275,10 +276,12 @@ export class LobbyUI {
     const map = MAP_BY_ID[lobby.mapId] ?? MAP_BY_ID[DEFAULT_MAP_ID];
     const board = resolveBoard(lobby.mapId, lobby.playerCount);
 
-    // Room code with a one-tap copy-invite control.
-    const copyBtn = h("button", { class: "copybtn", title: "Copy invite link" }, ["Copy"]);
+    // Room code with a one-tap copy-invite control. Copies the full connection
+    // string — [IP/host]:[port]/[room code] — so a friend can paste it straight in.
+    const copyBtn = h("button", { class: "copybtn", title: "Copy connection string" }, ["Copy"]);
     copyBtn.addEventListener("click", () => {
-      const url = `${location.origin}/#${lobby.code}`;
+      const port = location.port || (location.protocol === "https:" ? "443" : "80");
+      const url = `${location.hostname}:${port}/${lobby.code}`;
       void navigator.clipboard?.writeText(url).then(
         () => { copyBtn.textContent = "Copied!"; copyBtn.classList.add("done"); setTimeout(() => { copyBtn.textContent = "Copy"; copyBtn.classList.remove("done"); }, 1400); },
         () => { copyBtn.textContent = "Failed"; setTimeout(() => (copyBtn.textContent = "Copy"), 1400); },

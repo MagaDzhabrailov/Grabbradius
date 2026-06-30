@@ -2,13 +2,13 @@
 // applies one player action, returning the events it produced. The server is the
 // only caller that mutates real state with this.
 
-import { PLAYER_COLORS, TEAMS_BOARD, TURN_SECONDS, clampTurnSeconds } from "./constants";
+import { KING_CRIMSON_COOLDOWN_PLIES, PLAYER_COLORS, TEAMS_BOARD, TURN_SECONDS, clampTurnSeconds } from "./constants";
 import { resolveBoard } from "./maps";
-import { createTiles, orbAt, pieceAt, piecesOf, placeStartingPieces, placeTeamStartingPieces } from "./board";
+import { createTiles, destroyPiece, orbAt, pieceAt, piecesOf, placeStartingPieces, placeTeamStartingPieces } from "./board";
 import { GamePhase } from "./types";
 import type { GameState } from "./types";
 import { makeRng } from "./rng";
-import { isLegalMove, legalMoves } from "./rules/movement";
+import { areAllies, isLegalMove, legalMoves } from "./rules/movement";
 import { advanceTurn } from "./rules/turn";
 import { checkWin, rebuildTurnOrder, updateElimination } from "./rules/win";
 import { pickupOrb, spawnOrbs } from "./rules/orbs";
@@ -41,6 +41,7 @@ export function createGame(seed: number, seeds: PlayerSeed[], mapId?: string, pl
     tiles: createTiles(board.width, board.height),
     pieces: {},
     orbs: {},
+    turrets: {},
     players: seeds.map((s, i) => ({
       id: s.id,
       name: s.name,
@@ -64,6 +65,7 @@ export function createGame(seed: number, seeds: PlayerSeed[], mapId?: string, pl
     rng: makeRng(seed),
     nextPieceId: 0,
     nextOrbId: 0,
+    nextTurretId: 0,
     nextLogId: 1,
     log: [],
   };
@@ -139,33 +141,46 @@ function doMove(
   const fromX = piece.x;
   const fromY = piece.y;
   const target = pieceAt(state, intent.x, intent.y);
-  if (target) {
-    delete state.pieces[target.id];
-    events.push({ type: "captured", pieceId: target.id, x: intent.x, y: intent.y, cause: "capture" });
-  }
-  piece.x = intent.x;
-  piece.y = intent.y;
-  events.push({ type: "moved", pieceId: piece.id, fromX, fromY, toX: intent.x, toY: intent.y });
-  pushLog(state, "move", `${playerName(state, playerId)} moved`, playerId);
+  let moved = true; // did the attacker actually relocate? (false on KC rewind / Fusion repel)
 
-  // Entering a lava tile is instant death; mark it so it becomes Scorched when lava expires.
-  const destTile = state.tiles[intent.y * state.width + intent.x];
-  if (destTile.kind === TileKind.Lava && !destTile.scorchOnExpire && state.pieces[piece.id]) {
-    delete state.pieces[piece.id];
-    events.push({ type: "captured", pieceId: piece.id, x: intent.x, y: intent.y, cause: "lava" });
-    destTile.scorchOnExpire = true;
-    events.push({ type: "tilesChanged", tiles: [{ x: intent.x, y: intent.y }] });
+  if (target && target.flags.kingCrimson && !areAllies(state, target.owner, playerId) && state.ply >= target.flags.kcReadyPly) {
+    // King Crimson (Time Skip): cancel the capture, rewind the attacker to where it
+    // started (it never moves), and consume their whole turn. 10-turn cooldown.
+    target.flags.kcReadyPly = state.ply + KING_CRIMSON_COOLDOWN_PLIES;
+    events.push({ type: "kingCrimsonTriggered", pieceId: target.id, x: target.x, y: target.y, attackerId: piece.id, fromX, fromY });
+    pushLog(state, "power", `${playerName(state, target.owner)}'s King Crimson erased an attack`, target.owner);
+    moved = false;
+  } else if (target && !destroyPiece(state, target, "capture", events)) {
+    // The target soaked the capture on a Dragonball Fusion extra life — attacker repelled.
+    pushLog(state, "capture", `${playerName(state, target.owner)}'s fused piece survived a hit`, target.owner);
+    moved = false;
   } else {
-    const orb = orbAt(state, intent.x, intent.y);
-    if (orb) pickupOrb(state, piece, orb, events);
+    // Normal move (the captured piece, if any, was already removed by destroyPiece above).
+    piece.x = intent.x;
+    piece.y = intent.y;
+    events.push({ type: "moved", pieceId: piece.id, fromX, fromY, toX: intent.x, toY: intent.y });
+    pushLog(state, "move", `${playerName(state, playerId)} moved`, playerId);
+
+    // Entering a lava tile is instant death; mark it so it becomes Scorched when lava expires.
+    const destTile = state.tiles[intent.y * state.width + intent.x];
+    if (destTile.kind === TileKind.Lava && !destTile.scorchOnExpire && state.pieces[piece.id]) {
+      if (destroyPiece(state, piece, "lava", events)) {
+        destTile.scorchOnExpire = true;
+        events.push({ type: "tilesChanged", tiles: [{ x: intent.x, y: intent.y }] });
+      }
+    } else {
+      const orb = orbAt(state, intent.x, intent.y);
+      if (orb) pickupOrb(state, piece, orb, events);
+    }
   }
 
   state.movedThisTurn = true;
   updateElimination(state, events);
   if (checkWin(state, events)) return { events };
 
-  // Double Turn: spend a queued bonus action instead of ending the turn.
-  if (state.bonusMoves > 0) {
+  // Double Turn: spend a queued bonus action instead of ending the turn — but a
+  // King-Crimson rewind / Fusion repel consumes the turn outright (no bonus carry).
+  if (state.bonusMoves > 0 && moved) {
     state.bonusMoves--;
     state.movedThisTurn = false;
     return { events };

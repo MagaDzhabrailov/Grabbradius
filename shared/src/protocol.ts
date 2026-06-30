@@ -1,7 +1,7 @@
 // Wire contracts between client and server, plus the redacted client-facing view
 // of game state (the bluff layer is enforced by what the server puts in here).
 
-import type { GamePhase, LogEntry, Orb, PieceFlags, Tile } from "./types";
+import type { GamePhase, LogEntry, Orb, PieceFlags, Tile, Turret } from "./types";
 import type { PowerId, PowerInstance, PowerTarget } from "./powers/types";
 
 // ---------------------------------------------------------------------------
@@ -27,7 +27,20 @@ export type GameEvent =
   | { type: "orbsSpawned"; positions: { x: number; y: number }[] }
   | { type: "powerActivated"; pieceId: string; power: PowerId; player: string }
   | { type: "tilesChanged"; tiles: { x: number; y: number }[] }
+  | { type: "upgradeStripped"; pieceId: string; x: number; y: number; upgrade: "jumpProof" } // a permanent upgrade was destroyed but the piece survives (Sniper Sight vs Jump Proof)
   | { type: "pieceSpawned"; pieceId: string; x: number; y: number }
+  // --- Turret orb ---
+  | { type: "turretDeployed"; turretId: string; x: number; y: number; owner: string }
+  | { type: "turretFired"; turretId: string; fromX: number; fromY: number; x: number; y: number }
+  // --- Immunity orb (Counter-UAV) ---
+  | { type: "immunityActivated"; pieceId: string; x: number; y: number }
+  | { type: "immunityBlocked"; pieceId: string; x: number; y: number }   // drone intercepts an attack, sacrifices itself
+  | { type: "immunityExpired"; pieceId: string; x: number; y: number }   // drone powers down & breaks off
+  // --- Nuke orb ---
+  | { type: "nukeDetonated"; savedPieceId: string; x: number; y: number; player: string } // board wiped; only savedPiece survives
+  // --- Gambit ultra-rares ---
+  | { type: "kingCrimsonTriggered"; pieceId: string; x: number; y: number; attackerId: string; fromX: number; fromY: number } // attacker cancelled & rewound
+  | { type: "fusionPerformed"; pieceId: string; x: number; y: number; fromX: number; fromY: number } // two pieces merged into one at (x,y), the other came from (fromX,fromY)
   | { type: "playerEliminated"; player: string }
   | { type: "turnChanged"; player: string; round: number; deadline: number | null }
   | { type: "gameOver"; winner: string | null; winningTeam?: number | null };
@@ -68,6 +81,10 @@ export interface ClientPiece {
   cueClimb?: boolean;
   cueGrow?: number;
   cueDiagonal?: boolean;
+  cueImmune?: boolean;        // Immunity active → orbiting Counter-UAV drone
+  cueKingCrimson?: boolean;   // King Crimson → pink/red checkerboard skin
+  cueFused?: boolean;         // Dragonball Fusion → glowing fused champion
+  cueLives?: number;          // extra lives remaining (Fusion)
   bugged?: string[]; // spy ids — render a star in each spy's color
   // Present only on the recipient's own pieces (or enemy pieces you've bugged):
   powers?: PowerInstance[];
@@ -97,6 +114,7 @@ export interface ClientGameState {
   tiles: Tile[];
   pieces: ClientPiece[];
   orbs: Orb[];
+  turrets: Turret[];
   players: ClientPlayer[];
   currentPlayerId: string;
   round: number;
@@ -141,6 +159,7 @@ export interface PublicProfile {
   color: string | null;   // chosen piece colour (null until they pick one)
   title: string | null;   // equipped achievement id shown as a flair (null = none)
   createdAt: number;
+  alphaTester: boolean;    // pre-launch playtester — earns a persistent Alpha Tester badge
   stats: ProfileStats;
 }
 
@@ -152,6 +171,7 @@ export interface FriendInfo {
   online: boolean;
   games: number;
   wins: number;
+  alphaTester: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +227,7 @@ export type ClientMessage =
   | { type: "debugClearPieces"; owner?: string }               // wipe all pieces (or just one owner's)
   | { type: "debugResetBoard" }                                // re-seed a fresh sandbox board
   | { type: "leaveRoom" }
+  | { type: "boardPing"; x: number; y: number } // purely-visual tile ping (no game-state effect)
   | { type: "ping" };
 
 export type ServerMessage =
@@ -224,4 +245,5 @@ export type ServerMessage =
   | { type: "profileError"; message: string } // auth failed (e.g. DB reset) — client re-creates
   | { type: "friends"; friends: FriendInfo[] } // your roster (sent on auth + after changes + presence)
   | { type: "kicked" } // you were removed from the room by the host
+  | { type: "boardPing"; x: number; y: number; color: string; player: string } // a room member pinged a tile
   | { type: "pong" };

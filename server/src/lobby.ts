@@ -125,6 +125,8 @@ export class Hub {
         return this.withRoom(ctx, (room) => room.resetSandbox());
       case "leaveRoom":
         return this.leaveRoom(ws, ctx);
+      case "boardPing":
+        return this.withRoom(ctx, (room) => room.boardPing(ctx.playerId!, msg.x, msg.y));
       case "ping":
         return send(ws, { type: "pong" });
       default:

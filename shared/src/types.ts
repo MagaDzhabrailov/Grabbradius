@@ -32,10 +32,20 @@ export interface PieceFlags {
   growLevel: number; // Grow Quadradius stacks (0..MAX_GROW)
   disabledForTurns: number; // EMP Shock: unusable on the owner's next N turns
   bugged: string[]; // Spyware: player ids who can see this piece's inventory
+  immuneForTurns: number; // Immunity (Counter-UAV): ignores offensive abilities for the owner's next N turns; one block consumes it
+  // --- Gambit ultra-rares (permanent) ---
+  kingCrimson: boolean; // King Crimson: cancels & rewinds an attacker (10-turn cooldown)
+  kcReadyPly: number;   // ply at/after which King Crimson can trigger again
+  doubleTurnPerm: boolean; // Dragonball Fusion: this piece acts twice per round
+  lives: number;        // extra lives (Fusion grants 2); a lethal hit spends one instead of dying
 }
 
 export function defaultFlags(): PieceFlags {
-  return { diagonal: false, climb: false, jumpProof: false, growLevel: 0, disabledForTurns: 0, bugged: [] };
+  return {
+    diagonal: false, climb: false, jumpProof: false, growLevel: 0,
+    disabledForTurns: 0, bugged: [], immuneForTurns: 0,
+    kingCrimson: false, kcReadyPly: 0, doubleTurnPerm: false, lives: 0,
+  };
 }
 
 export interface Piece {
@@ -57,11 +67,27 @@ export interface Player {
   connected: boolean;
 }
 
+/** Special orb kinds. A plain power orb (kind omitted) hides its power until pickup;
+ *  "nuke"/"gambit" orbs are pre-determined, visible on the board, and time-limited. */
+export type OrbKind = "nuke" | "gambit";
+
 export interface Orb {
   id: string;
   x: number;
   y: number;
-  // The granted power is decided at pickup (kept out of state so it can't leak).
+  // The granted power is decided at pickup (kept out of state so it can't leak)…
+  kind?: OrbKind;        // …unless this is a special, publicly-visible orb.
+  expiresRound?: number; // special orbs vanish if uncollected by this round.
+}
+
+/** A deployed Turret (from the Turret orb): scans a 5×5 area each turn and sprays
+ *  any non-Jump-Proof enemy that enters it. Lives for a fixed number of rounds. */
+export interface Turret {
+  id: string;
+  owner: string;     // PlayerId
+  x: number;
+  y: number;
+  expiresRound: number; // removed once state.round passes this
 }
 
 export enum GamePhase {
@@ -86,6 +112,7 @@ export interface GameState {
   tiles: Tile[]; // row-major, index = y * width + x
   pieces: Record<string, Piece>;
   orbs: Record<string, Orb>;
+  turrets: Record<string, Turret>; // deployed Turret orbs (scan + spray each turn)
   players: Player[]; // seat order
   turnOrder: string[]; // alive players in seat order
   currentPlayerId: string;
@@ -101,6 +128,7 @@ export interface GameState {
   rng: RngState;
   nextPieceId: number;
   nextOrbId: number;
+  nextTurretId: number;
   nextLogId: number;
   log: LogEntry[];
   sandbox?: boolean; // dev/sandbox match: win/elimination never ends it (see checkWin)

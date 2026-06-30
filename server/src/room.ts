@@ -429,6 +429,21 @@ export class Room {
     this.syncClock();
   }
 
+  /** Relay a purely-visual tile ping to every member, tagged with the sender's seat
+   *  colour. No game-state effect — it's a communication marker only. Rate-limiting
+   *  lives on the client (cooldown after a rapid burst); the server just validates
+   *  the player + bounds and fans it out. */
+  boardPing(playerId: string, x: number, y: number): void {
+    if (!this.game || this.game.phase !== GamePhase.Playing) return;
+    if (!this.members.has(playerId)) return;
+    if (!Number.isInteger(x) || !Number.isInteger(y)) return;
+    if (x < 0 || y < 0 || x >= this.game.width || y >= this.game.height) return;
+    const color = this.memberColor(playerId);
+    for (const m of this.members.values()) {
+      if (m.connected) send(m.ws, { type: "boardPing", x, y, color, player: playerId });
+    }
+  }
+
   /** A player's color (for chat styling) — the in-game seat colour, falling back to lobby. */
   private memberColor(id: string): string {
     return this.game?.players.find((p) => p.id === id)?.color ?? this.members.get(id)?.color ?? "#cfd8e3";

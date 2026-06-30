@@ -2,17 +2,20 @@
 // MVP powers. Permanent powers are applied on pickup (applyPickup); consumables
 // run through POWER_RESOLVERS on activation.
 
-import { ELEV_MAX, ELEV_MIN, LAVA_TURNS, MAX_GROW, RARITY_WEIGHTS } from "../constants";
-import { inBounds, orbAt, pieceAt, tileAt } from "../board";
+import {
+  ELEV_MAX, ELEV_MIN, FUSION_LIVES, IMMUNITY_TURNS, KING_CRIMSON_COOLDOWN_PLIES,
+  LAVA_TURNS, MAX_GROW, POWER_SPAWN_WEIGHTS, RARITY_WEIGHTS, TURRET_ROUNDS,
+} from "../constants";
+import { destroyPiece, inBounds, orbAt, pieceAt, tileAt } from "../board";
 import { TileKind, defaultFlags } from "../types";
 import type { GameState, Piece } from "../types";
 import { randInt, shuffle, weightedPick } from "../rng";
 import type { RngState } from "../rng";
-import { clampElevation } from "../util";
+import { clampElevation, playerName, pushLog } from "../util";
 import type { GameEvent } from "../protocol";
 import { areAllies } from "../rules/movement";
 import { rcrTiles } from "./aoe";
-import { PowerId } from "./types";
+import { GAMBIT_CHOICES, PowerId } from "./types";
 import type { Orientation, PowerDef, PowerTarget, Rarity } from "./types";
 
 type KillCause = "destroy" | "acid" | "lava" | "bomb";
@@ -31,8 +34,19 @@ export type PowerResolver = (ctx: PowerContext) => string | null;
 // --- shared effect helpers -------------------------------------------------
 
 function killPiece(state: GameState, p: Piece, cause: KillCause, events: GameEvent[]): void {
-  delete state.pieces[p.id];
-  events.push({ type: "captured", pieceId: p.id, x: p.x, y: p.y, cause });
+  destroyPiece(state, p, cause, events); // routes through Fusion's extra-lives chokepoint
+}
+
+/** If `p` is shielded by Immunity (Counter-UAV), consume the immunity, emit the
+ *  drone-intercept event, and return true (the caller skips harming it). One offensive
+ *  ability is absorbed per activation; the immunity then ends. */
+function blockedByImmunity(p: Piece, events: GameEvent[]): boolean {
+  if (p.flags.immuneForTurns > 0) {
+    p.flags.immuneForTurns = 0;
+    events.push({ type: "immunityBlocked", pieceId: p.id, x: p.x, y: p.y });
+    return true;
+  }
+  return false;
 }
 
 function chebyshev(ax: number, ay: number, bx: number, by: number): number {
@@ -58,6 +72,10 @@ function stripPowers(p: Piece): void {
   p.flags.climb = false;
   p.flags.jumpProof = false;
   p.flags.growLevel = 0;
+  // Permanent Gambit perks are stripped too (Pilfer/Beneficiary strip the donor).
+  p.flags.kingCrimson = false;
+  p.flags.doubleTurnPerm = false;
+  p.flags.lives = 0;
 }
 
 // --- resolvers (MVP) -------------------------------------------------------
@@ -124,6 +142,7 @@ const acidicBlast: PowerResolver = ({ state, piece, target, events }) => {
     const p = state.pieces[id];
     if (!p || p.owner === piece.owner) continue;
     if (set.has(p.x + "," + p.y)) {
+      if (blockedByImmunity(p, events)) continue; // Counter-UAV drone soaks the acid
       const tx = p.x;
       const ty = p.y;
       killPiece(state, p, "acid", events);
@@ -135,7 +154,7 @@ const acidicBlast: PowerResolver = ({ state, piece, target, events }) => {
   return null;
 };
 
-const empShock: PowerResolver = ({ state, piece, target }) => {
+const empShock: PowerResolver = ({ state, piece, target, events }) => {
   const { orientation } = target;
   if (!orientation) return "Pick row, column, or radial";
   const set = tileKeySet(state, piece, orientation);
@@ -144,7 +163,10 @@ const empShock: PowerResolver = ({ state, piece, target }) => {
   for (const id of Object.keys(state.pieces)) {
     const p = state.pieces[id];
     if (!p || p.owner === piece.owner) continue;
-    if (set.has(p.x + "," + p.y)) p.flags.disabledForTurns = Math.max(p.flags.disabledForTurns, 2);
+    if (set.has(p.x + "," + p.y)) {
+      if (blockedByImmunity(p, events)) continue; // drone intercepts the EMP pulse
+      p.flags.disabledForTurns = Math.max(p.flags.disabledForTurns, 2);
+    }
   }
   return null;
 };
@@ -275,7 +297,10 @@ const kamikaze: PowerResolver = ({ state, piece, target, events }) => {
   for (const id of Object.keys(state.pieces)) {
     const p = state.pieces[id];
     if (!p) continue;
-    if (set.has(p.x + "," + p.y)) killPiece(state, p, "destroy", events); // allies + activator included
+    if (set.has(p.x + "," + p.y)) {
+      if (blockedByImmunity(p, events)) continue; // an immune piece's drone saves it from the blast
+      killPiece(state, p, "destroy", events); // allies + activator included
+    }
   }
   return null;
 };
@@ -317,7 +342,7 @@ const clusterBomb: PowerResolver = ({ state, events }) => {
   for (let i = 0; i < 3 && i < tiles.length; i++) {
     const c = tiles[i];
     const occ = pieceAt(state, c.x, c.y);
-    if (occ) killPiece(state, occ, "bomb", events);
+    if (occ && !blockedByImmunity(occ, events)) killPiece(state, occ, "bomb", events);
     const t = tileAt(state, c.x, c.y);
     if (t.kind !== TileKind.Hole) t.elevation = clampElevation(t.elevation - 1);
     changed.push(c);
@@ -337,6 +362,16 @@ const sniperSight: PowerResolver = ({ state, piece, target, events }) => {
   const ortho2 = (dx === 2 && dy === 0) || (dy === 2 && dx === 0);
   const diag2 = dx === 2 && dy === 2;
   if (!ortho2 && !diag2) return "Target must be exactly 2 tiles away (straight or diagonal)";
+  if (blockedByImmunity(tgt, events)) return null; // Counter-UAV drone intercepts the shot
+  // Balance (post-alpha): a Jump-Proof piece isn't destroyed outright. The shot
+  // shatters only the Jump Proof upgrade — the piece survives, now capturable.
+  if (tgt.flags.jumpProof) {
+    tgt.flags.jumpProof = false;
+    tgt.powers = tgt.powers.filter((p) => p.id !== PowerId.JumpProof);
+    events.push({ type: "upgradeStripped", pieceId: tgt.id, x: tgt.x, y: tgt.y, upgrade: "jumpProof" });
+    pushLog(state, "power", `${playerName(state, piece.owner)}'s Sniper Sight shattered a Jump Proof shield`, piece.owner);
+    return null;
+  }
   killPiece(state, tgt, "destroy", events);
   return null;
 };
@@ -350,6 +385,7 @@ const shadowStep: PowerResolver = ({ state, piece, target, events }) => {
   if (!tgt) return "No such piece";
   if (tgt.owner === piece.owner) return "Must target an enemy";
   if (chebyshev(piece.x, piece.y, tgt.x, tgt.y) > 3) return "Target must be within 3 tiles";
+  if (blockedByImmunity(tgt, events)) return null; // drone repels the shadow-swap
   swapPositions(piece, tgt, events);
   return null;
 };
@@ -373,7 +409,9 @@ const scramble: PowerResolver = ({ state, piece, target, events }) => {
   const inRange: Piece[] = [];
   for (const id of Object.keys(state.pieces)) {
     const p = state.pieces[id];
-    if (set.has(p.x + "," + p.y)) inRange.push(p);
+    if (!set.has(p.x + "," + p.y)) continue;
+    if (!areAllies(state, p.owner, piece.owner) && blockedByImmunity(p, events)) continue; // immune enemies stay put
+    inRange.push(p);
   }
   const dests = tiles.slice();
   shuffle(state.rng, dests);
@@ -393,6 +431,7 @@ const vortex: PowerResolver = ({ state, piece, events }) => {
   for (const id of Object.keys(state.pieces)) {
     const p = state.pieces[id];
     if (p.id === piece.id) continue;
+    if (!areAllies(state, p.owner, piece.owner) && blockedByImmunity(p, events)) continue; // immune enemies resist the pull
     const dist = chebyshev(piece.x, piece.y, p.x, p.y);
     if (dist < 1 || dist > 2) continue;
     const nx = p.x + Math.sign(piece.x - p.x);
@@ -455,7 +494,7 @@ const orbicRehash: PowerResolver = ({ state }) => {
   return null; // gamestate respawns a fresh set after this resolves
 };
 
-const recruit: PowerResolver = ({ state, piece, target }) => {
+const recruit: PowerResolver = ({ state, piece, target, events }) => {
   const { orientation } = target;
   if (!orientation) return "Pick row, column, or radial";
   const set = tileKeySet(state, piece, orientation);
@@ -465,6 +504,7 @@ const recruit: PowerResolver = ({ state, piece, target }) => {
     const p = state.pieces[id];
     if (!p || p.owner === piece.owner) continue;
     if (set.has(p.x + "," + p.y)) {
+      if (blockedByImmunity(p, events)) continue; // drone blocks the conversion
       p.owner = piece.owner;
       p.flags.bugged = [];
     }
@@ -490,7 +530,7 @@ const learn: PowerResolver = ({ state, piece, target }) => {
   return null;
 };
 
-const pilfer: PowerResolver = ({ state, piece, target }) => {
+const pilfer: PowerResolver = ({ state, piece, target, events }) => {
   const { orientation } = target;
   if (!orientation) return "Pick row, column, or radial";
   const set = tileKeySet(state, piece, orientation);
@@ -501,6 +541,7 @@ const pilfer: PowerResolver = ({ state, piece, target }) => {
     const p = state.pieces[id];
     if (!p || areAllies(state, p.owner, piece.owner)) continue;
     if (set.has(p.x + "," + p.y)) {
+      if (blockedByImmunity(p, events)) continue; // drone guards the inventory from theft
       for (const inst of [...p.powers]) applyPickup(piece, inst.id);
       stripPowers(p);
     }
@@ -522,6 +563,112 @@ const beneficiary: PowerResolver = ({ state, piece }) => {
 
 const doubleTurn: PowerResolver = ({ state }) => {
   state.bonusMoves += 1;
+  return null;
+};
+
+// --- new standard orbs (Phase 3) -------------------------------------------
+
+function turretAt(state: GameState, x: number, y: number) {
+  for (const id in state.turrets) {
+    const t = state.turrets[id];
+    if (t.x === x && t.y === y) return t;
+  }
+  return undefined;
+}
+
+const immunity: PowerResolver = ({ piece, events }) => {
+  // Held → activate any time. Grants a Counter-UAV escort for the next couple of
+  // turns; the first offensive ability it faces is intercepted (drone sacrificed).
+  piece.flags.immuneForTurns = IMMUNITY_TURNS;
+  events.push({ type: "immunityActivated", pieceId: piece.id, x: piece.x, y: piece.y });
+  return null;
+};
+
+const turret: PowerResolver = ({ state, piece, target, events }) => {
+  const { x, y } = target;
+  if (x === undefined || y === undefined) return "Pick an adjacent tile";
+  if (!inBounds(state, x, y)) return "Out of bounds";
+  if (chebyshev(piece.x, piece.y, x, y) !== 1) return "Tile must be adjacent";
+  if (tileAt(state, x, y).kind !== TileKind.Normal) return "Can't deploy there";
+  if (pieceAt(state, x, y)) return "That tile is occupied";
+  if (orbAt(state, x, y)) return "That tile has an orb";
+  if (turretAt(state, x, y)) return "A turret is already there";
+  const id = "t" + state.nextTurretId++;
+  state.turrets[id] = { id, owner: piece.owner, x, y, expiresRound: state.round + TURRET_ROUNDS };
+  events.push({ type: "turretDeployed", turretId: id, x, y, owner: piece.owner });
+  return null;
+};
+
+const nuke: PowerResolver = ({ state, piece, target, events }) => {
+  const id = target.pieceId;
+  if (!id) return "Pick one of your pieces to shield";
+  const saved = state.pieces[id];
+  if (!saved) return "No such piece";
+  if (saved.owner !== piece.owner) return "Shield one of YOUR pieces";
+
+  // Wipe EVERY other piece unconditionally (lives don't survive a nuke).
+  for (const pid of Object.keys(state.pieces)) {
+    const p = state.pieces[pid];
+    if (!p || p.id === saved.id) continue;
+    delete state.pieces[pid];
+    events.push({ type: "captured", pieceId: pid, x: p.x, y: p.y, cause: "destroy" });
+  }
+  // Scorch the whole board except the shielded piece's tile (kept standable); clear
+  // every orb and turret.
+  const changed: { x: number; y: number }[] = [];
+  for (const t of state.tiles) {
+    if (t.x === saved.x && t.y === saved.y) {
+      if (t.kind !== TileKind.Normal || t.elevation !== 0) {
+        t.kind = TileKind.Normal; t.elevation = 0; t.expiresPly = undefined; t.scorchOnExpire = undefined;
+        changed.push({ x: t.x, y: t.y });
+      }
+      continue;
+    }
+    if (t.kind !== TileKind.Scorched) {
+      t.kind = TileKind.Scorched; t.elevation = 0; t.expiresPly = undefined; t.scorchOnExpire = undefined;
+      changed.push({ x: t.x, y: t.y });
+    }
+  }
+  for (const oid of Object.keys(state.orbs)) delete state.orbs[oid];
+  for (const tid of Object.keys(state.turrets)) delete state.turrets[tid];
+  if (changed.length) events.push({ type: "tilesChanged", tiles: changed });
+  events.push({ type: "nukeDetonated", savedPieceId: saved.id, x: saved.x, y: saved.y, player: piece.owner });
+  // doActivate then runs updateElimination + checkWin → only the shielded owner remains.
+  return null;
+};
+
+// --- Gambit (sacrifice → choose a reward) ----------------------------------
+const gambit: PowerResolver = ({ state, piece, target, events }) => {
+  const choice = target.choice;
+  if (!choice || !(GAMBIT_CHOICES as readonly string[]).includes(choice)) return "Choose a Gambit reward";
+  const sacId = target.pieceId;
+  if (!sacId) return "Pick one of your pieces to sacrifice";
+  const sac = state.pieces[sacId];
+  if (!sac) return "No such piece";
+  if (sac.owner !== piece.owner) return "Sacrifice one of YOUR pieces";
+  if (sac.id === piece.id) return "Pick a different piece to sacrifice";
+
+  const fromX = sac.x, fromY = sac.y;
+
+  if (choice === PowerId.Fusion) {
+    // Dragonball Fusion: merge the partner INTO the carrier — a double-turn, 2-life champ.
+    delete state.pieces[sac.id];
+    piece.flags.doubleTurnPerm = true;
+    piece.flags.lives = Math.max(piece.flags.lives, FUSION_LIVES);
+    events.push({ type: "captured", pieceId: sac.id, x: fromX, y: fromY, cause: "destroy" });
+    events.push({ type: "fusionPerformed", pieceId: piece.id, x: piece.x, y: piece.y, fromX, fromY });
+    return null;
+  }
+
+  // Upgrade / King Crimson: sacrifice the chosen piece, apply the reward to the carrier.
+  delete state.pieces[sac.id];
+  events.push({ type: "captured", pieceId: sac.id, x: fromX, y: fromY, cause: "destroy" });
+  if (choice === PowerId.KingCrimson) {
+    applyPickup(piece, PowerId.KingCrimson);
+    piece.flags.kcReadyPly = state.ply; // armed immediately
+  } else {
+    applyPickup(piece, choice); // one of the four permanent upgrades
+  }
   return null;
 };
 
@@ -549,6 +696,9 @@ export function applyPickup(piece: Piece, id: PowerId): void {
       case PowerId.ClimbTile:
         piece.flags.climb = true;
         break;
+      case PowerId.KingCrimson:
+        piece.flags.kingCrimson = true; // kcReadyPly is set by the caller (needs state.ply)
+        break;
       default:
         break;
     }
@@ -558,13 +708,19 @@ export function applyPickup(piece: Piece, id: PowerId): void {
 
 let rollable: PowerId[] | null = null;
 function rollablePowers(): PowerId[] {
-  if (!rollable) rollable = Object.values(POWER_DEFS).filter((d) => d.implemented).map((d) => d.id);
+  // spawnable === false → granted only by a special orb or the Gambit menu, never rolled.
+  if (!rollable) rollable = Object.values(POWER_DEFS).filter((d) => d.implemented && d.spawnable !== false).map((d) => d.id);
   return rollable;
 }
 
-/** Pick a random implemented power, weighted by rarity (for orb pickups). */
+/** Pick a random implemented power, weighted by rarity AND any per-power spawn
+ *  multiplier (POWER_SPAWN_WEIGHTS) — for orb pickups. */
 export function rollPower(rng: RngState): PowerId {
-  return weightedPick(rng, rollablePowers(), (id) => RARITY_WEIGHTS[POWER_DEFS[id].rarity]);
+  return weightedPick(
+    rng,
+    rollablePowers(),
+    (id) => RARITY_WEIGHTS[POWER_DEFS[id].rarity] * (POWER_SPAWN_WEIGHTS[id] ?? 1),
+  );
 }
 
 export function getDef(id: PowerId): PowerDef {
@@ -610,6 +766,15 @@ const STATIC_DEFS: PowerDef[] = [
   def({ id: PowerId.Multiply, name: "Multiply", category: "Utility", trigger: "consumable", rarity: "rare", aoe: "single", target: "tile", implemented: true, description: "Spawns a new, powerless allied piece on an adjacent tile." }),
   def({ id: PowerId.OrbicRehash, name: "Orbic Rehash", category: "Utility", trigger: "consumable", rarity: "rare", aoe: "global", target: "none", implemented: true, description: "Wipes all uncollected orbs from the board and respawns a fresh set." }),
   def({ id: PowerId.Beneficiary, name: "Beneficiary", category: "Synergy", trigger: "consumable", rarity: "rare", aoe: "global", target: "none", implemented: true, description: "All other allied pieces transfer their powers onto this single piece." }),
+  // --- new standard orbs (Phase 3) ---
+  def({ id: PowerId.Turret, name: "Turret", category: "Combat", trigger: "consumable", rarity: "uncommon", aoe: "single", target: "tile", implemented: true, description: "Deploy a turret on an adjacent tile. For 10 rounds it sprays any enemy that enters its 5×5 area (Jump Proof pieces are immune)." }),
+  def({ id: PowerId.Immunity, name: "Immunity", category: "Defense", trigger: "consumable", rarity: "uncommon", aoe: "self", target: "none", implemented: true, description: "A Counter-UAV drone shields this piece from offensive abilities for ~2 rounds (or until it intercepts one)." }),
+  // Special-orb-only powers (never in the random roll pool):
+  def({ id: PowerId.Nuke, name: "Nuke", category: "Combat", trigger: "consumable", rarity: "rare", aoe: "global", target: "piece", implemented: true, spawnable: false, description: "Shield one of your pieces, then wipe the entire board — every other piece and tile is destroyed. You instantly win." }),
+  def({ id: PowerId.Gambit, name: "Gambit", category: "Synergy", trigger: "consumable", rarity: "rare", aoe: "single", target: "piece", implemented: true, spawnable: false, description: "Sacrifice one of your pieces to choose a permanent upgrade — or an ultra-rare (King Crimson / Dragonball Fusion)." }),
+  // Gambit-menu-only powers (granted via Gambit, never directly collected):
+  def({ id: PowerId.KingCrimson, name: "King Crimson", category: "Defense", trigger: "permanent", rarity: "rare", aoe: "self", target: "none", implemented: true, spawnable: false, description: "Time Skip: when an enemy tries to destroy this piece, their turn is consumed and rewound (10-turn cooldown)." }),
+  def({ id: PowerId.Fusion, name: "Dragonball Fusion", category: "Utility", trigger: "permanent", rarity: "rare", aoe: "self", target: "none", implemented: true, spawnable: false, description: "Fuse two of your pieces into one champion with a double turn each round and 2 lives." }),
 ];
 
 const STATIC_RESOLVERS: [PowerId, PowerResolver][] = [
@@ -628,6 +793,10 @@ const STATIC_RESOLVERS: [PowerId, PowerResolver][] = [
   [PowerId.DoubleTurn, doubleTurn],
   [PowerId.OrbicRehash, orbicRehash],
   [PowerId.Beneficiary, beneficiary],
+  [PowerId.Turret, turret],
+  [PowerId.Immunity, immunity],
+  [PowerId.Nuke, nuke],
+  [PowerId.Gambit, gambit],
 ];
 
 interface SplitSpec {

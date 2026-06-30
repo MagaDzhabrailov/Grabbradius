@@ -31,6 +31,11 @@ export let OUTRO_MUSIC_FILE  = "";
 // ───────────────────────────────────────────────────────────────────────────
 export let OUTRO_VOLUME     = 0.12;
 export let OUTRO_FADE_IN_MS = 90000;
+
+// Default master volume (0..1). The slider INTENTIONALLY resets to this on every
+// page load / restart rather than restoring a saved value — playtesters wanted a
+// predictable baseline each session. Tweak this to change the per-session default.
+export const DEFAULT_MASTER_VOLUME = 1;
 export let OUTRO_RETIRE_MS  = 10000;
 
 // ---------------------------------------------------------------------------
@@ -249,8 +254,9 @@ export class AudioManager {
 
   muted = false;
   private readonly sfxVolume = 0.5;
-  // Master level (0..1), persisted. Scales both the SFX bus and music elements.
-  private master = clamp01(Number(localStorage.getItem("qr.vol") ?? "1"));
+  // Master level (0..1). Scales both the SFX bus and music elements. Deliberately
+  // NOT restored from storage — always starts at DEFAULT_MASTER_VOLUME each session.
+  private master = clamp01(DEFAULT_MASTER_VOLUME);
 
   constructor() {
     for (const [cue, url] of Object.entries(SOUND_FILES)) if (url) this.setSoundFile(cue, url);
@@ -598,10 +604,10 @@ export class AudioManager {
   volume(): number { return this.master; }
 
   /** Set the master level (0..1). Scales SFX bus AND all active music elements.
-   *  Persisted so the choice survives reloads. */
+   *  In-session only — the level is NOT persisted (it resets to the default on
+   *  every reload; see DEFAULT_MASTER_VOLUME). */
   setVolume(v: number): void {
     this.master = clamp01(v);
-    try { localStorage.setItem("qr.vol", String(this.master)); } catch { /* ignore */ }
     if (this.bus) this.bus.gain.value = this.sfxVolume * this.master;
     if (this.lobbyAudio)  this.lobbyAudio.volume  = clamp01(0.03 * this.master);
     if (this.ingameAudio) this.ingameAudio.volume  = clamp01(this.ingameTarget * this.master);
@@ -863,6 +869,27 @@ const SYNTH: Record<string, Synth> = {
     const up = (info.i ?? 0) % 2 === 0;
     a.noise({ dur: 0.3, type: "bandpass", f: up ? 300 : 2800, f2: up ? 3000 : 320, q: 1.2, gain: 0.12, curve: "lin", attack: 0.02 });
     a.tone({ f: up ? 500 : 900, f2: up ? 900 : 300, type: "sine", dur: 0.22, gain: 0.05 });
+  },
+
+  // ---- Nuke: obsidian seal → incoming whistle → world-ending blast --------
+  // nuke_box: heavy stone/metal panels grinding up and slamming shut.
+  nuke_box: (a) => {
+    a.thump({ f: 120, f2: 44, dur: 0.5, gain: 0.34 });
+    a.noise({ dur: 0.55, type: "lowpass", f: 700, f2: 130, q: 0.8, gain: 0.16, attack: 0.04 });
+    a.tone({ f: 70, f2: 50, type: "sawtooth", dur: 0.7, gain: 0.08, attack: 0.1 }); // ominous drone
+  },
+  // nuke_incoming: a descending air-raid whistle as the warhead falls.
+  nuke_incoming: (a) => {
+    a.tone({ f: 1700, f2: 240, type: "sine", dur: 1.15, gain: 0.1, attack: 0.06, curve: "lin" });
+    a.noise({ dur: 1.15, type: "bandpass", f: 1800, f2: 300, q: 5, gain: 0.05, curve: "lin", attack: 0.1 });
+  },
+  // nuke_blast: the showpiece detonation — a massive boom + long rolling rumble.
+  nuke_blast: (a) => {
+    a.boom({ size: 2.8, color: 1.1 });
+    a.tone({ f: 48, f2: 28, type: "sine", dur: 2.4, gain: 0.36, attack: 0.05 });            // deep sub
+    [82, 110, 146].forEach((f) => a.tone({ f, f2: f * 0.7, type: "sawtooth", dur: 2.2, gain: 0.06, attack: 0.12 }));
+    a.noise({ dur: 1.6, type: "lowpass", f: 1600, f2: 70, q: 0.6, gain: 0.24, attack: 0.004 }); // shock front
+    a.noise({ at: 0.5, dur: 1.8, type: "lowpass", f: 500, f2: 60, q: 0.5, gain: 0.16, attack: 0.3 }); // rolling rumble
   },
 
   // ---- generic power cast (fallback) -------------------------------------

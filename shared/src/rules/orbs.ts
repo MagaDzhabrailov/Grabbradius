@@ -1,12 +1,15 @@
 // Orb spawning (territory-biased), territory control, and pickup (GDD §3/§4/§10).
 
-import { ORB_MIN_PER_SPAWN, ORB_SPAWN_DIVISOR } from "../constants";
+import {
+  GAMBIT_ORB_CHANCE, NUKE_ORB_CHANCE, NUKE_ORB_ROUNDS, ORB_MIN_PER_SPAWN, ORB_SPAWN_DIVISOR,
+} from "../constants";
 import { orbAt, pieceAt, tileAt } from "../board";
 import { TileKind } from "../types";
 import type { GameState, Orb, Piece, Vec2 } from "../types";
-import { weightedPick } from "../rng";
+import { nextFloat, weightedPick } from "../rng";
 import type { GameEvent } from "../protocol";
 import { applyPickup, rollPower } from "../powers/registry";
+import { PowerId } from "../powers/types";
 import { playerName, pushLog } from "../util";
 
 /** Approximate per-player territory: nearest-piece (Manhattan) ownership of each tile. */
@@ -76,7 +79,16 @@ export function spawnOrbs(state: GameState, events: GameEvent[], minCount = 0): 
     const ix = empties.indexOf(choice);
     if (ix >= 0) empties.splice(ix, 1);
     const id = "o" + state.nextOrbId++;
-    state.orbs[id] = { id, x: choice.x, y: choice.y };
+    const orb: Orb = { id, x: choice.x, y: choice.y };
+    // Roll a rare special orb: Nuke (ultra-rare, time-limited) then Gambit (rare).
+    const r = nextFloat(state.rng);
+    if (r < NUKE_ORB_CHANCE) {
+      orb.kind = "nuke";
+      orb.expiresRound = state.round + NUKE_ORB_ROUNDS;
+    } else if (r < NUKE_ORB_CHANCE + GAMBIT_ORB_CHANCE) {
+      orb.kind = "gambit";
+    }
+    state.orbs[id] = orb;
     spawned.push({ x: choice.x, y: choice.y });
   }
 
@@ -99,11 +111,13 @@ function tileWeight(state: GameState, c: Vec2, leader: string | null): number {
   return 1 + 6 / (1 + best); // tiles near the leader are up to ~7× likelier
 }
 
-/** A piece lands on an orb: grant a random rarity-weighted power (hidden from foes). */
+/** A piece lands on an orb: grant a power. A normal orb rolls a random rarity-weighted
+ *  power (hidden from foes); a special orb grants its pre-determined Nuke / Gambit power. */
 export function pickupOrb(state: GameState, piece: Piece, orb: Orb, events: GameEvent[]): void {
-  const id = rollPower(state.rng);
+  const id = orb.kind === "nuke" ? PowerId.Nuke : orb.kind === "gambit" ? PowerId.Gambit : rollPower(state.rng);
   applyPickup(piece, id);
   delete state.orbs[orb.id];
   events.push({ type: "orbCollected", pieceId: piece.id, x: orb.x, y: orb.y, player: piece.owner });
-  pushLog(state, "orb", `${playerName(state, piece.owner)} collected a power orb`, piece.owner);
+  const label = orb.kind === "nuke" ? "the NUKE" : orb.kind === "gambit" ? "a Gambit orb" : "a power orb";
+  pushLog(state, "orb", `${playerName(state, piece.owner)} collected ${label}`, piece.owner);
 }

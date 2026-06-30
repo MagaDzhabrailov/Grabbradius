@@ -217,6 +217,43 @@ fresh aftermath. It's a renderer-owned set-piece, mirroring the power-cinematic 
   is suppressed while `killcamRunning()`; `cancelKillcam()` hard-restores camera/bloom/exposure on
   leave/kick/rematch. Audio cues: `killcam_hit` / `killcam_final` / `killcam_whoosh` (`audio.ts`).
 
+### 2.11 New abilities & special orbs (Turret / Immunity / Nuke / Gambit + ultra-rares)
+
+A second wave of powers extended the model beyond the per-piece-inventory pattern:
+
+- **State additions** (`types.ts`): `GameState.turrets` (deployed Turret map) + `nextTurretId`;
+  `Orb.kind` (`"nuke"`/`"gambit"`, visible/coloured on the board) + `Orb.expiresRound`;
+  `PieceFlags.immuneForTurns` (Counter-UAV), `kingCrimson`/`kcReadyPly`, `doubleTurnPerm`, `lives`.
+- **Single death chokepoint:** `board.destroyPiece()` removes a casualty **unless** it has Fusion
+  `lives` (then it soaks the hit and survives). Capture (`gamestate`), power kills (`registry.killPiece`),
+  lava and turret spray all route through it.
+- **Immunity:** offensive resolvers call `blockedByImmunity()` — an immune piece absorbs ONE offensive
+  ability (drone sacrificed → `immunityBlocked`), else it expires after ~2 of the owner's turns
+  (counted down at turn START in `turn.ts` → `immunityExpired`).
+- **Turret:** `turn.ts tickTurrets()` runs each `advanceTurn` — 5×5 Chebyshev scan, sprays non-Jump-Proof
+  enemies (`turretFired`), retires after `TURRET_ROUNDS`; win-checked inside `advanceTurn`.
+- **Special orbs:** `orbs.ts spawnOrbs` rolls `NUKE_ORB_CHANCE` (1/100, expires) then `GAMBIT_ORB_CHANCE`
+  (1/20); `pickupOrb` grants the pre-set Nuke/Gambit power. Non-rollable powers carry `PowerDef.spawnable=false`.
+- **Nuke:** `nuke` resolver wipes all other pieces + scorches the board (sparing the shielded piece) →
+  the post-resolver `updateElimination`/`checkWin` hands that player the win (`nukeDetonated`).
+- **Gambit:** `target.choice` (a `GAMBIT_CHOICES` id) + a sacrifice piece. Client opens `ui/gambitmenu.ts`,
+  then enters piece-pick mode. Fusion merges the partner into the carrier (`doubleTurnPerm`+`lives`);
+  upgrades/King Crimson apply to the carrier.
+- **King Crimson:** `gamestate.doMove` intercepts a capture of a KC piece → cancels + rewinds the attacker,
+  consumes their turn, 10-turn cooldown (`kingCrimsonTriggered`).
+- **Client cinematics** (`view.ts`): turret models + spray, orbiting immunity drone, special-orb markers,
+  King-Crimson screen glitch + rewind streak, Fusion dance (converge → flash → aura ring), and the Nuke
+  **detonation cutscene** (`startNukeCinematic`). The Nuke is a full camera-driven set-piece modelled on
+  the killcam (§2.10): it OWNS the camera + bloom + tone-map exposure across a 4-shot list (seal push-in →
+  high crane → mushroom-cloud drift → return), staging the obsidian box, a falling warhead, a detonation
+  flash (exposure spike), a billowing mushroom cloud, a ground shockwave ring and screen shake, then calls
+  `onComplete` once the camera settles — so the App **defers the results screen** (`finishStateUpdate`) and
+  win fanfare until the blast finishes (`main.ts` `pendingNuke`). `cancelNuke()` hard-restores camera/bloom/
+  exposure on leave/kick/rematch without firing `onComplete`. Other cinematics reconciled in
+  `syncTurrets`/`syncImmuneDrones`/`syncOrbs`, animated in `updateAttachments`. New tunables live in
+  `constants.ts` (`TURRET_*`, `IMMUNITY_TURNS`, `NUKE_ORB_*`, `GAMBIT_ORB_CHANCE` — currently `0` to disable
+  gambit-orb spawns during playtests, `KING_CRIMSON_COOLDOWN_PLIES`, `FUSION_LIVES`).
+
 ---
 
 ## 3. File Index (The Map)

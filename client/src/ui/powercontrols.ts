@@ -11,6 +11,7 @@ export interface PowerActions {
   activateDelta: (pieceId: string, power: PowerId, delta: 1 | -1) => void;
   beginTilePower: (pieceId: string, power: PowerId, delta?: 1 | -1) => void;
   beginPiecePower: (pieceId: string, power: PowerId) => void;
+  beginGambit: (pieceId: string) => void;
   previewOrientation: (pieceId: string, power: PowerId, orientation: Orientation) => void;
   clearPreview: () => void;
 }
@@ -36,6 +37,16 @@ export function buildPowerControls(
   activate: (fn: () => void) => void,
 ): HTMLElement {
   const controls = h("div", { class: "pctrls" });
+
+  // Gambit is special: it opens a reward menu first, then asks for the sacrifice.
+  if ((power as string) === "gambit") {
+    controls.append(h("button", {
+      class: "btn small",
+      disabled: disabled ? "disabled" : null,
+      onclick: () => !disabled && activate(() => actions.beginGambit(pieceId)),
+    }, ["Choose…"]));
+    return controls;
+  }
 
   const orientBtn = (o: Orientation, label: string, delta?: 1 | -1) =>
     h("button", {

@@ -32,6 +32,25 @@ export const MAX_GROW = 1;
 /** How many turns a Lava tile stays lethal before reverting to normal. */
 export const LAVA_TURNS = 3;
 
+// --- New ability tunables (Phase 3/4) --------------------------------------
+/** Turret orb: rounds the turret stays deployed, and its scan radius (Chebyshev). */
+export const TURRET_ROUNDS = 10;
+export const TURRET_RANGE = 2; // 2 → a 5×5 footprint centred on the turret
+/** Immunity (Counter-UAV): protects for this many of the owner's turns (≈2 rounds),
+ *  or until it intercepts one offensive ability (whichever comes first). */
+export const IMMUNITY_TURNS = 2;
+/** Nuke orb: ultra-rare, time-limited, board-wiping instant win. */
+export const NUKE_ORB_CHANCE = 1 / 100;
+export const NUKE_ORB_ROUNDS = 3; // disappears if uncollected within this many rounds
+/** Gambit orb: rare sacrifice-for-reward orb (rolled before the common nuke check).
+ *  TEMPORARILY DISABLED (set to 0) while the Gambit flow is reworked — restore to 1/20
+ *  to re-enable gambit-orb spawns. */
+export const GAMBIT_ORB_CHANCE = 0;
+/** King Crimson (Time Skip): plies between triggers (a permanent counter-defence). */
+export const KING_CRIMSON_COOLDOWN_PLIES = 10;
+/** Dragonball Fusion: extra lives granted to the fused champion. */
+export const FUSION_LIVES = 2;
+
 export const MIN_PLAYERS = 2;
 export const MAX_PLAYERS = 6;
 
@@ -83,6 +102,28 @@ export const RARITY_WEIGHTS: Record<"common" | "uncommon" | "rare", number> = {
   common: 60,
   uncommon: 30,
   rare: 10,
+};
+
+/**
+ * Per-power spawn-weight multipliers applied ON TOP of RARITY_WEIGHTS when an orb
+ * rolls its power (see registry.rollPower). Any collectible id not listed here uses
+ * the implicit default of 1.0.
+ *
+ * Tuned after the first alpha playtest:
+ *  - Trench & Fault Line each split into multiple row/column collectible ids, so
+ *    their odds stacked and they were landing roughly half the time. Knocked down
+ *    hard (≈0.18×) so they're an occasional terrain tool, not the default roll.
+ *  - Jump Proof is a single common id. It was first boosted ≈4× so it would show up,
+ *    but that over-corrected and it became too common in playtests; dialled back to
+ *    ≈1.5× so it's a slightly-favoured common, not the default roll.
+ * These only reshape the *feel* of the pool — each power keeps its rarity tier.
+ */
+export const POWER_SPAWN_WEIGHTS: Record<string, number> = {
+  trench_row: 0.18,
+  trench_column: 0.18,
+  fault_line_row: 0.18,
+  fault_line_column: 0.18,
+  jump_proof: 1.5,
 };
 
 /** Max log entries retained in game state. */

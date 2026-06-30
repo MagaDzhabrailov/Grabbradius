@@ -20,6 +20,7 @@ import { PowerPanel } from "./ui/powerpanel";
 import type { PowerActions } from "./ui/powercontrols";
 import { ResultsUI } from "./ui/results";
 import { ProfileCard } from "./ui/profile";
+import { GambitMenu } from "./ui/gambitmenu";
 import { Jukebox } from "./ui/jukebox";
 import { SandboxPanel } from "./ui/sandbox";
 import { JUKEBOX_TRACKS } from "./jukebox/tracks";
@@ -30,6 +31,15 @@ const MOVE_COLOR = 0x3bdc8c;
 const CAPTURE_COLOR = 0xff6b8a;
 const CANDIDATE_COLOR = 0x36c5ff;
 const TARGET_COLOR = 0xff4060;
+// Premove highlight tints (amber = queued, dimmer amber = candidate destinations).
+const PREMOVE_COLOR = 0xffb43c;
+const PREMOVE_CAND_COLOR = 0xc88a2e;
+
+// Ping rate-limit: up to PING_BURST pings within PING_WINDOW_MS before a temporary
+// PING_COOLDOWN_MS lockout, to keep the board from being spammed with markers.
+const PING_BURST = 3;
+const PING_WINDOW_MS = 3000;
+const PING_COOLDOWN_MS = 4000;
 
 class App {
   private conn = new Connection();
@@ -41,6 +51,7 @@ class App {
   private profileCard: ProfileCard;
   private jukebox: Jukebox;
   private sandbox: SandboxPanel;
+  private gambitMenu!: GambitMenu;
   private audio = new AudioManager();
   private pingAt = 0;
 
@@ -58,7 +69,15 @@ class App {
   private code = "";
 
   private selectedId: string | null = null;
-  private pending: { pieceId: string; power: PowerId; delta?: 1 | -1; mode: "tile" | "piece" } | null = null;
+  private pending: { pieceId: string; power: PowerId; delta?: 1 | -1; mode: "tile" | "piece"; choice?: string } | null = null;
+  // Premove (chess.com style): a move queued while it's NOT your turn, run the instant
+  // your turn begins (if still legal). `premoveFrom` is the chosen source awaiting a
+  // destination; `premove` is the committed from→to.
+  private premove: { pieceId: string; x: number; y: number } | null = null;
+  private premoveFrom: string | null = null;
+  // Ping cooldown bookkeeping (see PING_* constants).
+  private boardPingTimes: number[] = [];
+  private boardPingCooldownUntil = 0;
   private perfectThemeActiveTurn: string | null = null;
   private outroActive = false; // end-game suspense bed is currently swelling
   private candidates = new Set<string>();
@@ -68,12 +87,26 @@ class App {
   // fanfare so the cutscene can own its climax timing. See computeKillcamPlan.
   private killcamPlan: KillcamPlan | null = null;
   private pendingFanfare: "win" | "lose" | null = null;
+  // Nuke detonation pending for the current batch. Like the killcam, its board-wide
+  // cutscene OWNS the climax and we defer the results screen until it settles.
+  private pendingNuke: { x: number; y: number } | null = null;
 
   private spyTooltip = (() => {
     const el = document.createElement("div");
     el.style.cssText =
       "position:fixed;display:none;background:rgba(0,10,20,0.92);border:1px solid #44aaff;" +
       "padding:8px 12px;border-radius:6px;font-size:12px;color:#cce6ff;pointer-events:none;z-index:100;max-width:200px;";
+    document.body.append(el);
+    return el;
+  })();
+
+  // Floating "Premove queued — cancel" chip; click to clear (also right-click on board).
+  private premoveChip = (() => {
+    const el = document.createElement("button");
+    el.className = "premove-chip";
+    el.style.display = "none";
+    el.title = "Cancel premove";
+    el.addEventListener("click", () => this.clearPremove());
     document.body.append(el);
     return el;
   })();
@@ -129,10 +162,12 @@ class App {
       activateDelta: (pid, power, delta) => this.conn.send({ type: "intent", intent: { type: "activatePower", pieceId: pid, power, target: { delta } } }),
       beginTilePower: (pid, power, delta) => this.beginTilePower(pid, power, delta),
       beginPiecePower: (pid, power) => this.beginPiecePower(pid, power),
+      beginGambit: (pid) => this.beginGambit(pid),
       previewOrientation: (pid, power, o) => this.previewOrientation(pid, power, o),
       clearPreview: () => this.recomputeHighlights(),
     };
     this.panel = new PowerPanel(ui, powerActions);
+    this.gambitMenu = new GambitMenu(ui);
     this.jukebox = new Jukebox(ui, {
       onPrev: () => this.jukeboxSkip(-1),
       onNext: () => this.jukeboxSkip(1),
@@ -318,6 +353,9 @@ class App {
       case "friends":
         this.profileCard.setFriends(m.friends);
         break;
+      case "boardPing":
+        this.view.spawnPing(m.x, m.y, m.color);
+        break;
       case "pong":
         this.hud.setLatency(Math.max(0, Date.now() - this.pingAt));
         break;
@@ -342,7 +380,9 @@ class App {
   private goHome(): void {
     try { localStorage.removeItem("qr.sandbox"); } catch { /* ignore */ } // leaving on purpose: don't auto-recreate
     this.view.cancelKillcam();
+    this.view.cancelNuke();
     this.killcamPlan = null;
+    this.pendingNuke = null;
     this.pendingFanfare = null;
     this.sandbox.hide();
     this.conn.send({ type: "leaveRoom" });
@@ -354,6 +394,9 @@ class App {
     this.selectedId = null;
     this.pending = null;
     this.candidates.clear();
+    this.premove = null;
+    this.premoveFrom = null;
+    this.updatePremoveChip();
     this.perfectThemeActiveTurn = null;
     this.audio.stopOutro();
     this.audio.stopIngameMusic();
@@ -373,7 +416,9 @@ class App {
   private onKicked(): void {
     try { localStorage.removeItem("qr.sandbox"); } catch { /* ignore */ }
     this.view.cancelKillcam();
+    this.view.cancelNuke();
     this.killcamPlan = null;
+    this.pendingNuke = null;
     this.pendingFanfare = null;
     this.sandbox.hide();
     this.token = "";
@@ -462,6 +507,12 @@ class App {
     this.audio.cue(evt, info);
   }
 
+  /** True while any board cutscene (elimination killcam or nuke detonation) owns the
+   *  camera — used to suppress hover/click/ping input for its duration. */
+  private cinematicRunning(): boolean {
+    return this.view.killcamRunning() || this.view.nukeRunning();
+  }
+
   private applyViewUpdate(state: ClientGameState, events: GameEvent[], prevTurn: string | undefined, cinematic: boolean, prevState: ClientGameState | null = null): void {
     // Drop a stale selection (piece captured, or no longer ours — though in a sandbox
     // you may control any piece, so only drop it if the piece is gone).
@@ -500,6 +551,9 @@ class App {
 
     this.recomputeHighlights();
 
+    // If a premove is queued and it just became our turn, fire it now (if still legal).
+    this.maybeRunPremove();
+
     this.playEvents(events, prevTurn, cinematic, prevState);
 
     // Killcam: when an enemy's last piece falls we run a cutscene and DEFER the
@@ -508,7 +562,13 @@ class App {
     // fresh aftermath. With no elimination this just runs the end-of-state work inline.
     const plan = this.killcamPlan;
     this.killcamPlan = null;
-    if (plan) {
+    const nuke = this.pendingNuke;
+    this.pendingNuke = null;
+    if (nuke) {
+      // The Nuke's board-wide cutscene owns the finish (and wins the match), so it takes
+      // precedence over any elimination killcam this batch.
+      this.view.startNukeCinematic(nuke.x, nuke.y, () => this.finishStateUpdate(state), (evt, info) => this.onSfx(evt, info));
+    } else if (plan) {
       this.view.startKillcam(plan, () => this.finishStateUpdate(state), (evt, info) => this.onSfx(evt, info));
     } else {
       this.finishStateUpdate(state);
@@ -541,6 +601,8 @@ class App {
    *  Skips sandbox rooms and pure-resign eliminations (those aren't a "kill"). */
   private computeKillcamPlan(events: GameEvent[], prevState: ClientGameState | null, state: ClientGameState): KillcamPlan | null {
     if (!prevState || state.sandbox) return null;
+    // The Nuke runs its own board-wide cinematic — don't also stage an elimination killcam.
+    if (events.some((e) => e.type === "nukeDetonated")) return null;
     const elims = events.filter((e): e is Extract<GameEvent, { type: "playerEliminated" }> => e.type === "playerEliminated");
     if (elims.length === 0) return null;
     const caps = events.filter((e): e is Extract<GameEvent, { type: "captured" }> => e.type === "captured");
@@ -593,13 +655,18 @@ class App {
   /** A fresh match arrived after a rematch vote — clear end-screen + stale selection. */
   private onRematchRestart(): void {
     this.view.cancelKillcam();
+    this.view.cancelNuke();
     this.killcamPlan = null;
+    this.pendingNuke = null;
     this.pendingFanfare = null;
     this.results.hide();
     this.hud.clearBanner();
     this.selectedId = null;
     this.pending = null;
     this.candidates.clear();
+    this.premove = null;
+    this.premoveFrom = null;
+    this.updatePremoveChip();
     this.perfectThemeActiveTurn = null;
     this.audio.fadePieceTheme(); // kill any Perfect-Piece theme left over from last match
     this.outroActive = false;
@@ -622,12 +689,49 @@ class App {
           break;
         case "orbCollected":  this.audio.play("orb"); break;
         case "orbsSpawned":   this.audio.play("orbSpawn"); break;
+        case "upgradeStripped":
+          // Sniper Sight cracked a Jump Proof shield (piece survives). Impact + shatter.
+          this.audio.play("capture");
+          this.view.spawnShieldShatter(e.x, e.y);
+          break;
+        case "turretDeployed":
+          this.audio.cue("pickup_climb"); // mechanical deploy chirp
+          break;
+        case "turretFired":
+          this.audio.play("capture");
+          this.view.spawnTurretSpray(e.fromX, e.fromY, e.x, e.y);
+          break;
+        case "immunityActivated":
+          this.audio.cue("pickup_jumpproof"); // drone spin-up
+          break;
+        case "immunityBlocked":
+          this.audio.play("capture");
+          this.view.spawnDroneIntercept(e.x, e.y);
+          break;
+        case "immunityExpired":
+          this.view.spawnDronePowerDown(e.x, e.y);
+          break;
+        case "nukeDetonated":
+          // Defer the cutscene: applyViewUpdate launches it after the board settles and
+          // holds the results screen until it finishes (like the killcam). The cinematic
+          // owns the blast SFX; the gameOver handler defers the win/lose sting too.
+          this.pendingNuke = { x: e.x, y: e.y };
+          break;
+        case "kingCrimsonTriggered":
+          this.audio.play("error"); // glitchy time-skip sting
+          this.view.startKingCrimsonGlitch(e.x, e.y, e.fromX, e.fromY);
+          break;
+        case "fusionPerformed":
+          this.audio.cue("perfect_form");
+          this.view.startFusionDance(e.x, e.y, e.fromX, e.fromY);
+          break;
         // powerActivated cast is handled in onState (immediate feedback / cinematic-owned).
         case "gameOver": {
           const myTeam = this.state?.players.find((p) => p.id === this.youId)?.team ?? null;
           const won = e.winningTeam != null ? myTeam === e.winningTeam : e.winner === this.youId;
-          // If a killcam is staging the finish, hold the fanfare for its climax beat.
-          if (this.killcamPlan) this.pendingFanfare = won ? "win" : "lose";
+          // If a killcam or nuke cutscene is staging the finish, hold the fanfare for its
+          // climax beat (finishStateUpdate plays it once the camera settles).
+          if (this.killcamPlan || this.pendingNuke) this.pendingFanfare = won ? "win" : "lose";
           else this.audio.play(won ? "win" : "lose");
           break;
         }
@@ -705,20 +809,44 @@ class App {
     return prevState?.players.find((pl) => pl.id === victim?.owner)?.color ?? "#ffd089";
   }
 
+  /** Double-click ping: fan a visual marker to the room, rate-limited to PING_BURST
+   *  pings per PING_WINDOW_MS before a short cooldown. Our own marker comes back via
+   *  the server broadcast, so there's no separate local echo. */
+  private tryBoardPing(x: number, y: number): void {
+    if (!this.state || this.state.phase !== "playing") return;
+    const now = performance.now();
+    if (now < this.boardPingCooldownUntil) { this.hud.toast("Ping cooling down…"); return; }
+    this.boardPingTimes = this.boardPingTimes.filter((t) => now - t < PING_WINDOW_MS);
+    this.boardPingTimes.push(now);
+    this.conn.send({ type: "boardPing", x, y });
+    if (this.boardPingTimes.length >= PING_BURST) {
+      this.boardPingCooldownUntil = now + PING_COOLDOWN_MS;
+      this.boardPingTimes = [];
+      this.hud.toast("Ping on cooldown");
+    }
+  }
+
   private wirePointer(): void {
     const dom = this.view.renderer.domElement;
     dom.addEventListener("pointermove", (e) => {
-      if (this.view.killcamRunning()) { this.view.setHover(null); this.spyTooltip.style.display = "none"; return; }
+      if (this.cinematicRunning()) { this.view.setHover(null); this.spyTooltip.style.display = "none"; return; }
       const pick = this.view.pick(e.clientX, e.clientY);
       this.view.setHover(pick);
       this.updateSpyTooltip(pick, e.clientX, e.clientY);
     });
     dom.addEventListener("pointerleave", () => { this.spyTooltip.style.display = "none"; });
     dom.addEventListener("pointerdown", () => this.audio.resume());
-    dom.addEventListener("click", (e) => { if (this.view.killcamRunning()) return; this.handleClick(this.view.pick(e.clientX, e.clientY)); });
+    dom.addEventListener("click", (e) => { if (this.cinematicRunning()) return; this.handleClick(this.view.pick(e.clientX, e.clientY)); });
+    // Double-click any tile to drop a visual ping for the whole room (cooldown-limited).
+    dom.addEventListener("dblclick", (e) => {
+      if (this.cinematicRunning()) return;
+      const pick = this.view.pick(e.clientX, e.clientY);
+      if (pick) this.tryBoardPing(pick.x, pick.y);
+    });
     dom.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       if (this.state?.sandbox) this.sandbox.clearTool(); // cancel spawn/delete mode
+      if (this.premove || this.premoveFrom) { this.clearPremove(); return; } // right-click cancels a queued premove first
       this.deselect();
     });
   }
@@ -789,12 +917,19 @@ class App {
       return;
     }
 
+    // Premove: when it is NOT your turn (real game only), clicks build a queued move
+    // instead of doing nothing. It runs automatically the instant your turn starts.
+    if (this.state.phase === "playing" && !this.canAct()) {
+      this.handlePremoveClick(pick);
+      return;
+    }
+
     if (this.pending) {
       const hit = pick && this.candidates.has(pick.x + "," + pick.y);
       if (hit && this.pending.mode === "piece" && pick.pieceId) {
         this.conn.send({
           type: "intent",
-          intent: { type: "activatePower", pieceId: this.pending.pieceId, power: this.pending.power, target: { pieceId: pick.pieceId } },
+          intent: { type: "activatePower", pieceId: this.pending.pieceId, power: this.pending.power, target: { pieceId: pick.pieceId, choice: this.pending.choice } },
         });
       } else if (hit && this.pending.mode === "tile") {
         this.conn.send({
@@ -852,6 +987,90 @@ class App {
     this.recomputeHighlights();
   }
 
+  // --- premove (queue a move while it's not your turn) ---------------------
+  /** Build a premove from board clicks: first click picks one of YOUR pieces, the
+   *  second picks a (currently-legal-looking) destination. Best-effort like chess.com —
+   *  the board may shift before your turn, in which case it's silently dropped. */
+  private handlePremoveClick(pick: PickResult | null): void {
+    if (!this.state) return;
+
+    // Click one of your own pieces → choose it as the premove source.
+    if (pick?.pieceId) {
+      const p = this.piece(pick.pieceId);
+      if (p && p.owner === this.youId) {
+        this.premoveFrom = pick.pieceId;
+        this.premove = null;
+        this.selectedId = pick.pieceId; // local-only highlight (no server select off-turn)
+        this.view.setSelection(pick.pieceId);
+        this.audio.play("select");
+        this.updatePremoveChip();
+        this.recomputeHighlights();
+        return;
+      }
+    }
+
+    // With a source chosen, click a candidate destination → commit the premove.
+    if (this.premoveFrom) {
+      const src = this.piece(this.premoveFrom);
+      if (src && pick && clientLegalMoves(this.state, src).some((m) => m.x === pick.x && m.y === pick.y)) {
+        this.premove = { pieceId: this.premoveFrom, x: pick.x, y: pick.y };
+        this.premoveFrom = null;
+        this.selectedId = null;
+        this.view.setSelection(null);
+        this.hud.toast("Premove queued — runs when your turn starts");
+        this.updatePremoveChip();
+        this.recomputeHighlights();
+        return;
+      }
+    }
+
+    // Clicked empty space / an enemy / a non-candidate → clear any pending premove.
+    this.clearPremove();
+  }
+
+  /** Run the queued premove the moment it becomes our turn (if it's still legal).
+   *  Premoves only ever exist while it's NOT our turn, so the first state that flips
+   *  the turn to us is the trigger; the server still validates the emitted move. */
+  private maybeRunPremove(): void {
+    if (!this.premove || !this.state || !this.isMyTurn()) return;
+    const mv = this.premove;
+    const src = this.piece(mv.pieceId);
+    const legal = !!src && clientLegalMoves(this.state, src).some((m) => m.x === mv.x && m.y === mv.y);
+    this.clearPremove();
+    if (legal) {
+      this.hud.toast("Premove executed");
+      this.conn.send({ type: "intent", intent: { type: "move", pieceId: mv.pieceId, x: mv.x, y: mv.y } });
+    } else {
+      this.hud.toast("Premove cancelled — no longer legal");
+    }
+  }
+
+  private clearPremove(): void {
+    if (!this.premove && !this.premoveFrom) return;
+    const wasSource = this.premoveFrom;
+    this.premove = null;
+    this.premoveFrom = null;
+    // Drop the local-only highlight we borrowed for the source (only off-turn).
+    if (wasSource && !this.canAct() && this.selectedId === wasSource) {
+      this.selectedId = null;
+      this.view.setSelection(null);
+    }
+    this.updatePremoveChip();
+    this.recomputeHighlights();
+  }
+
+  private updatePremoveChip(): void {
+    if (this.premove) {
+      this.premoveChip.textContent = "⟳ Premove queued · click to cancel";
+      this.premoveChip.style.display = "";
+    } else if (this.premoveFrom) {
+      this.premoveChip.textContent = "⟳ Pick a destination · click to cancel";
+      this.premoveChip.style.display = "";
+    } else {
+      this.premoveChip.style.display = "none";
+    }
+  }
+
   private activateOrientation(pieceId: string, power: PowerId, orientation: Orientation, delta?: 1 | -1): void {
     if (!this.canAct()) return;
     this.conn.send({ type: "intent", intent: { type: "activatePower", pieceId, power, target: { orientation, delta } } });
@@ -876,8 +1095,23 @@ class App {
     if (!this.canAct() || !this.state) return;
     this.pending = { pieceId, power, mode: "piece" };
     this.candidates = this.computePieceTargets(pieceId, power);
-    this.hud.toast("Click a highlighted piece (right-click to cancel)");
+    const msg = (power as string) === "nuke" ? "Click one of YOUR pieces to shield (right-click to cancel)"
+      : "Click a highlighted piece (right-click to cancel)";
+    this.hud.toast(msg);
     this.recomputeHighlights();
+  }
+
+  /** Gambit: pop the reward menu first, then enter piece-pick mode carrying the chosen
+   *  reward so the click sends { pieceId, choice }. */
+  private beginGambit(pieceId: string): void {
+    if (!this.canAct() || !this.state) return;
+    this.gambitMenu.open((choice) => {
+      if (!this.canAct() || !this.piece(pieceId)) return; // turn/piece may have changed while the menu was open
+      this.pending = { pieceId, power: "gambit" as PowerId, mode: "piece", choice };
+      this.candidates = this.computePieceTargets(pieceId, "gambit" as PowerId);
+      this.hud.toast(choice === "fusion" ? "Click a piece to FUSE with (right-click cancels)" : "Click a piece to SACRIFICE (right-click cancels)");
+      this.recomputeHighlights();
+    });
   }
 
   private computeCandidates(pieceId: string, power: PowerId): Set<string> {
@@ -887,6 +1121,7 @@ class App {
     if (!p) return set;
     const occupied = new Set(s.pieces.map((q) => q.x + "," + q.y));
     const orbAt = new Set(s.orbs.map((o) => o.x + "," + o.y));
+    const turretAt = new Set(s.turrets.map((tr) => tr.x + "," + tr.y));
     const tile = (x: number, y: number) => s.tiles[y * s.width + x];
     const cheb = (x: number, y: number) => Math.max(Math.abs(x - p.x), Math.abs(y - p.y));
 
@@ -899,6 +1134,8 @@ class App {
           if (t.kind === "normal" && empty) set.add(key);
         } else if (power === ("multiply" as PowerId)) {
           if (cheb(x, y) === 1 && t.kind === "normal" && empty) set.add(key);
+        } else if (power === ("turret" as PowerId)) {
+          if (cheb(x, y) === 1 && t.kind === "normal" && empty && !turretAt.has(key)) set.add(key);
         } else if (power === ("spire" as PowerId)) {
           if (cheb(x, y) === 1 && t.kind !== "hole" && t.kind !== "scorched") set.add(key);
         } else if (power === ("collapse_zone" as PowerId)) {
@@ -915,16 +1152,24 @@ class App {
     const s = this.state!;
     const p = this.piece(pieceId);
     if (!p) return set;
+    // Powers are scoped to the ACTING piece's owner, not the human (this.youId) — in a
+    // sandbox you may be driving someone else's piece, and the server checks ownership
+    // against piece.owner either way.
+    const owner = p.owner;
     for (const q of s.pieces) {
       const dx = Math.abs(q.x - p.x);
       const dy = Math.abs(q.y - p.y);
       const cheb = Math.max(dx, dy);
       if (power === ("shadow_step" as PowerId)) {
-        if (q.owner !== this.youId && cheb <= 3 && cheb > 0) set.add(q.x + "," + q.y);
+        if (q.owner !== owner && cheb <= 3 && cheb > 0) set.add(q.x + "," + q.y);
       } else if (power === ("switcheroo" as PowerId)) {
-        if (q.owner === this.youId && q.id !== p.id) set.add(q.x + "," + q.y);
+        if (q.owner === owner && q.id !== p.id) set.add(q.x + "," + q.y);
       } else if (power === ("sniper_sight" as PowerId)) {
-        if (q.owner !== this.youId && ((dx === 2 && dy === 0) || (dy === 2 && dx === 0) || (dx === 2 && dy === 2))) set.add(q.x + "," + q.y);
+        if (q.owner !== owner && ((dx === 2 && dy === 0) || (dy === 2 && dx === 0) || (dx === 2 && dy === 2))) set.add(q.x + "," + q.y);
+      } else if (power === ("nuke" as PowerId)) {
+        if (q.owner === owner) set.add(q.x + "," + q.y); // shield any of the acting owner's pieces (incl. the carrier)
+      } else if (power === ("gambit" as PowerId)) {
+        if (q.owner === owner && q.id !== p.id) set.add(q.x + "," + q.y); // sacrifice/fuse a DIFFERENT own piece
       }
     }
     return set;
@@ -945,14 +1190,27 @@ class App {
         const [x, y] = key.split(",").map(Number);
         list.push({ x, y, color: CANDIDATE_COLOR });
       }
-    } else {
+    } else if (this.canAct()) {
       const sel = this.piece(this.selectedId);
-      if (sel && this.canAct() && (this.state.sandbox || sel.owner === this.youId)) {
+      if (sel && (this.state.sandbox || sel.owner === this.youId)) {
         const occupied = new Map(this.state.pieces.map((q) => [q.x + "," + q.y, q] as const));
         for (const m of clientLegalMoves(this.state, sel)) {
           const occ = occupied.get(m.x + "," + m.y);
           list.push({ x: m.x, y: m.y, color: occ && occ.owner !== this.youId ? CAPTURE_COLOR : MOVE_COLOR });
         }
+      }
+    } else {
+      // Off-turn: show premove candidates (source chosen) and/or the queued from→to.
+      if (this.premoveFrom) {
+        const src = this.piece(this.premoveFrom);
+        if (src && src.owner === this.youId) {
+          for (const m of clientLegalMoves(this.state, src)) list.push({ x: m.x, y: m.y, color: PREMOVE_CAND_COLOR });
+        }
+      }
+      if (this.premove) {
+        const src = this.piece(this.premove.pieceId);
+        if (src) list.push({ x: src.x, y: src.y, color: PREMOVE_COLOR });
+        list.push({ x: this.premove.x, y: this.premove.y, color: PREMOVE_COLOR });
       }
     }
     this.view.setHighlights(list);
