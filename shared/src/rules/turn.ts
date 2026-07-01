@@ -46,6 +46,10 @@ export function advanceTurn(state: GameState, now: number, events: GameEvent[]):
   if (wrapped) {
     state.round++;
     onRoundStart(state, events);
+    // Buu's chase step can crush pieces underfoot — re-check elimination/win before
+    // handing the turn to whoever is next (they may already be the winner, or gone).
+    updateElimination(state, events);
+    if (checkWin(state, events)) return;
   }
   const next = state.players.find((p) => p.seat === nextSeat)!;
   state.currentPlayerId = next.id;

@@ -13,6 +13,7 @@ import type {
 } from "@quadradius/shared";
 import { Connection } from "./net/connection";
 import { View } from "./render/view";
+import "./render/viewEffects"; // augments View.prototype with the power-animation methods
 import type { Highlight, PickResult, SfxInfo, PieceStyle, KillcamPlan } from "./render/view";
 import { Hud } from "./ui/hud";
 import { LobbyUI } from "./ui/lobby";
@@ -94,6 +95,10 @@ class App {
   // Nuke detonation pending for the current batch. Like the killcam, its board-wide
   // cutscene OWNS the climax and we defer the results screen until it settles.
   private pendingNuke: { x: number; y: number } | null = null;
+  // Boss (Majin Buu) death pending for the current batch. A boss death always ends the
+  // match, so it takes top precedence over a killcam/nuke — its cutscene OWNS the climax
+  // and we defer the results screen until it settles.
+  private pendingBossDeath: { x: number; y: number } | null = null;
 
   private spyTooltip = (() => {
     const el = document.createElement("div");
@@ -386,8 +391,10 @@ class App {
     try { localStorage.removeItem("qr.sandbox"); } catch { /* ignore */ } // leaving on purpose: don't auto-recreate
     this.view.cancelKillcam();
     this.view.cancelNuke();
+    this.view.cancelBossDeathCinematic();
     this.killcamPlan = null;
     this.pendingNuke = null;
+    this.pendingBossDeath = null;
     this.pendingFanfare = null;
     this.sandbox.hide();
     this.conn.send({ type: "leaveRoom" });
@@ -424,8 +431,10 @@ class App {
     try { localStorage.removeItem("qr.sandbox"); } catch { /* ignore */ }
     this.view.cancelKillcam();
     this.view.cancelNuke();
+    this.view.cancelBossDeathCinematic();
     this.killcamPlan = null;
     this.pendingNuke = null;
+    this.pendingBossDeath = null;
     this.pendingFanfare = null;
     this.sandbox.hide();
     this.token = "";
@@ -519,7 +528,7 @@ class App {
   /** True while any board cutscene (elimination killcam or nuke detonation) owns the
    *  camera — used to suppress hover/click/ping input for its duration. */
   private cinematicRunning(): boolean {
-    return this.view.killcamRunning() || this.view.nukeRunning();
+    return this.view.killcamRunning() || this.view.nukeRunning() || this.view.bossDeathRunning();
   }
 
   private applyViewUpdate(state: ClientGameState, events: GameEvent[], prevTurn: string | undefined, cinematic: boolean, prevState: ClientGameState | null = null): void {
@@ -575,7 +584,14 @@ class App {
     this.killcamPlan = null;
     const nuke = this.pendingNuke;
     this.pendingNuke = null;
-    if (nuke) {
+    const bossDeath = this.pendingBossDeath;
+    this.pendingBossDeath = null;
+    if (bossDeath) {
+      // A boss death always ends the match — it can't co-occur with a killcam (no Player
+      // was eliminated) or a nuke (different intent path), but check it first regardless
+      // since it takes top precedence.
+      this.view.startBossDeathCinematic(bossDeath.x, bossDeath.y, () => this.finishStateUpdate(state), (evt, info) => this.onSfx(evt, info));
+    } else if (nuke) {
       // The Nuke's board-wide cutscene owns the finish (and wins the match), so it takes
       // precedence over any elimination killcam this batch.
       this.view.startNukeCinematic(nuke.x, nuke.y, () => this.finishStateUpdate(state), (evt, info) => this.onSfx(evt, info));
@@ -683,8 +699,10 @@ class App {
   private onRematchRestart(): void {
     this.view.cancelKillcam();
     this.view.cancelNuke();
+    this.view.cancelBossDeathCinematic();
     this.killcamPlan = null;
     this.pendingNuke = null;
+    this.pendingBossDeath = null;
     this.pendingFanfare = null;
     this.results.hide();
     this.hud.clearBanner();
@@ -763,8 +781,16 @@ class App {
           this.view.bossHit(e.x, e.y); // squash/stretch + red flash (bar already drained from state)
           break;
         case "bossDefeated":
-          this.audio.cue("boss_destroy");
-          this.view.bossDefeated(e.x, e.y);
+          // Defer the cutscene: applyViewUpdate launches it after the board settles and
+          // holds the results screen until it finishes (like the killcam/nuke). The
+          // cinematic owns its own SFX beats; the gameOver handler defers the win fanfare too.
+          this.pendingBossDeath = { x: e.x, y: e.y };
+          break;
+        case "bossMoved":
+          this.audio.cue(e.newTarget ? "boss_roar" : "boss_stomp");
+          this.view.bossMove(e.cx, e.cy, e.facingX, e.facingY);
+          if (e.stomped.length) this.view.bossStomp(e.stomped);
+          if (e.newTarget) this.view.bossRoar(e.cx, e.cy);
           break;
         // powerActivated cast is handled in onState (immediate feedback / cinematic-owned).
         case "gameOver": {
@@ -772,7 +798,7 @@ class App {
           const won = e.winningTeam != null ? myTeam === e.winningTeam : e.winner === this.youId;
           // If a killcam or nuke cutscene is staging the finish, hold the fanfare for its
           // climax beat (finishStateUpdate plays it once the camera settles).
-          if (this.killcamPlan || this.pendingNuke) this.pendingFanfare = won ? "win" : "lose";
+          if (this.killcamPlan || this.pendingNuke || this.pendingBossDeath) this.pendingFanfare = won ? "win" : "lose";
           else this.audio.play(won ? "win" : "lose");
           break;
         }
@@ -887,8 +913,8 @@ class App {
     // Double-click any tile to drop a visual ping for the whole room (cooldown-limited).
     dom.addEventListener("dblclick", (e) => {
       if (this.cinematicRunning()) return;
-      const pick = this.view.pick(e.clientX, e.clientY);
-      if (pick) this.tryBoardPing(pick.x, pick.y);
+      const point = this.view.pickExactPoint(e.clientX, e.clientY);
+      if (point) this.tryBoardPing(point.x, point.y);
     });
     dom.addEventListener("contextmenu", (e) => {
       e.preventDefault();
@@ -1233,8 +1259,7 @@ class App {
   private isBossTile(x: number, y: number): boolean {
     const b = this.state?.boss;
     if (!b) return false;
-    const half = (BOSS_FOOTPRINT - 1) >> 1;
-    return Math.abs(x - b.cx) <= half && Math.abs(y - b.cy) <= half;
+    return x >= b.cx && x < b.cx + BOSS_FOOTPRINT && y >= b.cy && y < b.cy + BOSS_FOOTPRINT;
   }
 
   private recomputeHighlights(): void {

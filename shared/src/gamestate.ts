@@ -78,7 +78,7 @@ export function createGame(seed: number, seeds: PlayerSeed[], mapId?: string, pl
     placeStartingPieces(state, state.players.map((p) => p.id), board as Parameters<typeof placeStartingPieces>[2]);
   }
 
-  // Boss Mode: drop Majin Buu on the centre 3×3. FFA only. The standard corner
+  // Boss Mode: drop Majin Buu on the centre footprint. FFA only. The standard corner
   // layouts leave the centre empty, but clear any stray piece off the footprint
   // defensively before reserving it.
   if (!isTeams && (board as MapBoard).boss) {

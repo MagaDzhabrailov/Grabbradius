@@ -368,8 +368,9 @@ describe("map catalog", () => {
   it("sanitizeSelection clamps invalid pairs to a startable map + count", () => {
     // Compact can't host 3 players → count clamps into its supported set (4–5, first = 4).
     expect(sanitizeSelection("compact", 3)).toEqual({ mapId: "compact", count: 4 });
-    // The boss map is startable (4–6 players) — a valid pair stays put.
+    // The boss map is startable (2–6 players) — a valid pair stays put.
     expect(sanitizeSelection("boss-core", 5)).toEqual({ mapId: "boss-core", count: 5 });
+    expect(sanitizeSelection("boss-core", 2)).toEqual({ mapId: "boss-core", count: 2 });
     // Unknown maps fall back to Standard.
     expect(sanitizeSelection("ghost", 4)).toEqual({ mapId: "standard", count: 4 });
   });
@@ -380,6 +381,13 @@ describe("map catalog", () => {
     expect(boss.comingSoon).toBeFalsy();
     expect(boss.board(4).boss).toBe(true);
     expect(GAME_MAPS.some((m) => m.category === "boss")).toBe(true);
+  });
+
+  it("boss map gives 2P a taller board than Standard for more room around Buu", () => {
+    const boss2 = MAP_BY_ID["boss-core"].board(2);
+    expect(boss2.boss).toBe(true);
+    expect(boss2.width).toBe(BOARD_SPECS[2].width);
+    expect(boss2.height).toBeGreaterThan(BOARD_SPECS[2].height);
   });
 });
 

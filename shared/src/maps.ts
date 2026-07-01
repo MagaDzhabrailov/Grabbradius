@@ -161,9 +161,15 @@ const BOSS_CORE: GameMap = {
   name: "The Core",
   blurb: "Majin Buu looms at the center, warping the board. Outlast your rivals — or land the killing blow.",
   category: "boss",
-  supportedCounts: [3, 4, 5, 6],
+  supportedCounts: [2, 3, 4, 5, 6],
   board(count) {
-    return { ...STANDARD.board(count), boss: true };
+    const base = STANDARD.board(count);
+    // 2P's standard board is only 10×8 with two full-width home rows top/bottom,
+    // leaving Buu just 4 middle rows to roam — cramped next to the 3-6P boards
+    // (which spawn him inside wide, empty corner-block interiors). Give 2P more
+    // vertical room so his chase/mayhem has space to breathe.
+    const board = count === 2 ? { ...base, height: 12 } : base;
+    return { ...board, boss: true };
   },
 };
 

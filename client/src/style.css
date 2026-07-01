@@ -614,6 +614,12 @@ select.field {
   100% { background: transparent; }
 }
 .prow .pname { color: var(--text); font-weight: 500; }
+.prow.targeted { border-color: rgba(255, 90, 77, 0.5); animation: target-pulse 1.6s ease-in-out infinite; }
+@keyframes target-pulse {
+  0%, 100% { box-shadow: 0 0 0 rgba(255, 90, 77, 0); }
+  50% { box-shadow: 0 0 10px rgba(255, 90, 77, 0.35); }
+}
+.boss-target-badge { margin-left: 4px; font-size: 12px; filter: drop-shadow(0 0 3px rgba(255, 90, 77, 0.6)); }
 .pcount { margin-left: auto; font-family: var(--font-ui); font-weight: 700; font-variant-numeric: tabular-nums; font-size: 14px; color: var(--text-dim); }
 .orbbar { height: 5px; background: rgba(255, 255, 255, 0.05); border-radius: var(--r-pill); overflow: hidden; margin: 0 8px 3px; }
 .orbfill { display: block; height: 100%; border-radius: var(--r-pill); box-shadow: 0 0 9px currentColor; filter: saturate(1.15) brightness(1.08); transition: width 0.4s var(--ease); }

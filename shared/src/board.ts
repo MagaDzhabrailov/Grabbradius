@@ -39,23 +39,21 @@ export function tileAt(state: GameState, x: number, y: number): Tile {
 }
 
 // --- Boss Mode footprint helpers -------------------------------------------
-/** Centre tile for Buu's footprint on a board of this size, clamped so the whole
- *  BOSS_FOOTPRINT×BOSS_FOOTPRINT block stays in bounds. */
+/** Footprint origin (min-corner tile) for Buu's spawn on a board of this size,
+ *  clamped so the whole BOSS_FOOTPRINT×BOSS_FOOTPRINT block stays in bounds. */
 export function bossCenter(width: number, height: number): Vec2 {
-  const half = (BOSS_FOOTPRINT - 1) >> 1; // 1 for a 3×3
   const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
   return {
-    x: clamp(Math.floor(width / 2), half, width - 1 - half),
-    y: clamp(Math.floor(height / 2), half, height - 1 - half),
+    x: clamp(Math.floor((width - BOSS_FOOTPRINT) / 2), 0, width - BOSS_FOOTPRINT),
+    y: clamp(Math.floor((height - BOSS_FOOTPRINT) / 2), 0, height - BOSS_FOOTPRINT),
   };
 }
 
-/** The nine (BOSS_FOOTPRINT²) tiles Buu occupies. */
+/** The BOSS_FOOTPRINT² tiles Buu occupies. */
 export function bossTiles(boss: BossState): Vec2[] {
-  const half = (BOSS_FOOTPRINT - 1) >> 1;
   const out: Vec2[] = [];
-  for (let dy = -half; dy <= half; dy++) {
-    for (let dx = -half; dx <= half; dx++) out.push({ x: boss.cx + dx, y: boss.cy + dy });
+  for (let dy = 0; dy < BOSS_FOOTPRINT; dy++) {
+    for (let dx = 0; dx < BOSS_FOOTPRINT; dx++) out.push({ x: boss.cx + dx, y: boss.cy + dy });
   }
   return out;
 }
@@ -65,8 +63,14 @@ export function bossTiles(boss: BossState): Vec2[] {
 export function isBossTile(state: GameState, x: number, y: number): boolean {
   const b = state.boss;
   if (!b) return false;
-  const half = (BOSS_FOOTPRINT - 1) >> 1;
-  return Math.abs(x - b.cx) <= half && Math.abs(y - b.cy) <= half;
+  return x >= b.cx && x < b.cx + BOSS_FOOTPRINT && y >= b.cy && y < b.cy + BOSS_FOOTPRINT;
+}
+
+/** World-space (tile-space, possibly fractional) centre of Buu's footprint —
+ *  BOSS_FOOTPRINT is even, so the true centre sits between tiles. */
+export function bossFootprintCenter(boss: BossState): Vec2 {
+  const off = (BOSS_FOOTPRINT - 1) / 2;
+  return { x: boss.cx + off, y: boss.cy + off };
 }
 
 export function pieceAt(state: GameState, x: number, y: number): Piece | undefined {

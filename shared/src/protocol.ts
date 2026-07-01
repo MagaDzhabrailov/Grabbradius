@@ -46,6 +46,7 @@ export type GameEvent =
   | { type: "bossActed"; action: "tiles" | "lava"; tiles: { x: number; y: number }[]; targetX: number; targetY: number } // Buu warps terrain — face + beam toward (targetX,targetY)
   | { type: "bossDamaged"; hp: number; maxHp: number; x: number; y: number } // hit at (x,y); drives the squash/flash + health bar
   | { type: "bossDefeated"; player: string; x: number; y: number } // killing blow at (x,y) → this player wins (a gameOver follows)
+  | { type: "bossMoved"; cx: number; cy: number; facingX: number; facingY: number; newTarget: boolean; stomped: { x: number; y: number }[] } // Buu stepped his footprint toward his chase target and turned to face them; newTarget marks a fresh pick vs. a routine step; stomped = newly-entered tiles whose elevation just sank
   | { type: "turnChanged"; player: string; round: number; deadline: number | null }
   | { type: "gameOver"; winner: string | null; winningTeam?: number | null };
 

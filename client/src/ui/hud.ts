@@ -218,11 +218,13 @@ export class Hud {
     for (const p of state.players) {
       const isTurn = p.id === state.currentPlayerId && state.phase === "playing";
       const justDied = this.prevAlive.get(p.id) === true && !p.alive;
-      const row = h("div", { class: "prow" + (isTurn ? " active" : "") + (p.alive ? "" : " dead") + (justDied ? " dying" : "") }, [
+      const isTargeted = p.id === state.boss?.targetPlayerId;
+      const row = h("div", { class: "prow" + (isTurn ? " active" : "") + (p.alive ? "" : " dead") + (justDied ? " dying" : "") + (isTargeted ? " targeted" : "") }, [
         avatar(p.name, p.color, 24),
         h("span", { class: "pname" }, [p.name + (p.id === state.youId ? " (you)" : "")]),
         h("span", { class: "pcount", title: "Pieces" }, [String(p.pieceCount)]),
         p.connected ? document.createTextNode("") : h("span", { class: "tag wait" }, ["off"]),
+        isTargeted ? h("span", { class: "boss-target-badge", title: "Majin Buu is hunting this player" }, ["🎯"]) : document.createTextNode(""),
       ]);
       const bar = h("div", { class: "orbbar" }, [
         h("span", { class: "orbfill", style: `width:${(p.orbControl / maxOrb) * 100}%;background:${p.color}` }),

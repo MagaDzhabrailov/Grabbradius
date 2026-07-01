@@ -3,8 +3,8 @@
 // of each round (runBossTurn, called from onRoundStart), and is hurt by rams /
 // offensive abilities (damageBoss). A killing blow ends the match for the attacker.
 
-import { BOSS_FOOTPRINT } from "../constants";
-import { isBossTile, tileAt } from "../board";
+import { BOSS_CHASE_ROUNDS_MAX, BOSS_CHASE_ROUNDS_MIN, BOSS_FOOTPRINT } from "../constants";
+import { bossFootprintCenter, bossTiles, destroyPiece, isBossTile, orbAt, pieceAt, piecesOf, tileAt } from "../board";
 import { GamePhase, TileKind } from "../types";
 import type { BossState, GameState, Piece, Vec2 } from "../types";
 import { nextFloat, pick, randInt } from "../rng";
@@ -34,7 +34,8 @@ export function damageBoss(state: GameState, attackerId: string, x: number, y: n
 
   // Killing blow → the attacker wins outright (even if the ram cost them their last piece).
   // Buu is removed (he explodes); the defeat event carries his centre for the blast VFX.
-  events.push({ type: "bossDefeated", player: attackerId, x: b.cx, y: b.cy });
+  const centre = bossFootprintCenter(b);
+  events.push({ type: "bossDefeated", player: attackerId, x: centre.x, y: centre.y });
   state.boss = undefined;
   state.phase = GamePhase.Ended;
   state.winner = attackerId;
@@ -81,11 +82,83 @@ export function runBossTurn(state: GameState, events: GameEvent[]): void {
     if (nextFloat(state.rng) < 0.5) bossTileWarp(state, b, events);
     else bossLavaHazard(state, b, events);
   }
+  bossChaseStep(state, b, events);
 }
 
-/** Raise or lower a random 2×2 / 3×3 cluster (off the footprint) by one level. */
+/** Pick a living player with pieces left on the board, at random. */
+function pickChaseTarget(state: GameState): string | undefined {
+  const candidates = state.players.filter((p) => p.alive && piecesOf(state, p.id).length > 0).map((p) => p.id);
+  return candidates.length ? pick(state.rng, candidates) : undefined;
+}
+
+/** Buu picks (and periodically re-picks) one player to stalk, rotates his face toward
+ *  their nearest piece, and steps his footprint one tile closer. Walking onto an
+ *  occupied tile crushes the piece there (destroyPiece) — this is on top of, not
+ *  instead of, the ram/ability damage vectors. Deterministic off state.rng. */
+function bossChaseStep(state: GameState, b: BossState, events: GameEvent[]): void {
+  const targetStillValid = b.targetPlayerId !== undefined
+    && state.players.some((p) => p.id === b.targetPlayerId && p.alive)
+    && piecesOf(state, b.targetPlayerId).length > 0;
+  const newTarget = !targetStillValid || b.chaseRoundsLeft === undefined || b.chaseRoundsLeft <= 0;
+  if (newTarget) {
+    b.targetPlayerId = pickChaseTarget(state);
+    b.chaseRoundsLeft = randInt(state.rng, BOSS_CHASE_ROUNDS_MIN, BOSS_CHASE_ROUNDS_MAX);
+  }
+  if (!b.targetPlayerId) return;
+  b.chaseRoundsLeft!--;
+
+  const targets = piecesOf(state, b.targetPlayerId);
+  if (!targets.length) return;
+  const centre = bossFootprintCenter(b);
+  let nearest = targets[0];
+  let bestDist = Infinity;
+  for (const p of targets) {
+    const d = Math.max(Math.abs(p.x - centre.x), Math.abs(p.y - centre.y));
+    if (d < bestDist) { bestDist = d; nearest = p; }
+  }
+
+  const dx = Math.sign(nearest.x - centre.x);
+  const dy = Math.sign(nearest.y - centre.y);
+  const nx = Math.max(0, Math.min(state.width - BOSS_FOOTPRINT, b.cx + dx));
+  const ny = Math.max(0, Math.min(state.height - BOSS_FOOTPRINT, b.cy + dy));
+
+  if (nx !== b.cx || ny !== b.cy) {
+    const oldTiles = bossTiles(b);
+    b.cx = nx;
+    b.cy = ny;
+    const newTiles = bossTiles(b);
+    const enteredTiles = newTiles.filter((t) => !oldTiles.some((o) => o.x === t.x && o.y === t.y));
+    for (const t of newTiles) {
+      const crushed = pieceAt(state, t.x, t.y);
+      if (crushed) destroyPiece(state, crushed, "destroy", events);
+      const orb = orbAt(state, t.x, t.y);
+      if (orb) delete state.orbs[orb.id];
+    }
+
+    // Stomp: each newly-entered footprint tile permanently sinks by one level,
+    // leaving a visible scar along Buu's chase trail (skips already-lowest tiles).
+    const stomped: Vec2[] = [];
+    for (const c of enteredTiles) {
+      const t = tileAt(state, c.x, c.y);
+      if (t.kind === TileKind.Hole || t.kind === TileKind.Scorched) continue;
+      const ne = clampElevation(t.elevation - 1);
+      if (ne !== t.elevation) {
+        t.elevation = ne;
+        stomped.push(c);
+      }
+    }
+
+    events.push({ type: "tilesChanged", tiles: newTiles });
+    if (stomped.length) events.push({ type: "tilesChanged", tiles: stomped });
+    events.push({ type: "bossMoved", cx: b.cx, cy: b.cy, facingX: nearest.x, facingY: nearest.y, newTarget, stomped });
+    return;
+  }
+  events.push({ type: "bossMoved", cx: b.cx, cy: b.cy, facingX: nearest.x, facingY: nearest.y, newTarget, stomped: [] });
+}
+
+/** Raise or lower a random 2×2..(BOSS_FOOTPRINT+1)² cluster (off the footprint) by one level. */
 function bossTileWarp(state: GameState, b: BossState, events: GameEvent[]): void {
-  const size = randInt(state.rng, 2, BOSS_FOOTPRINT); // 2×2 or 3×3
+  const size = randInt(state.rng, 2, BOSS_FOOTPRINT + 1); // varies the warp cluster size
   const delta = pick(state.rng, [1, -1] as const);
 
   let cluster: Vec2[] | null = null;

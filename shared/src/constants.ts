@@ -59,11 +59,15 @@ export const MAX_PLAYERS = 6;
 export const BOSS_NAME = "Majin Buu";
 /** Hit points. Each ram (a piece sacrificed onto the footprint) or offensive
  *  ability landed on Buu's tiles deals 1; the killing blow wins the match. */
-export const BOSS_MAX_HP = 5;
+export const BOSS_MAX_HP = 25;
 /** Mayhem actions Buu takes at the top of each round (tile-warp / lava drop). */
 export const BOSS_MOVES_PER_ROUND = 2;
-/** Side length of Buu's square footprint at the board centre (3 → a 3×3 block). */
-export const BOSS_FOOTPRINT = 3;
+/** Side length of Buu's square footprint (2 → a 2×2 block). */
+export const BOSS_FOOTPRINT = 2;
+/** After its tile mayhem, Buu takes one step (footprint-width) toward its current
+ *  chase target. Rounds a target is stalked before Buu picks a new one at random. */
+export const BOSS_CHASE_ROUNDS_MIN = 3;
+export const BOSS_CHASE_ROUNDS_MAX = 6;
 
 /**
  * Board size + pieces-per-player by player count (GDD §10 table).
@@ -90,8 +94,8 @@ export const BOARD_SPECS: Record<number, BoardSpec> = {
  *  colour. See TEAMS_BOARD for the fixed arena. */
 export const TEAM_COUNT = 2;
 export const TEAM_COLORS = [
-  "#ff4d54", // Crimson
-  "#3b8cff", // Azure
+  "#000000", // BLACKS
+  "#ffffff", // Whites
 ];
 export const TEAM_NAMES = ["Crimson", "Azure"];
 /** Fixed teams arena: a simple 10×10 board with 20 pieces per team (split among
@@ -110,9 +114,9 @@ export const PLAYER_COLORS = [
 
 /** Spawn-weight by rarity for the orb generator (GDD §12.1). */
 export const RARITY_WEIGHTS: Record<"common" | "uncommon" | "rare", number> = {
-  common: 60,
+  common: 50,
   uncommon: 30,
-  rare: 10,
+  rare: 20,
 };
 
 /**
@@ -130,11 +134,11 @@ export const RARITY_WEIGHTS: Record<"common" | "uncommon" | "rare", number> = {
  * These only reshape the *feel* of the pool — each power keeps its rarity tier.
  */
 export const POWER_SPAWN_WEIGHTS: Record<string, number> = {
-  trench_row: 0.18,
-  trench_column: 0.18,
-  fault_line_row: 0.18,
-  fault_line_column: 0.18,
-  jump_proof: 1.5,
+  trench_row: 0.25,
+  trench_column: 0.25,
+  fault_line_row: 0.25,
+  fault_line_column: 0.25,
+  jump_proof: 1.1,
 };
 
 /** Max log entries retained in game state. */

@@ -98,11 +98,13 @@ export interface Turret {
  *  the attacker. */
 export interface BossState {
   name: string;
-  cx: number;            // centre tile of the footprint
+  cx: number;            // footprint origin (min-corner tile), footprint spans [cx, cx+BOSS_FOOTPRINT)
   cy: number;
   hp: number;            // current hit points
   maxHp: number;
   movesPerRound: number; // mayhem actions per round
+  targetPlayerId?: string; // player Buu is currently stalking (rotates to face + chases them)
+  chaseRoundsLeft?: number; // rounds left on the current target before re-randomizing
 }
 
 export enum GamePhase {

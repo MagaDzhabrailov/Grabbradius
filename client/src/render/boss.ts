@@ -40,13 +40,21 @@ export class BossToken {
 
   private faceTextures: (THREE.Texture | null)[] = [null, null, null];
   private faceIndex = 0;
-  private swapTimer = randRange(2, 5);
+  // Idle "look around": every ~4s, glance left then right then settle (usually back to
+  // forward, occasionally onto a random face instead). glanceQueue holds the remaining
+  // {faceIndex, hold} steps of the current glance; glanceTimer paces the next cycle.
+  private glanceTimer = randRange(3.2, 4.4);
+  private glanceQueue: { index: number; hold: number }[] = [];
+  private glanceStepTime = 0;
 
   private targetRotY = 0;
   private hitTime = -1;   // seconds into the squash/stretch reaction (-1 = idle)
   private flashTime = -1; // seconds into the red flash (-1 = idle)
+  private roarTime = -1;  // seconds into the inhale-then-punch reaction (-1 = idle)
   private baseY = 0;
   private bobPhase = Math.random() * Math.PI * 2;
+  private positioned = false;
+  private targetPos = new THREE.Vector3();
 
   private baseSideColor = new THREE.Color(BODY_COLOR);
   private baseTopColor = new THREE.Color(TOP_COLOR);
@@ -86,10 +94,16 @@ export class BossToken {
     });
   }
 
-  /** Place the token; `y` is the resting base height (tile top). */
+  /** Place (or re-target) the token; `y` is the resting base height (tile top). The
+   *  first call snaps instantly (spawn); later calls glide toward the new spot over a
+   *  few frames in update() — used for Buu's per-round chase step. */
   setPosition(x: number, y: number, z: number): void {
     this.baseY = y;
-    this.group.position.set(x, y, z);
+    this.targetPos.set(x, y, z);
+    if (!this.positioned) {
+      this.positioned = true;
+      this.group.position.set(x, y, z);
+    }
   }
 
   setVisible(v: boolean): void {
@@ -107,23 +121,83 @@ export class BossToken {
     this.flashTime = 0;
   }
 
+  /** Trigger the "fresh chase target" reaction: an inhale squash then a punch-out
+   *  overshoot, no red flash — distinct from hit()'s damage feedback. */
+  roar(): void {
+    this.roarTime = 0;
+  }
+
+  /** Death-cinematic glow pulse: lerps colour/emissive from base toward white-hot as
+   *  `k` (0→1) climbs, driven externally frame-by-frame by startBossDeathCinematic in
+   *  the run-up to the "big bang" beat. Extends the same base→flash lerp infrastructure
+   *  hit()'s flash uses, just toward white instead of red and driven by the caller. */
+  setDeathGlow(k: number): void {
+    const amt = THREE.MathUtils.clamp(k, 0, 1);
+    const white = new THREE.Color(0xffffff);
+    this.sideMat.color.copy(this.baseSideColor).lerp(white, amt);
+    this.topMat.color.copy(this.baseTopColor).lerp(white, amt);
+    this.sideMat.emissive.copy(this.baseGlow).lerp(white, amt);
+    this.topMat.emissive.copy(this.baseGlow).lerp(white, amt);
+    this.sideMat.emissiveIntensity = 0.2 + amt * 2.2;
+    this.topMat.emissiveIntensity = 0.12 + amt * 2.2;
+  }
+
   /** World-space position of the cap centre (the beam muzzle), into `out`. */
   muzzle(out: THREE.Vector3): THREE.Vector3 {
     return out.set(this.group.position.x, this.baseY + this.height * this.group.scale.y, this.group.position.z);
   }
 
-  update(dt: number, t: number): void {
-    // Idle "look around": randomly swap the face texture every 2–5s.
-    this.swapTimer -= dt;
-    if (this.swapTimer <= 0) {
-      this.swapTimer = randRange(2, 5);
-      const avail = this.faceTextures.map((tx, i) => (tx ? i : -1)).filter((i) => i >= 0);
-      if (avail.length) {
-        this.faceIndex = avail[Math.floor(Math.random() * avail.length)];
-        const tex = this.faceTextures[this.faceIndex];
-        if (tex && this.topMat.map !== tex) { this.topMat.map = tex; this.topMat.needsUpdate = true; }
+  private setFace(index: number): void {
+    this.faceIndex = index;
+    const tex = this.faceTextures[index];
+    if (tex && this.topMat.map !== tex) { this.topMat.map = tex; this.topMat.needsUpdate = true; }
+  }
+
+  /** Idle "look around": about every 4s, a quick left→right glance (0.12s a side),
+   *  then settle back on forward — or, occasionally, hold a fully random face instead
+   *  until the next cycle. Only runs once all three face textures are loaded. */
+  private updateIdleGaze(dt: number): void {
+    if (this.glanceQueue.length) {
+      this.glanceStepTime += dt;
+      const step = this.glanceQueue[0];
+      if (this.faceIndex !== step.index) this.setFace(step.index);
+      if (this.glanceStepTime >= step.hold) {
+        this.glanceStepTime = 0;
+        this.glanceQueue.shift();
       }
+      return;
     }
+
+    this.glanceTimer -= dt;
+    if (this.glanceTimer > 0) return;
+    this.glanceTimer = randRange(3.2, 4.4);
+
+    const avail = this.faceTextures.map((tx, i) => (tx ? i : -1)).filter((i) => i >= 0);
+    if (avail.length < 2) return; // need at least forward + one side loaded
+
+    const left = avail.includes(1) ? 1 : avail[0];
+    const right = avail.includes(2) ? 2 : avail[0];
+    const forward = avail.includes(0) ? 0 : avail[0];
+    // Snappy left/right glance, then settle — usually forward, sometimes a random hold
+    // (the hold itself is brief; the face just stays put until the next cycle fires).
+    const restIndex = Math.random() < 0.3 ? avail[Math.floor(Math.random() * avail.length)] : forward;
+    const restHold = 0.15;
+    this.glanceQueue = [
+      { index: left, hold: 0.12 },
+      { index: right, hold: 0.12 },
+      { index: restIndex, hold: restHold },
+    ];
+    this.glanceStepTime = 0;
+  }
+
+  update(dt: number, t: number): void {
+    // Glide toward the current target tile (Buu's per-round chase step); Y is handled
+    // separately below (breathing bob folded on top of baseY).
+    const followSpeed = 1 - Math.exp(-4 * dt);
+    this.group.position.x += (this.targetPos.x - this.group.position.x) * followSpeed;
+    this.group.position.z += (this.targetPos.z - this.group.position.z) * followSpeed;
+
+    this.updateIdleGaze(dt);
 
     // Ease rotation toward the faced heading (shortest way around).
     let d = this.targetRotY - this.mesh.rotation.y;
@@ -141,6 +215,27 @@ export class BossToken {
       sy = THREE.MathUtils.lerp(0.6, 1, e);
       sx = THREE.MathUtils.lerp(1.18, 1, e);
       if (k >= 1) this.hitTime = -1;
+    }
+
+    // Roar reaction (inhale squash → punch overshoot → settle, ~0.5s total). Overrides
+    // the hit scale if both happen to be active — they don't normally overlap.
+    if (this.roarTime >= 0) {
+      this.roarTime += dt;
+      const SQUASH = 0.15, PUNCH = 0.2;
+      if (this.roarTime < SQUASH) {
+        const k = this.roarTime / SQUASH;
+        sy = THREE.MathUtils.lerp(1, 0.82, k);
+        sx = THREE.MathUtils.lerp(1, 1.1, k);
+      } else if (this.roarTime < SQUASH + PUNCH) {
+        const e = easeOutElastic((this.roarTime - SQUASH) / PUNCH);
+        sy = THREE.MathUtils.lerp(0.82, 1.15, e);
+        sx = THREE.MathUtils.lerp(1.1, 0.9, e);
+      } else {
+        const k = Math.min(1, (this.roarTime - SQUASH - PUNCH) / 0.15);
+        sy = THREE.MathUtils.lerp(1.15, 1, k);
+        sx = THREE.MathUtils.lerp(0.9, 1, k);
+        if (k >= 1) this.roarTime = -1;
+      }
     }
     this.group.scale.set(sx, sy, sx);
 

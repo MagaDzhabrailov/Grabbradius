@@ -878,6 +878,24 @@ const SYNTH: Record<string, Synth> = {
       a.tone({ f: f * 1.5, type: "triangle", dur: 0.08, gain: 0.05, at: i * 0.13 + 0.01 });
     }
   },
+  // Buu locks onto a new chase target — a short descending bark: a low-noise growl
+  // punch followed by a falling tonal snarl.
+  boss_roar: (a) => {
+    a.noise({ dur: 0.16, type: "bandpass", f: 900, f2: 260, q: 1.6, gain: 0.22, attack: 0.002 });
+    a.tone({ f: 340, f2: 90, type: "sawtooth", dur: 0.45, gain: 0.2, attack: 0.01 });
+    a.tone({ f: 170, f2: 55, type: "square", dur: 0.4, gain: 0.12, at: 0.05 });
+  },
+  // Death cinematic — a rising drone as Buu cracks apart in the run-up to the bang.
+  boss_death_charge: (a) => {
+    a.tone({ f: 90, f2: 260, type: "sawtooth", dur: 1.3, gain: 0.14, attack: 0.15 });
+    a.tone({ f: 45, f2: 130, type: "sine", dur: 1.3, gain: 0.2, attack: 0.2 });
+    a.noise({ dur: 1.2, type: "bandpass", f: 400, f2: 2400, q: 3, gain: 0.05, curve: "lin", attack: 0.2 });
+  },
+  // Death cinematic — the aftermath settling into quiet as the camera eases home.
+  boss_death_settle: (a) => {
+    a.tone({ f: 220, f2: 90, type: "sine", dur: 0.9, gain: 0.1, attack: 0.05 });
+    a.noise({ dur: 0.8, type: "lowpass", f: 500, f2: 80, q: 0.6, gain: 0.08, attack: 0.05 });
+  },
 
   // ---- Killcam (elimination cutscene) ------------------------------------
   // killcam_hit: the slow-motion impact stinger that opens the cutscene — a sub-bass
