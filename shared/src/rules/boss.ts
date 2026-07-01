@@ -3,7 +3,7 @@
 // of each round (runBossTurn, called from onRoundStart), and is hurt by rams /
 // offensive abilities (damageBoss). A killing blow ends the match for the attacker.
 
-import { BOSS_CHASE_ROUNDS_MAX, BOSS_CHASE_ROUNDS_MIN, BOSS_FOOTPRINT } from "../constants";
+import { BOSS_CHASE_ROUNDS_MAX, BOSS_CHASE_ROUNDS_MIN, BOSS_FOOTPRINT, BOSS_KIBLAST_CHANCE, BOSS_LAVA_CHANCE, BOSS_RETARGET_CHANCE } from "../constants";
 import { bossFootprintCenter, bossTiles, destroyPiece, isBossTile, orbAt, pieceAt, piecesOf, tileAt } from "../board";
 import { GamePhase, TileKind } from "../types";
 import type { BossState, GameState, Piece, Vec2 } from "../types";
@@ -72,22 +72,42 @@ export function bossTileHitByPower(state: GameState, piece: Piece, powerId: stri
   return null;
 }
 
-/** Buu's turn: BOSS_MOVES_PER_ROUND mayhem actions, each a coin-flip between
- *  warping a tile cluster's height and dropping a permanent lava tile. Deterministic
+/** Buu's turn: BOSS_MOVES_PER_ROUND mayhem actions, each weighted between warping a
+ *  tile cluster's height (common), dropping a permanent lava tile (rare — it's a
+ *  lasting hazard), and unleashing the Ki Blast Barrage ultimate (rarer still). Then
+ *  he frequently reconsiders who to stalk before taking his chase step. Deterministic
  *  (drives off state.rng) so every client sees the same chaos from the event stream. */
 export function runBossTurn(state: GameState, events: GameEvent[]): void {
   const b = state.boss;
   if (!b || state.phase !== GamePhase.Playing) return;
-  for (let i = 0; i < b.movesPerRound; i++) {
-    if (nextFloat(state.rng) < 0.5) bossTileWarp(state, b, events);
-    else bossLavaHazard(state, b, events);
+  // EMP Shock caught his footprint: sit this act out entirely — no mayhem, no chase
+  // step — same "can neither move nor cast" treatment a disabled piece gets.
+  if (b.stunnedActs > 0) {
+    b.stunnedActs--;
+    events.push({ type: "bossStunned", roundsLeft: b.stunnedActs });
+    return;
   }
+  for (let i = 0; i < b.movesPerRound; i++) {
+    const roll = nextFloat(state.rng);
+    if (roll < BOSS_KIBLAST_CHANCE) bossKiBlastBarrage(state, b, events);
+    else if (roll < BOSS_KIBLAST_CHANCE + BOSS_LAVA_CHANCE) bossLavaHazard(state, b, events);
+    else bossTileWarp(state, b, events);
+  }
+  // Dynamic aggro: after unleashing his mayhem, Buu often reconsiders his target
+  // outright (on top of the normal chaseRoundsLeft countdown), so no one player gets
+  // stalked the whole match.
+  if (b.targetPlayerId !== undefined && nextFloat(state.rng) < BOSS_RETARGET_CHANCE) b.chaseRoundsLeft = 0;
   bossChaseStep(state, b, events);
 }
 
-/** Pick a living player with pieces left on the board, at random. */
-function pickChaseTarget(state: GameState): string | undefined {
-  const candidates = state.players.filter((p) => p.alive && piecesOf(state, p.id).length > 0).map((p) => p.id);
+/** Pick a living player with pieces left on the board, at random — excluding `exclude`
+ *  (the player Buu is leaving) whenever someone else still qualifies, so a retarget
+ *  always locks onto another enemy instead of re-rolling straight back onto the same
+ *  one and squandering the switch. */
+function pickChaseTarget(state: GameState, exclude?: string): string | undefined {
+  const all = state.players.filter((p) => p.alive && piecesOf(state, p.id).length > 0).map((p) => p.id);
+  const others = exclude !== undefined ? all.filter((id) => id !== exclude) : all;
+  const candidates = others.length ? others : all;
   return candidates.length ? pick(state.rng, candidates) : undefined;
 }
 
@@ -101,7 +121,9 @@ function bossChaseStep(state: GameState, b: BossState, events: GameEvent[]): voi
     && piecesOf(state, b.targetPlayerId).length > 0;
   const newTarget = !targetStillValid || b.chaseRoundsLeft === undefined || b.chaseRoundsLeft <= 0;
   if (newTarget) {
-    b.targetPlayerId = pickChaseTarget(state);
+    // Only exclude the outgoing target when it's a deliberate switch (still alive with
+    // pieces on the board) — if it's gone/eliminated there's nothing to exclude.
+    b.targetPlayerId = pickChaseTarget(state, targetStillValid ? b.targetPlayerId : undefined);
     b.chaseRoundsLeft = randInt(state.rng, BOSS_CHASE_ROUNDS_MIN, BOSS_CHASE_ROUNDS_MAX);
   }
   if (!b.targetPlayerId) return;
@@ -217,4 +239,38 @@ function bossLavaHazard(state: GameState, b: BossState, events: GameEvent[]): vo
   t.expiresPly = undefined; // no expiry → permanent (turn.ts only reverts lava with an expiry)
   events.push({ type: "tilesChanged", tiles: [c] });
   events.push({ type: "bossActed", action: "lava", tiles: [c], targetX: c.x, targetY: c.y });
+}
+
+/** Buu's ultimate: gathers a boiling orb of ki and fires exactly 3 blasts at random
+ *  off-footprint tiles, instantly destroying any piece caught underneath (an artillery
+ *  strike — it doesn't touch terrain). Deterministic off state.rng; targetX/Y is the
+ *  centroid of the impact tiles, for the client to aim Buu's charge-up at. */
+function bossKiBlastBarrage(state: GameState, b: BossState, events: GameEvent[]): void {
+  const pool: Vec2[] = [];
+  for (let y = 0; y < state.height; y++) {
+    for (let x = 0; x < state.width; x++) {
+      if (isBossTile(state, x, y)) continue;
+      pool.push({ x, y });
+    }
+  }
+  if (!pool.length) return;
+
+  const targets: Vec2[] = [];
+  for (let i = 0; i < 3 && pool.length; i++) {
+    const idx = randInt(state.rng, 0, pool.length - 1);
+    targets.push(pool.splice(idx, 1)[0]);
+  }
+  for (const t of targets) {
+    const hit = pieceAt(state, t.x, t.y);
+    if (hit) destroyPiece(state, hit, "destroy", events);
+    // A ki blast strong enough to destroy a piece also wipes out any orb caught
+    // underneath it — otherwise it's left floating on the scorched tile, an artifact
+    // of an impact that should have vaporized it too (mirrors bossChaseStep's crush).
+    const orb = orbAt(state, t.x, t.y);
+    if (orb) delete state.orbs[orb.id];
+  }
+
+  const targetX = Math.round(targets.reduce((s, t) => s + t.x, 0) / targets.length);
+  const targetY = Math.round(targets.reduce((s, t) => s + t.y, 0) / targets.length);
+  events.push({ type: "bossActed", action: "kiblast", tiles: targets, targetX, targetY });
 }

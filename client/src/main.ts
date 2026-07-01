@@ -772,13 +772,23 @@ class App {
           break;
         // --- Boss Mode (Majin Buu) ---
         case "bossActed":
-          this.audio.cue(e.action === "lava" ? "boss_destroy" : "boss_stomp");
-          this.audio.cue("boss_laser");
-          this.view.bossAct(e.action, e.targetX, e.targetY, e.tiles);
+          if (e.action === "kiblast") {
+            // Multi-phase cinematic (charge → orb → fire → impact) drives its own SFX
+            // beats via onAudio, unlike the immediate cue() calls below.
+            this.view.bossKiBlastBarrage(e.targetX, e.targetY, e.tiles, (evt, info) => this.onSfx(evt, info));
+          } else {
+            this.audio.cue(e.action === "lava" ? "boss_destroy" : "boss_stomp");
+            this.audio.cue("boss_laser");
+            this.view.bossAct(e.action, e.targetX, e.targetY, e.tiles);
+          }
           break;
         case "bossDamaged":
           this.audio.cue("boss_hit");
           this.view.bossHit(e.x, e.y); // squash/stretch + red flash (bar already drained from state)
+          break;
+        case "bossStunned":
+          this.audio.cue("emp_shock");
+          this.view.bossStunned(); // cyan squash — EMP'd, sitting this act out
           break;
         case "bossDefeated":
           // Defer the cutscene: applyViewUpdate launches it after the board settles and
@@ -914,7 +924,9 @@ class App {
     dom.addEventListener("dblclick", (e) => {
       if (this.cinematicRunning()) return;
       const point = this.view.pickExactPoint(e.clientX, e.clientY);
-      if (point) this.tryBoardPing(point.x, point.y);
+      // The server rejects non-integer tile coords, and the raycast hit point is a
+      // continuous position across the tile face — round to the tile index it landed on.
+      if (point) this.tryBoardPing(Math.round(point.x), Math.round(point.y));
     });
     dom.addEventListener("contextmenu", (e) => {
       e.preventDefault();
@@ -1075,6 +1087,7 @@ class App {
         this.premove = null;
         this.selectedId = pick.pieceId; // local-only highlight (no server select off-turn)
         this.view.setSelection(pick.pieceId);
+        this.panel.update(this.state, pick.pieceId); // show its powers even though it's not our turn
         this.audio.play("select");
         this.updatePremoveChip();
         this.recomputeHighlights();
@@ -1090,6 +1103,7 @@ class App {
         this.premoveFrom = null;
         this.selectedId = null;
         this.view.setSelection(null);
+        this.panel.update(this.state, null);
         this.hud.toast("Premove queued — runs when your turn starts");
         this.updatePremoveChip();
         this.recomputeHighlights();
@@ -1127,6 +1141,7 @@ class App {
     if (wasSource && !this.canAct() && this.selectedId === wasSource) {
       this.selectedId = null;
       this.view.setSelection(null);
+      if (this.state) this.panel.update(this.state, null);
     }
     this.updatePremoveChip();
     this.recomputeHighlights();

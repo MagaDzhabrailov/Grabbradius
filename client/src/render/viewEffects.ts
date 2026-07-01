@@ -66,6 +66,7 @@ declare module "./view" {
       target: { id: string; x: number; y: number },
       onComplete: () => void,
       onAudio: AudioCb,
+      lethal?: boolean,
     ): void;
   startTectonicEffect(onComplete: () => void, onAudio: (evt: string) => void): void;
   startMultiplyEffect(
@@ -135,8 +136,51 @@ declare module "./view" {
   clientAllied(state: ClientGameState, a: string, b: string): boolean;
   pieceCarriesPower(p: ClientPiece): boolean;
   bossRoar(cx: number, cy: number): void;
+  bossKiBlastBarrage(
+      cx: number,
+      cy: number,
+      targets: { x: number; y: number }[],
+      onAudio: AudioCb,
+    ): void;
   }
 }
+
+// Ki Blast Barrage — the boiling core/edge orb shader. View-space fresnel (not
+// world-space) so it's stable regardless of camera position; vertex displacement is a
+// cheap sum-of-sines "boil" along the normal rather than a real noise texture, since
+// the orb only lives on-screen for ~1s.
+const kiOrbVertex = /* glsl */ `
+  uniform float uTime;
+  uniform float uBoil;
+  varying vec3 vNormalV;
+  varying vec3 vViewPos;
+  varying vec3 vPos;
+  void main() {
+    vec3 pos = position;
+    float n = sin(pos.x * 9.0 + uTime * 14.0) * sin(pos.y * 7.0 - uTime * 11.0) * sin(pos.z * 8.0 + uTime * 9.0);
+    pos += normalize(position) * n * uBoil;
+    vPos = pos;
+    vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+    vViewPos = mv.xyz;
+    vNormalV = normalize(normalMatrix * normal);
+    gl_Position = projectionMatrix * mv;
+  }
+`;
+const kiOrbFragment = /* glsl */ `
+  uniform vec3 uCore;
+  uniform vec3 uEdge;
+  uniform float uTime;
+  varying vec3 vNormalV;
+  varying vec3 vViewPos;
+  varying vec3 vPos;
+  void main() {
+    vec3 viewDir = normalize(-vViewPos);
+    float fres = pow(1.0 - max(dot(normalize(vNormalV), viewDir), 0.0), 2.2);
+    float crackle = sin(vPos.x * 20.0 + uTime * 30.0) * sin(vPos.y * 17.0 - uTime * 22.0) * sin(vPos.z * 15.0 + uTime * 18.0);
+    vec3 col = mix(uCore, uEdge, clamp(fres * 1.15 + crackle * 0.18, 0.0, 1.0));
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
 
   // === Power animation effects ===============================================
 
@@ -213,11 +257,17 @@ View.prototype.triggerPowerEffect = function (
     }
 
     if (baseId === "sniper_sight") {
-      const cap = events.find((e) => e.type === "captured" && e.cause === "destroy");
-      if (!cap || cap.type !== "captured") return false;
       const src = prevState.pieces.find((p) => p.id === pa.pieceId);
       if (!src) return false;
-      this.startSniperEffect(pa.pieceId, { x: src.x, y: src.y }, { id: cap.pieceId, x: cap.x, y: cap.y }, onComplete, onAudio);
+      const cap = events.find((e) => e.type === "captured" && e.cause === "destroy");
+      if (cap && cap.type === "captured") {
+        this.startSniperEffect(pa.pieceId, { x: src.x, y: src.y }, { id: cap.pieceId, x: cap.x, y: cap.y }, onComplete, onAudio, true);
+        return true;
+      }
+      // Jump Proof survives the shot — its shield shatters instead of the piece dying.
+      const strip = events.find((e) => e.type === "upgradeStripped" && e.upgrade === "jumpProof");
+      if (!strip || strip.type !== "upgradeStripped") return false;
+      this.startSniperEffect(pa.pieceId, { x: src.x, y: src.y }, { id: strip.pieceId, x: strip.x, y: strip.y }, onComplete, onAudio, false);
       return true;
     }
 
@@ -1440,6 +1490,7 @@ View.prototype.startSniperEffect = function (
     target: { id: string; x: number; y: number },
     onComplete: () => void,
     onAudio: AudioCb,
+    lethal = true,
   ): void {
     const fromElev = this.state?.tiles[from.y * this.w + from.x]?.elevation ?? 0;
     const tgtElev  = this.state?.tiles[target.y * this.w + target.x]?.elevation ?? 0;
@@ -1556,8 +1607,10 @@ View.prototype.startSniperEffect = function (
           muzzleMat.opacity = Math.max(0, 1 - p * 2.5);
           if (p >= 1) {
             beamMat.opacity = 0;
-            const pv = pieceMeshes.get(target.id);
-            if (pv) pv.group.visible = false;
+            if (lethal) {
+              const pv = pieceMeshes.get(target.id);
+              if (pv) pv.group.visible = false;
+            }
             phase = "impact"; t = 0;
             pivot.scale.setScalar(0);
             onAudio("sniper_hit");
@@ -2783,4 +2836,332 @@ View.prototype.bossRoar = function (cx: number, cy: number): void {
     this.boss.roar();
     const off = (BOSS_FOOTPRINT - 1) / 2;
     this.spawnShockwave(Math.round(cx + off), Math.round(cy + off), "#ffb020");
+};
+
+  /** Buu's ultimate: gathers a boiling magenta orb of ki in his hand and fires 3
+   *  blasts at random tiles. Four beats: (1) dust + hundreds of pink tendrils get
+   *  sucked into his hand, (2) the orb snaps into being and boils, (3) it compresses,
+   *  rings snap outward, a beat of silence, then it fires — camera shake + heavy
+   *  bloom, (4) the blasts arc in with trailing light and blow up on impact — a
+   *  second shake + particle burst per hit. A self-contained "local" cinematic (does
+   *  NOT take over the camera like startBossDeathCinematic/startNukeCinematic) — it
+   *  only nudges the camera via cameraShake() and bloom.strength, both restored when
+   *  it ends. `cx,cy` is the impact centroid (Buu turns to face it); `targets` are
+   *  the (up to 3) impact tiles. */
+View.prototype.bossKiBlastBarrage = function (
+    cx: number,
+    cy: number,
+    targets: { x: number; y: number }[],
+    onAudio: AudioCb,
+  ): void {
+    if (!this.boss || !this.state || !targets.length) return;
+    const boss = this.boss;
+    const state = this.state;
+    const bState = state.boss;
+    if (bState) {
+      const off = (BOSS_FOOTPRINT - 1) / 2;
+      const dx = this.worldX(cx) - this.worldX(bState.cx + off);
+      const dz = this.worldZ(cy) - this.worldZ(bState.cy + off);
+      boss.face(Math.atan2(dx, dz));
+    }
+
+    const origin = boss.muzzle(new THREE.Vector3());
+    origin.y += 0.4; // "in his hand", above the cap
+    const groundY = this.tileTopY(0); // Buu's own footprint tiles never warp (see syncBoss)
+
+    // --- timeline (seconds) ---
+    const CHARGE = 0.85, ORB = 0.75, COMPRESS = 0.22, SILENCE = 0.1, FLIGHT = 0.42, AFTERMATH = 0.9;
+    const tOrb = CHARGE;
+    const tCompress = tOrb + ORB;
+    const tFire = tCompress + COMPRESS + SILENCE;
+    const tImpact = tFire + FLIGHT;
+    const tEnd = tImpact + AFTERMATH;
+
+    onAudio("boss_kiblast_charge");
+
+    // --- Phase 1a: dust kicked up off the ground around him -------------------
+    const DUST_N = 46;
+    const dustPos = new Float32Array(DUST_N * 3);
+    const dustVel = new Float32Array(DUST_N * 3);
+    for (let i = 0; i < DUST_N; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const r = 0.6 + Math.random() * 2.1;
+      dustPos[i * 3] = origin.x + Math.cos(ang) * r;
+      dustPos[i * 3 + 1] = groundY + Math.random() * 0.15;
+      dustPos[i * 3 + 2] = origin.z + Math.sin(ang) * r;
+      dustVel[i * 3] = (Math.random() - 0.5) * 0.4;
+      dustVel[i * 3 + 1] = 0.5 + Math.random() * 0.7;
+      dustVel[i * 3 + 2] = (Math.random() - 0.5) * 0.4;
+    }
+    const dustGeo = new THREE.BufferGeometry();
+    dustGeo.setAttribute("position", new THREE.BufferAttribute(dustPos, 3));
+    const dustMat = new THREE.PointsMaterial({ size: 0.14, map: this.glowTex, color: new THREE.Color(0x8a7568), transparent: true, opacity: 0.55, depthWrite: false, sizeAttenuation: true });
+    const dustPts = new THREE.Points(dustGeo, dustMat);
+    dustPts.renderOrder = 6;
+    this.scene.add(dustPts);
+    let dustLife = 0;
+    this.effects.push({
+      update: (dt) => {
+        dustLife += dt;
+        const arr = dustGeo.attributes.position.array as Float32Array;
+        for (let i = 0; i < DUST_N; i++) {
+          arr[i * 3] += dustVel[i * 3] * dt;
+          arr[i * 3 + 1] += dustVel[i * 3 + 1] * dt;
+          arr[i * 3 + 2] += dustVel[i * 3 + 2] * dt;
+        }
+        dustGeo.attributes.position.needsUpdate = true;
+        dustMat.opacity = 0.55 * Math.max(0, 1 - dustLife / CHARGE);
+        return dustLife < CHARGE;
+      },
+      dispose: () => { this.scene.remove(dustPts); dustGeo.dispose(); dustMat.dispose(); },
+    });
+
+    // --- Phase 1b: hundreds of pink energy tendrils sucked into his hand ------
+    const TEN_N = 220;
+    const tenStart = new Float32Array(TEN_N * 3);
+    const tenPos = new Float32Array(TEN_N * 3);
+    const tenDelay = new Float32Array(TEN_N);
+    const tenAngle = new Float32Array(TEN_N);
+    for (let i = 0; i < TEN_N; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const r = 1.4 + Math.random() * 3.2;
+      const h = Math.random() * 2.0;
+      const x = origin.x + Math.cos(ang) * r;
+      const y = groundY + h;
+      const z = origin.z + Math.sin(ang) * r;
+      tenStart[i * 3] = x; tenStart[i * 3 + 1] = y; tenStart[i * 3 + 2] = z;
+      tenPos[i * 3] = x; tenPos[i * 3 + 1] = y; tenPos[i * 3 + 2] = z;
+      tenDelay[i] = Math.random() * 0.35;
+      tenAngle[i] = ang;
+    }
+    const tenGeo = new THREE.BufferGeometry();
+    tenGeo.setAttribute("position", new THREE.BufferAttribute(tenPos, 3));
+    const tenMat = new THREE.PointsMaterial({ size: 0.09, map: this.glowTex, color: new THREE.Color(0xff5fe0), transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending, sizeAttenuation: true });
+    const tenPts = new THREE.Points(tenGeo, tenMat);
+    tenPts.renderOrder = 7;
+    this.scene.add(tenPts);
+    let tenLife = 0;
+    this.effects.push({
+      update: (dt) => {
+        tenLife += dt;
+        const arr = tenGeo.attributes.position.array as Float32Array;
+        for (let i = 0; i < TEN_N; i++) {
+          const k = Math.max(0, Math.min(1, (tenLife - tenDelay[i]) / (CHARGE - tenDelay[i])));
+          const ek = k * k; // ease-in — the pull accelerates as it nears his hand
+          const swirl = (1 - ek) * 0.5; // spirals in rather than flying straight
+          const ang = tenAngle[i] + ek * 5.0;
+          const bx = THREE.MathUtils.lerp(tenStart[i * 3], origin.x, ek);
+          const by = THREE.MathUtils.lerp(tenStart[i * 3 + 1], origin.y, ek);
+          const bz = THREE.MathUtils.lerp(tenStart[i * 3 + 2], origin.z, ek);
+          arr[i * 3] = bx + Math.cos(ang) * swirl;
+          arr[i * 3 + 1] = by;
+          arr[i * 3 + 2] = bz + Math.sin(ang) * swirl;
+        }
+        tenGeo.attributes.position.needsUpdate = true;
+        tenMat.opacity = 0.9 * Math.min(1, tenLife / 0.15);
+        return tenLife < CHARGE;
+      },
+      dispose: () => { this.scene.remove(tenPts); tenGeo.dispose(); tenMat.dispose(); },
+    });
+
+    // --- Phase 2: the boiling orb (built lazily at tOrb) + its arena light-wash ---
+    let orbMesh: THREE.Mesh | null = null;
+    let orbMat: THREE.ShaderMaterial | null = null;
+    let washSprite: THREE.Sprite | null = null;
+    let washMat: THREE.SpriteMaterial | null = null;
+    const disposeOrb = () => {
+      if (orbMesh && orbMat) { this.scene.remove(orbMesh); orbMesh.geometry.dispose(); orbMat.dispose(); orbMesh = null; orbMat = null; }
+      if (washSprite && washMat) { this.scene.remove(washSprite); washMat.dispose(); washSprite = null; washMat = null; }
+    };
+
+    // Rings that snap outward at the compression beat (phase 3a).
+    const spawnEnergyRing = (delay: number, sizeMul: number) => {
+      const ringGeo = new THREE.RingGeometry(0.05, 0.16, 40);
+      const ringMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0xff3bd0), transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.position.copy(origin);
+      ring.lookAt(this.camera.position);
+      ring.visible = false;
+      this.scene.add(ring);
+      let life = -delay;
+      const LIFE = 0.4;
+      this.effects.push({
+        update: (dt) => {
+          life += dt;
+          if (life < 0) return true;
+          ring.visible = true;
+          const k = Math.min(1, life / LIFE);
+          const s = (0.3 + k * 2.6) * sizeMul;
+          ring.scale.set(s, s, s);
+          ringMat.opacity = 0.9 * (1 - k);
+          return life < LIFE;
+        },
+        dispose: () => { this.scene.remove(ring); ringGeo.dispose(); ringMat.dispose(); },
+      });
+    };
+
+    // --- Phase 3b: fire — 3 blasts with glowing comet trails, launched together ---
+    interface Projectile { mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial; trail: THREE.Mesh; trailMat: THREE.MeshBasicMaterial; from: THREE.Vector3; to: THREE.Vector3; dir: THREE.Vector3 }
+    let projectiles: Projectile[] = [];
+    const disposeProjectiles = () => {
+      for (const p of projectiles) {
+        this.scene.remove(p.mesh); p.mesh.geometry.dispose(); p.mat.dispose();
+        this.scene.remove(p.trail); p.trail.geometry.dispose(); p.trailMat.dispose();
+      }
+      projectiles = [];
+    };
+    const fireProjectiles = () => {
+      for (const tgt of targets) {
+        const elev = state.tiles[tgt.y * state.width + tgt.x]?.elevation ?? 0;
+        const to = new THREE.Vector3(this.worldX(tgt.x), this.tileTopY(elev) + 0.15, this.worldZ(tgt.y));
+        const from = origin.clone();
+        const dir = to.clone().sub(from).normalize();
+
+        const headMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0xffe0fa), transparent: true, opacity: 1, blending: THREE.AdditiveBlending, depthWrite: false });
+        const head = new THREE.Mesh(new THREE.SphereGeometry(0.13, 12, 10), headMat);
+        head.position.copy(from);
+        head.renderOrder = 9;
+        this.scene.add(head);
+
+        // Comet tail: a cylinder whose local +Y (base at the head) points back along
+        // -dir, stretched by scale.y — same "translate then orient+scale" trick as
+        // spawnBossBeam.
+        const trailGeo = new THREE.CylinderGeometry(0.03, 0.1, 1, 8, 1, true);
+        trailGeo.translate(0, -0.5, 0);
+        const trailMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0xff3bd0), transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+        const trail = new THREE.Mesh(trailGeo, trailMat);
+        trail.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+        trail.renderOrder = 8;
+        this.scene.add(trail);
+
+        projectiles.push({ mesh: head, mat: headMat, trail, trailMat, from, to, dir });
+      }
+    };
+
+    // --- master driver: phase transitions, bloom punch, camera shakes ---------
+    let elapsed = 0;
+    let orbSpawned = false, compressed = false, fired = false, impacted = false;
+    const bloomBase = this.bloom.strength;
+    const bloomCurve = (el: number): number => {
+      if (el < tOrb) return 0.16 * (el / tOrb);
+      if (el < tCompress) return 0.16 + 0.5 * ((el - tOrb) / ORB);
+      if (el < tFire) return 0.66 + 0.3 * Math.min(1, (el - tCompress) / (COMPRESS + SILENCE));
+      if (el < tImpact) return Math.max(0, 0.96 * (1 - (el - tFire) / FLIGHT));
+      return Math.max(0, 0.35 * (1 - (el - tImpact) / 0.5));
+    };
+
+    this.effects.push({
+      update: (dt) => {
+        elapsed += dt;
+
+        // Phase 2: form + boil the orb.
+        if (!orbSpawned && elapsed >= tOrb) {
+          orbSpawned = true;
+          orbMat = new THREE.ShaderMaterial({
+            uniforms: {
+              uTime: { value: 0 }, uBoil: { value: 0.02 },
+              uCore: { value: new THREE.Color(0xffffff) }, uEdge: { value: new THREE.Color(0xff2fd0) },
+            },
+            vertexShader: kiOrbVertex, fragmentShader: kiOrbFragment,
+          });
+          orbMesh = new THREE.Mesh(new THREE.IcosahedronGeometry(0.4, 3), orbMat);
+          orbMesh.position.copy(origin);
+          orbMesh.scale.setScalar(0.01);
+          orbMesh.renderOrder = 9;
+          this.scene.add(orbMesh);
+
+          washMat = new THREE.SpriteMaterial({ map: this.glowTex, color: new THREE.Color(0xff3bd0), transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+          washSprite = new THREE.Sprite(washMat);
+          washSprite.position.copy(origin);
+          washSprite.scale.setScalar(0.1);
+          this.scene.add(washSprite);
+          onAudio("boss_kiblast_orb");
+        }
+        if (orbMesh && orbMat && elapsed >= tOrb && elapsed < tFire) {
+          orbMat.uniforms.uTime.value = elapsed;
+          orbMat.uniforms.uBoil.value = 0.02 + Math.min(1, (elapsed - tOrb) / ORB) * 0.09;
+          if (elapsed < tCompress) {
+            const k = Math.min(1, (elapsed - tOrb) / 0.18); // snaps in fast, then just sits
+            orbMesh.scale.setScalar(THREE.MathUtils.lerp(0.01, 0.62, k * k));
+          } else {
+            // Phase 3a: compress inward — denser, heavier — then snap the rings out once.
+            const ck = Math.min(1, (elapsed - tCompress) / COMPRESS);
+            orbMesh.scale.setScalar(THREE.MathUtils.lerp(0.62, 0.4, ck));
+            if (!compressed && ck >= 1) {
+              compressed = true;
+              spawnEnergyRing(0, 1);
+              spawnEnergyRing(0.06, 0.7);
+            }
+          }
+          if (washSprite && washMat) {
+            const washK = Math.min(1, (elapsed - tOrb) / 0.3);
+            washMat.opacity = 0.5 * washK;
+            washSprite.scale.setScalar(4.5 + Math.sin(elapsed * 9) * 0.2);
+          }
+        }
+
+        // Phase 3b: fire — silence has already elapsed by the time we get here.
+        if (!fired && elapsed >= tFire) {
+          fired = true;
+          disposeOrb();
+          const flashMat = new THREE.SpriteMaterial({ map: this.glowTex, color: 0xffffff, transparent: true, opacity: 1, depthWrite: false, blending: THREE.AdditiveBlending });
+          const flash = new THREE.Sprite(flashMat);
+          flash.position.copy(origin);
+          flash.scale.setScalar(1.6);
+          this.scene.add(flash);
+          let flashLife = 0;
+          this.effects.push({
+            update: (fdt) => {
+              flashLife += fdt;
+              const k = flashLife / 0.18;
+              flashMat.opacity = Math.max(0, 1 - k);
+              flash.scale.setScalar(1.6 + k * 1.4);
+              return flashLife < 0.18;
+            },
+            dispose: () => { this.scene.remove(flash); flashMat.dispose(); },
+          });
+          fireProjectiles();
+          onAudio("boss_kiblast_fire");
+          this.cameraShake(0.14, 0.4);
+        }
+        if (fired && !impacted) {
+          const pk = Math.min(1, (elapsed - tFire) / FLIGHT);
+          const arc = Math.sin(pk * Math.PI) * 0.9; // slight rise-then-fall lob
+          for (const p of projectiles) {
+            const pos = p.from.clone().lerp(p.to, pk);
+            pos.y += arc;
+            p.mesh.position.copy(pos);
+            p.trail.position.copy(pos);
+            const trailLen = Math.min(1.4, 0.3 + pk * 3.2);
+            p.trail.scale.set(1, trailLen, 1);
+            p.trailMat.opacity = 0.85 * Math.min(1, pk * 4);
+          }
+          if (elapsed >= tImpact) {
+            impacted = true;
+            disposeProjectiles();
+            for (const tgt of targets) {
+              const elev = state.tiles[tgt.y * state.width + tgt.x]?.elevation ?? 0;
+              this.spawnShockwave(tgt.x, tgt.y, "#ff3bd0");
+              this.spawnBossBlast(this.worldX(tgt.x), this.tileTopY(elev) + 0.25, this.worldZ(tgt.y), 0.85);
+            }
+            onAudio("boss_kiblast_impact");
+            this.cameraShake(0.1, 0.32);
+          }
+        }
+
+        this.bloom.strength = bloomBase + bloomCurve(elapsed);
+
+        if (elapsed >= tEnd) {
+          this.bloom.strength = bloomBase;
+          disposeOrb();
+          return false;
+        }
+        return true;
+      },
+      dispose: () => {
+        this.bloom.strength = bloomBase;
+        disposeOrb();
+        disposeProjectiles();
+      },
+    });
 };

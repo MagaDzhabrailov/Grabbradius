@@ -105,6 +105,7 @@ export interface BossState {
   movesPerRound: number; // mayhem actions per round
   targetPlayerId?: string; // player Buu is currently stalking (rotates to face + chases them)
   chaseRoundsLeft?: number; // rounds left on the current target before re-randomizing
+  stunnedActs: number; // EMP Shock hit his footprint: skips this many of his acts entirely (no mayhem, no chase step)
 }
 
 export enum GamePhase {

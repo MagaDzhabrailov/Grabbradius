@@ -129,7 +129,7 @@ describe("boss mayhem", () => {
 
     const a = run(7);
     expect(a.length).toBe(bossGame().boss!.movesPerRound);
-    for (const e of a) expect(e.action === "tiles" || e.action === "lava").toBe(true);
+    for (const e of a) expect(["tiles", "lava", "kiblast"].includes(e.action)).toBe(true);
 
     const b = run(7);
     expect(b.map((e) => e.action)).toEqual(a.map((e) => e.action)); // same seed → same chaos

@@ -83,7 +83,7 @@ export function createGame(seed: number, seeds: PlayerSeed[], mapId?: string, pl
   // defensively before reserving it.
   if (!isTeams && (board as MapBoard).boss) {
     const c = bossCenter(state.width, state.height);
-    state.boss = { name: BOSS_NAME, cx: c.x, cy: c.y, hp: BOSS_MAX_HP, maxHp: BOSS_MAX_HP, movesPerRound: BOSS_MOVES_PER_ROUND };
+    state.boss = { name: BOSS_NAME, cx: c.x, cy: c.y, hp: BOSS_MAX_HP, maxHp: BOSS_MAX_HP, movesPerRound: BOSS_MOVES_PER_ROUND, stunnedActs: 0 };
     for (const id of Object.keys(state.pieces)) {
       const p = state.pieces[id];
       if (isBossTile(state, p.x, p.y)) delete state.pieces[id];

@@ -1,7 +1,7 @@
 // Turn advancement: pick the next alive player by seat, track rounds, expire
 // per-turn effects, and trigger periodic orb spawns.
 
-import { ORB_SPAWN_EVERY_ROUNDS, TURN_SECONDS, TURRET_RANGE } from "../constants";
+import { BOSS_ACT_EVERY_ROUNDS, ORB_SPAWN_EVERY_ROUNDS, TURN_SECONDS, TURRET_RANGE } from "../constants";
 import { destroyPiece, piecesOf } from "../board";
 import { TileKind } from "../types";
 import type { GameState } from "../types";
@@ -142,6 +142,7 @@ function onRoundStart(state: GameState, events: GameEvent[]): void {
   if (state.round > 0 && state.round % ORB_SPAWN_EVERY_ROUNDS === 0) {
     spawnOrbs(state, events);
   }
-  // Boss Mode: Buu's distinct phase — it unleashes its mayhem at the top of each round.
-  if (state.boss) runBossTurn(state, events);
+  // Boss Mode: Buu's distinct phase. He only acts every BOSS_ACT_EVERY_ROUNDS rounds —
+  // i.e. he waits for every player to take that many turns before unleashing his mayhem.
+  if (state.boss && state.round % BOSS_ACT_EVERY_ROUNDS === 0) runBossTurn(state, events);
 }

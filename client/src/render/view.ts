@@ -131,9 +131,10 @@ export class View {
   /** Set by the app: plays a one-shot sound for non-cinematic moments (pickups, perfect form). */
   onCue?: AudioCb;
   scene = new THREE.Scene();
-  private camera: THREE.PerspectiveCamera;
+  // Not private: viewEffects.ts (bossKiBlastBarrage) reads/writes camera + bloom via `this`.
+  camera: THREE.PerspectiveCamera;
   private composer: EffectComposer;
-  private bloom: UnrealBloomPass;
+  bloom: UnrealBloomPass;
   private gradePass: ShaderPass; // final display-space colour grade (teal-orange split-tone)
   private gtaoEnabled = false; // heaviest pass — off until the quality-tier setting lands
   private gtao: GTAOPass | null = null;
@@ -2133,8 +2134,21 @@ export class View {
     if (this.sharedSelectionOutline.visible) {
       (this.sharedSelectionOutline.material as THREE.LineBasicMaterial).opacity = 0.7 + Math.sin(t * 5) * 0.3;
     }
-    if (this.effects.length)
-      this.effects = this.effects.filter((e) => { const a = e.update(dt); if (!a) e.dispose(); return a; });
+    if (this.effects.length) {
+      // A plain `.filter()` snapshots its iteration range before running — an effect
+      // that spawns another effect mid-update (e.g. the Ki Blast impact's spawnShockwave
+      // /spawnBossBlast calls) pushes onto `this.effects` while we're mid-filter, and
+      // that push is silently dropped when we reassign `this.effects` to the filtered
+      // result, orphaning it (never updated again, dispose() never called — a frozen,
+      // permanently-visible leftover). Loop by live length instead so pushes made during
+      // this same pass are picked up and still get their update()/dispose() lifecycle.
+      const survivors: typeof this.effects = [];
+      for (let i = 0; i < this.effects.length; i++) {
+        const e = this.effects[i];
+        if (e.update(dt)) survivors.push(e); else e.dispose();
+      }
+      this.effects = survivors;
+    }
     this.boss?.update(dt, t); // Majin Buu: idle look-around, facing ease, squash/flash
     // Almost-imperceptible rim-light drift so highlights crawl and the scene never freezes.
     this.rimCyan.position.x = -12 + Math.sin(t * 0.07) * 2.5;
@@ -2230,6 +2244,17 @@ export class View {
     this.spawnShockwave(x, y, "#ff2233");
   }
 
+  /** EMP Shock caught Buu's footprint: the same squash reaction as a hit, but a cyan
+   *  shockwave (not red) so it reads as "disabled" rather than "damaged". */
+  bossStunned(): void {
+    if (!this.boss || !this.state) return;
+    const b = this.state.boss;
+    if (!b) return;
+    const off = (BOSS_FOOTPRINT - 1) / 2;
+    this.boss.hit();
+    this.spawnShockwave(Math.round(b.cx + off), Math.round(b.cy + off), "#6fd6ff");
+  }
+
   /** A glowing additive beam from the boss cap to a target tile, fading over ~0.5s. */
   private spawnBossBeam(toX: number, toY: number, colorHex: string): void {
     if (!this.boss || !this.state) return;
@@ -2265,8 +2290,9 @@ export class View {
 
   /** A big pink particle blast centred on Buu — used at the "big bang" beat of his
    *  death cinematic. `scale` widens the burst (bigger radius/count) for the death
-   *  moment vs. a routine effect. */
-  private spawnBossBlast(cx: number, cy: number, cz: number, scale = 1): void {
+   *  moment vs. a routine effect. Also reused by viewEffects.ts (Ki Blast Barrage
+   *  impacts), so not private. */
+  spawnBossBlast(cx: number, cy: number, cz: number, scale = 1): void {
     const COUNT = Math.round(70 * scale);
     const positions = new Float32Array(COUNT * 3);
     const vel = new Float32Array(COUNT * 3);
@@ -2823,8 +2849,9 @@ export class View {
     for (const m of this.specialOrbMarkers.values()) m.ring.rotation.z = t * 1.2;
   }
 
-  /** A short, decaying camera shake (skipped while a killcam owns the camera). */
-  private cameraShake(intensity: number, duration: number): void {
+  /** A short, decaying camera shake (skipped while a killcam owns the camera). Not
+   *  private: viewEffects.ts (bossKiBlastBarrage) calls it via `this`. */
+  cameraShake(intensity: number, duration: number): void {
     if (this.killcamRunning() || this.nukeActive || this.bossDeathActive) return; // a cutscene owns the camera
     const base = this.camera.position.clone();
     let life = 0;

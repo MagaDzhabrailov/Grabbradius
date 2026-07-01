@@ -897,6 +897,36 @@ const SYNTH: Record<string, Synth> = {
     a.noise({ dur: 0.8, type: "lowpass", f: 500, f2: 80, q: 0.6, gain: 0.08, attack: 0.05 });
   },
 
+  // ---- Ki Blast Barrage (boss ultimate) ----------------------------------
+  // Phase 1 — gathering: a deep bass rumble under a vacuum-suction sweep pitching up
+  // as debris and energy tendrils get sucked into Buu's hand.
+  boss_kiblast_charge: (a) => {
+    a.tone({ f: 40, f2: 70, type: "sine", dur: 0.85, gain: 0.22, attack: 0.05 });
+    a.noise({ dur: 0.85, type: "bandpass", f: 200, f2: 3400, q: 5, gain: 0.16, curve: "exp", attack: 0.05 });
+    a.noise({ dur: 0.7, type: "lowpass", f: 300, f2: 90, q: 0.7, gain: 0.1, attack: 0.1 });
+  },
+  // Phase 2 — the orb snaps into being: a bright zap, then a rapidly rising, heavy
+  // electrical hum as the boiling sphere spins up.
+  boss_kiblast_orb: (a) => {
+    a.tone({ f: 3200, f2: 2000, type: "square", dur: 0.08, gain: 0.14, attack: 0.001 });
+    a.tone({ f: 140, f2: 900, type: "sawtooth", dur: 0.7, gain: 0.16, attack: 0.08 });
+    a.tone({ f: 90, f2: 620, type: "square", dur: 0.7, gain: 0.1, attack: 0.08, detune: 12 });
+    a.noise({ dur: 0.65, type: "highpass", f: 1800, f2: 5200, q: 2, gain: 0.05, curve: "lin", attack: 0.1 });
+  },
+  // Phase 3 — the fire: the hum peaks, the caller leaves 0.1s of true silence, then
+  // this is the massive ear-shattering boom that launches all 3 blasts.
+  boss_kiblast_fire: (a) => {
+    a.boom({ size: 1.6, color: 1.1 });
+    a.tone({ f: 70, f2: 30, type: "sawtooth", dur: 0.7, gain: 0.22, attack: 0.01 });
+    a.noise({ dur: 0.5, type: "highpass", f: 4200, gain: 0.14 });
+  },
+  // Phase 4 — impact: a sharp crackling detonation per landed blast.
+  boss_kiblast_impact: (a) => {
+    a.thump({ f: 200, f2: 55, dur: 0.3, gain: 0.4 });
+    a.tone({ f: 1400, f2: 300, type: "sawtooth", dur: 0.22, gain: 0.14, attack: 0.002 });
+    a.noise({ dur: 0.28, type: "bandpass", f: 2600, f2: 500, q: 3, gain: 0.16 });
+  },
+
   // ---- Killcam (elimination cutscene) ------------------------------------
   // killcam_hit: the slow-motion impact stinger that opens the cutscene — a sub-bass
   // boom, a low brass-ish swell ("braaam") and a metallic shimmer.

@@ -60,14 +60,35 @@ export const BOSS_NAME = "Majin Buu";
 /** Hit points. Each ram (a piece sacrificed onto the footprint) or offensive
  *  ability landed on Buu's tiles deals 1; the killing blow wins the match. */
 export const BOSS_MAX_HP = 25;
-/** Mayhem actions Buu takes at the top of each round (tile-warp / lava drop). */
+/** Mayhem actions Buu takes each time he acts (tile-warp / lava drop / ki blast). */
 export const BOSS_MOVES_PER_ROUND = 2;
+/** Buu only acts once every N rounds — i.e. he waits for every player to take
+ *  N turns before unleashing his mayhem + chase step. Paces the fight so players
+ *  get breathing room between his actions instead of eating one every round. */
+export const BOSS_ACT_EVERY_ROUNDS = 2;
 /** Side length of Buu's square footprint (2 → a 2×2 block). */
 export const BOSS_FOOTPRINT = 2;
 /** After its tile mayhem, Buu takes one step (footprint-width) toward its current
- *  chase target. Rounds a target is stalked before Buu picks a new one at random. */
+ *  chase target. Rounds a target is stalked before Buu picks a new one at random
+ *  (a backstop — see BOSS_RETARGET_CHANCE for the more frequent reroll). */
 export const BOSS_CHASE_ROUNDS_MIN = 3;
 export const BOSS_CHASE_ROUNDS_MAX = 6;
+/** Chance, after each of Buu's turns, that he immediately re-rolls his chase target
+ *  at random (on top of the fixed chaseRounds countdown) — keeps the whole team on
+ *  edge instead of letting one player tank the whole chase. Kept modest: a fresh
+ *  target (see pickChaseTarget's exclude-current rule in boss.ts) needs several acts
+ *  to actually close the distance, so retargeting too eagerly meant Buu bounced off
+ *  toward a new player and back before ever reaching them — all bark, no bite, on
+ *  whoever he'd just turned away from. */
+export const BOSS_RETARGET_CHANCE = 0.2;
+/** Of Buu's mayhem actions, the odds he drops permanent lava vs. warps terrain vs.
+ *  unleashes the Ki Blast Barrage ultimate. Lava is deliberately rare — it's a
+ *  permanent hazard and stacks up fast otherwise. The remainder warps terrain. */
+export const BOSS_LAVA_CHANCE = 0.18;
+export const BOSS_KIBLAST_CHANCE = 0.15;
+/** EMP Shock catching Buu's footprint disables him for this many of his own acts
+ *  (mirrors a piece's disabledForTurns treatment) — no mayhem, no chase step. */
+export const BOSS_EMP_STUN_ACTS = 2;
 
 /**
  * Board size + pieces-per-player by player count (GDD §10 table).

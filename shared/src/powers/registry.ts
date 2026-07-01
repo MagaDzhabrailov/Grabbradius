@@ -3,7 +3,7 @@
 // run through POWER_RESOLVERS on activation.
 
 import {
-  ELEV_MAX, ELEV_MIN, FUSION_LIVES, IMMUNITY_TURNS, KING_CRIMSON_COOLDOWN_PLIES,
+  BOSS_EMP_STUN_ACTS, ELEV_MAX, ELEV_MIN, FUSION_LIVES, IMMUNITY_TURNS, KING_CRIMSON_COOLDOWN_PLIES,
   LAVA_TURNS, MAX_GROW, POWER_SPAWN_WEIGHTS, RARITY_WEIGHTS, TURRET_ROUNDS,
 } from "../constants";
 import { destroyPiece, inBounds, isBossTile, orbAt, pieceAt, tileAt } from "../board";
@@ -159,7 +159,11 @@ const empShock: PowerResolver = ({ state, piece, target, events }) => {
   const { orientation } = target;
   if (!orientation) return "Pick row, column, or radial";
   const set = tileKeySet(state, piece, orientation);
-  if (!Object.values(state.pieces).some((p) => p.owner !== piece.owner && set.has(p.x + "," + p.y)))
+  const bossHit = !!state.boss && [...set].some((k) => {
+    const [x, y] = k.split(",").map(Number);
+    return isBossTile(state, x, y);
+  });
+  if (!bossHit && !Object.values(state.pieces).some((p) => p.owner !== piece.owner && set.has(p.x + "," + p.y)))
     return "No pieces in range";
   for (const id of Object.keys(state.pieces)) {
     const p = state.pieces[id];
@@ -168,6 +172,10 @@ const empShock: PowerResolver = ({ state, piece, target, events }) => {
       if (blockedByImmunity(p, events)) continue; // drone intercepts the EMP pulse
       p.flags.disabledForTurns = Math.max(p.flags.disabledForTurns, 2);
     }
+  }
+  if (bossHit && state.boss) {
+    state.boss.stunnedActs = Math.max(state.boss.stunnedActs, BOSS_EMP_STUN_ACTS);
+    pushLog(state, "power", `${playerName(state, piece.owner)}'s EMP Shock fried ${state.boss.name}'s circuits!`, piece.owner);
   }
   return null;
 };
