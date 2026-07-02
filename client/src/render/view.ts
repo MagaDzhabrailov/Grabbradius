@@ -18,6 +18,11 @@ export const SLAB = 0.7;
 // Boss token (Majin Buu): a thick cylinder spanning the boss footprint.
 const BOSS_RADIUS = (BOSS_FOOTPRINT * TILE) / 2 * 0.94;
 const BOSS_HEIGHT = 0.95;
+// Goblin tokens (Goblins orb): the same 2.5D Buu-styled cylinder, recolored green and
+// shrunk to a single tile. Exported — viewEffects.ts builds these itself as a one-shot
+// cinematic (the whole roll resolves in a single activation, nothing persists in state).
+export const GOBLIN_RADIUS = TILE * 0.26;
+export const GOBLIN_HEIGHT = 0.4;
 export const ELEV_STEP = 0.25; // halved — walls/trenches stay visible from top-down angle
 export const PIECE_LIFT = 0.02;
 // Emissive intensity for the team-coloured piece cores/rings. Kept deliberately low
@@ -2954,7 +2959,7 @@ export class View {
    *  a shockwave scours every tile. OWNS the camera + bloom + tone-map exposure for its
    *  duration and restores all three. Calls onComplete once the camera has settled back
    *  (the App then shows the results screen / win fanfare). */
-  startNukeCinematic(savedX: number, savedY: number, onComplete: () => void, onAudio: AudioCb): void {
+  startNukeCinematic(savedX: number, savedY: number, onComplete: () => void, onAudio: AudioCb, onDetonate?: () => void): void {
     // Cancel any in-flight nuke so a freak double-detonation can't double-drive the camera.
     if (this.nukeCleanup) { this.nukeCleanup(); this.nukeCleanup = null; }
     const state = this.state;
@@ -3024,7 +3029,9 @@ export class View {
       base.clone().addScaledVector(dir, f).addScaledVector(side, s).addScaledVector(UP, u);
 
     interface Shot { from: THREE.Vector3; to: THREE.Vector3; lookFrom: THREE.Vector3; lookTo: THREE.Vector3; dur: number }
-    const SEAL = 1.25, FALL = 1.15, BLOOM = 2.7, RETURN = 0.95;
+    // ~3x the original pacing — the box seals shut over a slow 3s, the warhead takes
+    // another 3s to scream down, then the mushroom cloud gets a long, suspenseful bloom.
+    const SEAL = 3.0, FALL = 3.0, BLOOM = 8.1, RETURN = 2.85;
     const shots: Shot[] = [
       { // 1 — push in low on the shielded piece as the obsidian box rises and seals
         from: rel(Sw, 3.0, 0.8, 1.9), to: rel(Sw, 2.0, 0.5, 1.4),
@@ -3116,6 +3123,11 @@ export class View {
         } else if (elapsed >= tDet && !detonated) {
           detonated = true; warhead.visible = false; (trail.material as THREE.SpriteMaterial).opacity = 0;
           onAudio("nuke_blast", { intensity: 1 });
+          // Sync the real (post-wipe) board state exactly at the moment of detonation —
+          // NOT before — so pieces dissolve and scorched-tile obsidian husks appear right
+          // as the flash goes off, instead of the whole board turning to obsidian while
+          // the box is still sealing / the warhead is still falling.
+          onDetonate?.();
         }
 
         // detonation flash + mushroom cloud + shockwave ring over the BLOOM phase
@@ -3139,7 +3151,7 @@ export class View {
             }
           }
           // ground shockwave: a bright ring scouring outward, fading as it widens
-          const rk = Math.min(1, d2 / 1.1);
+          const rk = Math.min(1, d2 / 3.3);
           const rs = 0.5 + rk * Math.max(state.width, state.height) * 0.9;
           ring.scale.set(rs, rs, rs);
           (ring.material as THREE.MeshBasicMaterial).opacity = 0.85 * (1 - rk);
@@ -3154,7 +3166,7 @@ export class View {
         const e = local * local * (3 - 2 * local);
         this.camera.position.lerpVectors(sh.from, sh.to, e);
         // screen shake: a hard kick at detonation that decays across the bloom
-        const shake = detonated ? 0.42 * Math.max(0, 1 - (elapsed - tDet) / 1.6) : 0;
+        const shake = detonated ? 0.42 * Math.max(0, 1 - (elapsed - tDet) / 4.8) : 0;
         if (shake > 0) {
           const tt = elapsed * 46;
           this.camera.position.x += Math.sin(tt) * shake;

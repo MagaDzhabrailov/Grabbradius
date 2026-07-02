@@ -2,7 +2,8 @@ import * as THREE from "three";
 import { TileKind, BOSS_FOOTPRINT } from "@quadradius/shared";
 import type { ClientGameState, ClientPiece, GameEvent } from "@quadradius/shared";
 import { createOrbBodyMesh, ORB_BODY_RADIUS } from "./orb";
-import { View, TILE, SLAB, ELEV_STEP, PIECE_LIFT } from "./view";
+import { BossToken } from "./boss";
+import { View, TILE, SLAB, ELEV_STEP, PIECE_LIFT, GOBLIN_RADIUS, GOBLIN_HEIGHT } from "./view";
 import type { AudioCb, PieceView } from "./view";
 
 // Power-animation effects for View, split out of view.ts to keep that file focused
@@ -57,6 +58,25 @@ declare module "./view" {
       pieceId: string,
       from: { x: number; y: number },
       to: { x: number; y: number },
+      onComplete: () => void,
+      onAudio: AudioCb,
+    ): void;
+  startLungeEffect(
+      pieceId: string,
+      from: { x: number; y: number },
+      to: { x: number; y: number },
+      killed: { id: string; x: number; y: number } | null,
+      onComplete: () => void,
+      onAudio: AudioCb,
+    ): void;
+  startGoblinsEffect(
+      paths: {
+        id: string;
+        start: { x: number; y: number };
+        steps: { x: number; y: number }[];
+        cause: "wall" | "edge" | "impact";
+        killedId?: string;
+      }[],
       onComplete: () => void,
       onAudio: AudioCb,
     ): void;
@@ -253,6 +273,37 @@ View.prototype.triggerPowerEffect = function (
       const src = prevState.pieces.find((p) => p.id === pa.pieceId);
       if (!src) return false;
       this.startTeleportEffect(pa.pieceId, { x: src.x, y: src.y }, { x: mv.toX, y: mv.toY }, onComplete, onAudio);
+      return true;
+    }
+
+    if (baseId === "lunge") {
+      const mv = events.find((e) => e.type === "moved" && e.pieceId === pa.pieceId);
+      if (!mv || mv.type !== "moved") return false;
+      const src = prevState.pieces.find((p) => p.id === pa.pieceId);
+      if (!src) return false;
+      const cap = events.find((e) => e.type === "captured" && e.pieceId !== pa.pieceId);
+      const killed = cap && cap.type === "captured" ? { id: cap.pieceId, x: cap.x, y: cap.y } : null;
+      this.startLungeEffect(pa.pieceId, { x: src.x, y: src.y }, { x: mv.toX, y: mv.toY }, killed, onComplete, onAudio);
+      return true;
+    }
+
+    if (baseId === "goblins") {
+      const spawns = events.filter((e): e is Extract<GameEvent, { type: "goblinSpawned" }> => e.type === "goblinSpawned");
+      if (!spawns.length) return false;
+      const paths = spawns.map((sp) => {
+        const steps = events
+          .filter((e): e is Extract<GameEvent, { type: "goblinMoved" }> => e.type === "goblinMoved" && e.goblinId === sp.goblinId)
+          .map((e) => ({ x: e.toX, y: e.toY }));
+        const died = events.find((e): e is Extract<GameEvent, { type: "goblinDied" }> => e.type === "goblinDied" && e.goblinId === sp.goblinId);
+        const cause = died ? died.cause : "wall";
+        let killedId: string | undefined;
+        if (died && cause === "impact") {
+          const cap = events.find((e): e is Extract<GameEvent, { type: "captured" }> => e.type === "captured" && e.cause === "destroy" && e.x === died.x && e.y === died.y);
+          if (cap) killedId = cap.pieceId;
+        }
+        return { id: sp.goblinId, start: { x: sp.x, y: sp.y }, steps, cause, killedId };
+      });
+      this.startGoblinsEffect(paths, onComplete, onAudio);
       return true;
     }
 
@@ -1480,6 +1531,220 @@ View.prototype.startTeleportEffect = function (
         pv.group.visible = true;
       },
     });
+};
+
+  // --- Lunge: a rickety wooden catapult hurls the piece 3 tiles ---------------
+
+View.prototype.startLungeEffect = function (
+    pieceId: string,
+    from: { x: number; y: number },
+    to: { x: number; y: number },
+    killed: { id: string; x: number; y: number } | null,
+    onComplete: () => void,
+    onAudio: AudioCb,
+  ): void {
+    const pv = this.pieceMeshes.get(pieceId);
+    if (!pv) { onComplete(); return; }
+
+    const fromElev = this.state?.tiles[from.y * this.w + from.x]?.elevation ?? 0;
+    const toElev = this.state?.tiles[to.y * this.w + to.x]?.elevation ?? 0;
+    const fWX = this.worldX(from.x), fWY = this.tileTopY(fromElev) + PIECE_LIFT, fWZ = this.worldZ(from.y);
+    const tWX = this.worldX(to.x), tWY = this.tileTopY(toElev) + PIECE_LIFT, tWZ = this.worldZ(to.y);
+    const heading = Math.atan2(tWX - fWX, tWZ - fWZ);
+
+    // A rough wooden catapult planted on the launch tile, facing the target — four
+    // splayed legs, a base, and a throwing arm with a basket that whips forward.
+    const woodMat = new THREE.MeshStandardMaterial({ color: 0x5a3a20, roughness: 0.85, metalness: 0.05 });
+    const ropeMat = new THREE.MeshStandardMaterial({ color: 0x2a2018, roughness: 0.9 });
+    const catapult = new THREE.Group();
+    const legGeo = new THREE.BoxGeometry(0.05, 0.34, 0.05);
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+      const leg = new THREE.Mesh(legGeo, woodMat);
+      leg.position.set(sx * 0.16, 0.17, sz * 0.1 - 0.12);
+      leg.rotation.x = sz * 0.12;
+      catapult.add(leg);
+    }
+    const base = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.06, 0.28), woodMat);
+    base.position.set(0, 0.34, -0.12);
+    catapult.add(base);
+    const armPivot = new THREE.Group();
+    armPivot.position.set(0, 0.4, -0.12);
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.62), woodMat);
+    arm.position.set(0, 0, 0.19); // offset so the group's origin is the pivot end
+    armPivot.add(arm);
+    const basket = new THREE.Mesh(new THREE.SphereGeometry(0.09, 8, 6, 0, Math.PI * 2, 0, Math.PI / 2), ropeMat);
+    basket.position.set(0, 0.03, 0.48);
+    armPivot.add(basket);
+    catapult.add(armPivot);
+    catapult.position.set(fWX, 0, fWZ);
+    catapult.rotation.y = heading;
+    this.scene.add(catapult);
+
+    const srcPos = pv.group.position.clone();
+    pv.target.copy(srcPos); // freeze the normal lerp — this effect drives position directly
+
+    const scene = this.scene;
+    const pieceMeshes = this.pieceMeshes;
+    const cinematicKilled = this.cinematicKilled;
+    const spawnBurst = (x: number, y: number, color: string) => this.spawnCaptureBurst(x, y, color);
+    const WINDUP = 0.32, LAUNCH = 0.42, SETTLE = 0.35;
+    let phase: "windup" | "launch" | "settle" = "windup";
+    let t = 0;
+    armPivot.rotation.x = -0.9; // cocked back at rest
+    onAudio("catapult_creak");
+
+    this.effects.push({
+      update(dt) {
+        t += dt;
+        if (phase === "windup") {
+          const p = Math.min(t / WINDUP, 1);
+          armPivot.rotation.x = -0.9 - p * 0.35;
+          if (p >= 1) { phase = "launch"; t = 0; onAudio("catapult_launch"); }
+          return true;
+        }
+        if (phase === "launch") {
+          const p = Math.min(t / LAUNCH, 1);
+          armPivot.rotation.x = -1.25 + p * 2.0; // whip forward and release
+          if (p > 0.15) {
+            const ap = (p - 0.15) / 0.85;
+            const arcY = Math.sin(ap * Math.PI) * 0.9; // parabolic hop over anything in the way
+            pv.group.position.set(fWX + (tWX - fWX) * ap, Math.max(fWY, tWY) + arcY, fWZ + (tWZ - fWZ) * ap);
+            pv.group.rotation.x += dt * 14; // tumble mid-air
+          }
+          if (p >= 1) {
+            phase = "settle"; t = 0;
+            pv.group.position.set(tWX, tWY, tWZ);
+            pv.group.rotation.x = 0;
+            onAudio("catapult_impact");
+            if (killed) {
+              const tv = pieceMeshes.get(killed.id);
+              if (tv) tv.group.visible = false;
+              pv.group.visible = false;
+              cinematicKilled.add(killed.id);
+              cinematicKilled.add(pieceId);
+              spawnBurst(to.x, to.y, "#ffb020");
+            }
+          }
+          return true;
+        }
+        // settle: bounce-in scale (skipped when the impact killed both pieces)
+        if (killed) { if (t >= 0.12) { setTimeout(onComplete, 40); return false; } return true; }
+        const p = Math.min(t / SETTLE, 1);
+        const s = 1 + Math.sin(p * Math.PI * 3) * 0.1 * (1 - p);
+        pv.group.scale.setScalar(s);
+        if (p >= 1) { pv.group.scale.setScalar(1); setTimeout(onComplete, 40); return false; }
+        return true;
+      },
+      dispose() {
+        catapult.traverse((c) => { const m = c as THREE.Mesh; if (m.isMesh) m.geometry.dispose(); });
+        woodMat.dispose(); ropeMat.dispose();
+        scene.remove(catapult);
+        pv.group.rotation.x = 0;
+        pv.group.scale.setScalar(1);
+        if (!killed) { pv.group.visible = true; pv.group.position.set(tWX, tWY, tWZ); pv.target.set(tWX, tWY, tWZ); }
+      },
+    });
+};
+
+  // --- Goblins: green Buu-minions wander tile-to-tile until they die ---------
+
+View.prototype.startGoblinsEffect = function (
+    paths: {
+      id: string;
+      start: { x: number; y: number };
+      steps: { x: number; y: number }[];
+      cause: "wall" | "edge" | "impact";
+      killedId?: string;
+    }[],
+    onComplete: () => void,
+    onAudio: AudioCb,
+  ): void {
+    if (!paths.length) { onComplete(); return; }
+    const STEP_DUR = 0.16; // one tile per wander-step
+    const DIE_DUR = 0.3;
+    const BODY_COLOR = 0x2f7d34, TOP_COLOR = 0x74e07f, GLOW_COLOR = 0x36ff5a;
+
+    const scene = this.scene;
+    const pieceMeshes = this.pieceMeshes;
+    const cinematicKilled = this.cinematicKilled;
+    const spawnBurst = (x: number, y: number, color: string) => this.spawnCaptureBurst(x, y, color);
+    const elevAt = (x: number, y: number) => this.state?.tiles[y * this.w + x]?.elevation ?? 0;
+    const toWorld = (x: number, y: number): THREE.Vector3 =>
+      new THREE.Vector3(this.worldX(x), this.tileTopY(elevAt(x, y)), this.worldZ(y));
+
+    let remaining = paths.length;
+
+    for (const path of paths) {
+      // Kept upright the whole time — no tumble/roll — so the face art on top stays
+      // readable from the top-down camera; it just glides + yaws toward each new tile.
+      const tok = new BossToken(scene, { radius: GOBLIN_RADIUS, height: GOBLIN_HEIGHT, bodyColor: BODY_COLOR, topColor: TOP_COLOR, glowColor: GLOW_COLOR });
+      const startPos = toWorld(path.start.x, path.start.y);
+      tok.setPosition(startPos.x, startPos.y, startPos.z);
+      onAudio("goblin_spawn");
+
+      let stepIdx = 0;
+      let stepT = 0;
+      let dieT = 0;
+      let elapsed = 0;
+      let phase: "rolling" | "dying" | "done" = path.steps.length ? "rolling" : "dying";
+      let diedFired = false;
+
+      // Glide + yaw the token to face the next tile it's stepping onto.
+      const advanceStep = () => {
+        const cur = stepIdx === 0 ? path.start : path.steps[stepIdx - 1];
+        const next = path.steps[stepIdx];
+        const w = toWorld(next.x, next.y);
+        const from = toWorld(cur.x, cur.y);
+        tok.setPosition(w.x, w.y, w.z);
+        tok.face(Math.atan2(w.x - from.x, w.z - from.z));
+      };
+      if (phase === "rolling") advanceStep();
+
+      this.effects.push({
+        update(dt: number): boolean {
+          elapsed += dt;
+          tok.update(dt, elapsed);
+          if (phase === "rolling") {
+            stepT += dt;
+            if (stepT >= STEP_DUR) {
+              stepT = 0;
+              stepIdx++;
+              if (stepIdx >= path.steps.length) phase = "dying";
+              else advanceStep();
+            }
+            return true;
+          }
+          if (phase === "dying") {
+            if (!diedFired) {
+              diedFired = true;
+              onAudio("goblin_death");
+              const last = path.steps.length ? path.steps[path.steps.length - 1] : path.start;
+              if (path.cause === "impact" && path.killedId) {
+                const tv = pieceMeshes.get(path.killedId);
+                if (tv) tv.group.visible = false;
+                cinematicKilled.add(path.killedId);
+                spawnBurst(last.x, last.y, "#ffb020");
+              } else {
+                spawnBurst(last.x, last.y, "#36ff5a");
+              }
+              tok.hit(); // squash + flash as a little "pop"
+            }
+            dieT += dt;
+            if (dieT >= DIE_DUR) {
+              phase = "done";
+              remaining--;
+              if (remaining <= 0) setTimeout(onComplete, 60);
+              return false;
+            }
+            return true;
+          }
+          return false;
+        },
+        dispose() {
+          tok.dispose();
+        },
+      });
+    }
 };
 
   // --- Sniper Sight: scope emerges, spins, aims, fires projectile ------------

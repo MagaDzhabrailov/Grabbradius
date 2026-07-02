@@ -16,6 +16,12 @@ const FLASH_COLOR = new THREE.Color(0xff2233); // on-hit red
 export interface BossTokenOpts {
   radius: number;
   height: number;
+  /** Recolor the token (e.g. for the Goblins orb's shrunken green minions) — the face
+   *  art stays Buu's, only the body/cap/glow shift. Defaults to Majin Buu's pink/purple. */
+  bodyColor?: number;
+  topColor?: number;
+  bottomColor?: number;
+  glowColor?: number;
 }
 
 function randRange(min: number, max: number): number {
@@ -56,21 +62,29 @@ export class BossToken {
   private positioned = false;
   private targetPos = new THREE.Vector3();
 
-  private baseSideColor = new THREE.Color(BODY_COLOR);
-  private baseTopColor = new THREE.Color(TOP_COLOR);
-  private baseGlow = new THREE.Color(GLOW_COLOR);
+  private baseSideColor: THREE.Color;
+  private baseTopColor: THREE.Color;
+  private baseGlow: THREE.Color;
 
   constructor(scene: THREE.Scene, opts: BossTokenOpts) {
     this.height = opts.height;
+    const bodyColor = opts.bodyColor ?? BODY_COLOR;
+    const topColor = opts.topColor ?? TOP_COLOR;
+    const bottomColor = opts.bottomColor ?? BOTTOM_COLOR;
+    const glowColor = opts.glowColor ?? GLOW_COLOR;
+    this.baseSideColor = new THREE.Color(bodyColor);
+    this.baseTopColor = new THREE.Color(topColor);
+    this.baseGlow = new THREE.Color(glowColor);
+
     // Pivot at the base (translate up by height/2) so a vertical squash compresses
     // the token DOWN onto the board rather than around its middle.
     const geo = new THREE.CylinderGeometry(opts.radius, opts.radius * 1.04, opts.height, 56, 1);
     geo.translate(0, opts.height / 2, 0);
 
     // Multi-material: [side, top cap, bottom cap]. The cap carries the face texture.
-    this.sideMat = new THREE.MeshStandardMaterial({ color: BODY_COLOR, roughness: 0.5, metalness: 0.12, emissive: GLOW_COLOR, emissiveIntensity: 0.2 });
-    this.topMat = new THREE.MeshStandardMaterial({ color: TOP_COLOR, roughness: 0.55, metalness: 0.04, emissive: GLOW_COLOR, emissiveIntensity: 0.12 });
-    this.bottomMat = new THREE.MeshStandardMaterial({ color: BOTTOM_COLOR, roughness: 0.7, metalness: 0.1 });
+    this.sideMat = new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.5, metalness: 0.12, emissive: glowColor, emissiveIntensity: 0.2 });
+    this.topMat = new THREE.MeshStandardMaterial({ color: topColor, roughness: 0.55, metalness: 0.04, emissive: glowColor, emissiveIntensity: 0.12 });
+    this.bottomMat = new THREE.MeshStandardMaterial({ color: bottomColor, roughness: 0.7, metalness: 0.1 });
     this.mesh = new THREE.Mesh(geo, [this.sideMat, this.topMat, this.bottomMat]);
     this.group.add(this.mesh);
     scene.add(this.group);

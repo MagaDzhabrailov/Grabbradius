@@ -131,6 +131,7 @@ export interface GameState {
   pieces: Record<string, Piece>;
   orbs: Record<string, Orb>;
   turrets: Record<string, Turret>; // deployed Turret orbs (scan + spray each turn)
+  nextGoblinId: number; // Goblins orb: monotonic id so the client can tell each roll's events apart
   players: Player[]; // seat order
   turnOrder: string[]; // alive players in seat order
   currentPlayerId: string;

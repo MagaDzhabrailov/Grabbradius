@@ -44,6 +44,7 @@ export function createGame(seed: number, seeds: PlayerSeed[], mapId?: string, pl
     pieces: {},
     orbs: {},
     turrets: {},
+    nextGoblinId: 0,
     players: seeds.map((s, i) => ({
       id: s.id,
       name: s.name,

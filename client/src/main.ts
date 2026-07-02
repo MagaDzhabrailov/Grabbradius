@@ -37,6 +37,13 @@ const TARGET_COLOR = 0xff4060;
 const PREMOVE_COLOR = 0xffb43c;
 const PREMOVE_CAND_COLOR = 0xc88a2e;
 
+// Boss-turn pacing (see playEvents' "bossActed"/"bossMoved" handling): roughly how long
+// each act's own animation takes to land, plus a held beat of suspense before the next
+// act (or the chase step) is allowed to fire.
+const BOSS_ACT_MS = 700;      // beam + shockwave (bossAct)
+const BOSS_KIBLAST_MS = 3300; // charge → orb → fire → impact (bossKiBlastBarrage)
+const BOSS_SUSPENSE_MS = 1600;
+
 // Ping rate-limit: up to PING_BURST pings within PING_WINDOW_MS before a temporary
 // PING_COOLDOWN_MS lockout, to keep the board from being spammed with markers.
 const PING_BURST = 3;
@@ -542,7 +549,11 @@ class App {
     // Suck collected orbs into the grabbing piece — must run before setState so the
     // static orb is handed off to the pickup cinematic instead of just fading.
     this.view.consumeOrbPickups(events);
-    this.view.setState(state);
+    // A nuke wipes the whole board in a single tick. Applying that instantly would turn
+    // every piece to an obsidian husk before the cutscene's warhead even lands — defer
+    // the board sync until the cinematic's actual detonation moment (see below).
+    const nukeEvt = events.some((e) => e.type === "nukeDetonated");
+    if (!nukeEvt) this.view.setState(state);
     this.hud.update(state);
     this.bossbar.update(state);
     this.updateBossLaugh(state);
@@ -574,7 +585,10 @@ class App {
     // If a premove is queued and it just became our turn, fire it now (if still legal).
     this.maybeRunPremove();
 
-    this.playEvents(events, prevTurn, cinematic, prevState);
+    // Nuke's per-piece capture bursts (and its own captured-event sfx) are suppressed
+    // inside playEvents when nukeEvt is set — the cutscene stages the destruction itself,
+    // timed to the detonation, instead of every victim popping instantly.
+    this.playEvents(events, prevTurn, cinematic || nukeEvt, prevState);
 
     // Killcam: when an enemy's last piece falls we run a cutscene and DEFER the
     // end-screen + outro-result music until the camera has settled back. The board
@@ -593,8 +607,10 @@ class App {
       this.view.startBossDeathCinematic(bossDeath.x, bossDeath.y, () => this.finishStateUpdate(state), (evt, info) => this.onSfx(evt, info));
     } else if (nuke) {
       // The Nuke's board-wide cutscene owns the finish (and wins the match), so it takes
-      // precedence over any elimination killcam this batch.
-      this.view.startNukeCinematic(nuke.x, nuke.y, () => this.finishStateUpdate(state), (evt, info) => this.onSfx(evt, info));
+      // precedence over any elimination killcam this batch. The board sync (pieces gone,
+      // obsidian husks on the scorched tiles) happens inside the cinematic, right at the
+      // moment of detonation — not before.
+      this.view.startNukeCinematic(nuke.x, nuke.y, () => this.finishStateUpdate(state), (evt, info) => this.onSfx(evt, info), () => this.view.setState(state));
     } else if (plan) {
       this.view.startKillcam(plan, () => this.finishStateUpdate(state), (evt, info) => this.onSfx(evt, info));
     } else {
@@ -722,12 +738,19 @@ class App {
   }
 
   private playEvents(events: GameEvent[], prevTurn?: string, cinematic = false, prevState: ClientGameState | null = null): void {
+    // A nuke wipe destroys every other piece as one big batch of "captured" events —
+    // the cutscene stages that destruction itself (obsidian husks + mushroom cloud) right
+    // at detonation, so skip the generic per-piece burst/sfx entirely for this batch.
+    const nukeWipe = events.some((e) => e.type === "nukeDetonated");
+    // Boss turn pacing: each act/move beat is scheduled this many ms out (see "bossActed").
+    let bossDelay = 0;
     for (const e of events) {
       switch (e.type) {
         // move/capture are visualised (and voiced) by a running cinematic — skip them
         // there so the dedicated phase sounds aren't doubled by generic beeps.
         case "moved":         if (!cinematic) this.audio.play("move"); break;
         case "captured":
+          if (nukeWipe) break;
           if (!cinematic) { this.audio.play("capture"); }
           // Soul-wisp burst in the victim's colour (owner taken from the pre-update snapshot).
           this.view.spawnCaptureBurst(e.x, e.y, this.victimColor(e.pieceId, prevState));
@@ -771,17 +794,28 @@ class App {
           this.view.startFusionDance(e.x, e.y, e.fromX, e.fromY);
           break;
         // --- Boss Mode (Majin Buu) ---
-        case "bossActed":
-          if (e.action === "kiblast") {
-            // Multi-phase cinematic (charge → orb → fire → impact) drives its own SFX
-            // beats via onAudio, unlike the immediate cue() calls below.
-            this.view.bossKiBlastBarrage(e.targetX, e.targetY, e.tiles, (evt, info) => this.onSfx(evt, info));
-          } else {
-            this.audio.cue(e.action === "lava" ? "boss_destroy" : "boss_stomp");
-            this.audio.cue("boss_laser");
-            this.view.bossAct(e.action, e.targetX, e.targetY, e.tiles);
-          }
+        // A boss turn is one or more mayhem acts followed by a chase step. Firing them
+        // all in the same tick made Buu act and move simultaneously — no suspense. Each
+        // act/move beat is instead staged `bossDelay` ms out, and every beat pushes the
+        // next one back by its own animation length plus a beat of held suspense so the
+        // next act (or the chase step) only starts once the last one has landed.
+        case "bossActed": {
+          const delay = bossDelay;
+          const dur = e.action === "kiblast" ? BOSS_KIBLAST_MS : BOSS_ACT_MS;
+          window.setTimeout(() => {
+            if (e.action === "kiblast") {
+              // Multi-phase cinematic (charge → orb → fire → impact) drives its own SFX
+              // beats via onAudio, unlike the immediate cue() calls below.
+              this.view.bossKiBlastBarrage(e.targetX, e.targetY, e.tiles, (evt, info) => this.onSfx(evt, info));
+            } else {
+              this.audio.cue(e.action === "lava" ? "boss_destroy" : "boss_stomp");
+              this.audio.cue("boss_laser");
+              this.view.bossAct(e.action, e.targetX, e.targetY, e.tiles);
+            }
+          }, delay);
+          bossDelay = delay + dur + BOSS_SUSPENSE_MS;
           break;
+        }
         case "bossDamaged":
           this.audio.cue("boss_hit");
           this.view.bossHit(e.x, e.y); // squash/stretch + red flash (bar already drained from state)
@@ -790,6 +824,8 @@ class App {
           this.audio.cue("emp_shock");
           this.view.bossStunned(); // cyan squash — EMP'd, sitting this act out
           break;
+        // goblinSpawned/goblinMoved/goblinDied are consumed entirely by the Goblins
+        // cinematic (startGoblinsEffect) — no generic handling needed here.
         case "bossDefeated":
           // Defer the cutscene: applyViewUpdate launches it after the board settles and
           // holds the results screen until it finishes (like the killcam/nuke). The
@@ -797,10 +833,12 @@ class App {
           this.pendingBossDeath = { x: e.x, y: e.y };
           break;
         case "bossMoved":
-          this.audio.cue(e.newTarget ? "boss_roar" : "boss_stomp");
-          this.view.bossMove(e.cx, e.cy, e.facingX, e.facingY);
-          if (e.stomped.length) this.view.bossStomp(e.stomped);
-          if (e.newTarget) this.view.bossRoar(e.cx, e.cy);
+          window.setTimeout(() => {
+            this.audio.cue(e.newTarget ? "boss_roar" : "boss_stomp");
+            this.view.bossMove(e.cx, e.cy, e.facingX, e.facingY);
+            if (e.stomped.length) this.view.bossStomp(e.stomped);
+            if (e.newTarget) this.view.bossRoar(e.cx, e.cy);
+          }, bossDelay);
           break;
         // powerActivated cast is handled in onState (immediate feedback / cinematic-owned).
         case "gameOver": {
@@ -1229,6 +1267,13 @@ class App {
         } else if (power === ("collapse_zone" as PowerId)) {
           // 3×3 centre must be within the caster's reach (matches the server's range limit).
           if (cheb(x, y) <= 2 + (p.flags?.growLevel ?? 0)) set.add(key);
+        } else if (power === ("lunge" as PowerId)) {
+          const dx = x - p.x, dy = y - p.y;
+          const straight = dx === 0 || dy === 0 || Math.abs(dx) === Math.abs(dy);
+          if (straight && cheb(x, y) === 3 && t.kind !== "hole" && t.kind !== "scorched" && !this.isBossTile(x, y) && !orbAt.has(key)) {
+            const occ = s.pieces.find((q) => q.x === x && q.y === y);
+            if (!occ || occ.owner !== p.owner) set.add(key);
+          }
         }
       }
     }

@@ -48,6 +48,10 @@ export type GameEvent =
   | { type: "bossDefeated"; player: string; x: number; y: number } // killing blow at (x,y) → this player wins (a gameOver follows)
   | { type: "bossMoved"; cx: number; cy: number; facingX: number; facingY: number; newTarget: boolean; stomped: { x: number; y: number }[] } // Buu stepped his footprint toward his chase target and turned to face them; newTarget marks a fresh pick vs. a routine step; stomped = newly-entered tiles whose elevation just sank
   | { type: "bossStunned"; roundsLeft: number } // EMP Shock caught his footprint — he sits this act out entirely (no mayhem, no chase step); roundsLeft = acts still remaining stunned
+  // --- Goblins orb ---
+  | { type: "goblinSpawned"; goblinId: string; x: number; y: number }
+  | { type: "goblinMoved"; goblinId: string; fromX: number; fromY: number; toX: number; toY: number }
+  | { type: "goblinDied"; goblinId: string; x: number; y: number; cause: "wall" | "edge" | "impact" } // "wall" = blocked by terrain/elevation, "edge" = fell off the board, "impact" = crashed into a piece (which it also destroyed)
   | { type: "turnChanged"; player: string; round: number; deadline: number | null }
   | { type: "gameOver"; winner: string | null; winningTeam?: number | null };
 

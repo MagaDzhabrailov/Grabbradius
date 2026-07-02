@@ -15,6 +15,7 @@ export const PowerId = {
   Switcheroo: "switcheroo",
   Scramble: "scramble", // split -> _row/_column/_radial
   Vortex: "vortex",
+  Lunge: "lunge",
   // Terrain & Elevation
   RaiseLowerTile: "raise_lower_tile",
   Wall: "wall", // split -> _row/_column
@@ -30,6 +31,7 @@ export const PowerId = {
   AcidicBlast: "acidic_blast", // split
   ClusterBomb: "cluster_bomb",
   Lava: "lava", // split -> _row/_column/_radial
+  Goblins: "goblins",
   // Defense, Utility & Network
   JumpProof: "jump_proof",
   EmpShock: "emp_shock", // split

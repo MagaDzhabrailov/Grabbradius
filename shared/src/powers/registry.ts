@@ -3,8 +3,8 @@
 // run through POWER_RESOLVERS on activation.
 
 import {
-  BOSS_EMP_STUN_ACTS, ELEV_MAX, ELEV_MIN, FUSION_LIVES, IMMUNITY_TURNS, KING_CRIMSON_COOLDOWN_PLIES,
-  LAVA_TURNS, MAX_GROW, POWER_SPAWN_WEIGHTS, RARITY_WEIGHTS, TURRET_ROUNDS,
+  BOSS_EMP_STUN_ACTS, ELEV_MAX, ELEV_MIN, FUSION_LIVES, GOBLIN_COUNT, IMMUNITY_TURNS, KING_CRIMSON_COOLDOWN_PLIES,
+  LAVA_TURNS, LUNGE_DISTANCE, MAX_GROW, POWER_SPAWN_WEIGHTS, RARITY_WEIGHTS, TURRET_ROUNDS,
 } from "../constants";
 import { destroyPiece, inBounds, isBossTile, orbAt, pieceAt, tileAt } from "../board";
 import { TileKind, defaultFlags } from "../types";
@@ -14,6 +14,7 @@ import type { RngState } from "../rng";
 import { clampElevation, playerName, pushLog } from "../util";
 import type { GameEvent } from "../protocol";
 import { areAllies } from "../rules/movement";
+import { spawnGoblin } from "../rules/goblins";
 import { rcrTiles } from "./aoe";
 import { GAMBIT_CHOICES, PowerId } from "./types";
 import type { Orientation, PowerDef, PowerTarget, Rarity } from "./types";
@@ -362,6 +363,11 @@ const clusterBomb: PowerResolver = ({ state, events }) => {
   return null;
 };
 
+const goblins: PowerResolver = ({ state, piece, events }) => {
+  for (let i = 0; i < GOBLIN_COUNT; i++) spawnGoblin(state, piece.owner, piece.x, piece.y, events);
+  return null;
+};
+
 const sniperSight: PowerResolver = ({ state, piece, target, events }) => {
   const id = target.pieceId;
   if (!id) return "Pick an enemy exactly 2 tiles away";
@@ -461,6 +467,36 @@ const vortex: PowerResolver = ({ state, piece, events }) => {
     events.push({ type: "moved", pieceId: m.p.id, fromX: m.p.x, fromY: m.p.y, toX: m.nx, toY: m.ny });
     m.p.x = m.nx;
     m.p.y = m.ny;
+  }
+  return null;
+};
+
+const lunge: PowerResolver = ({ state, piece, target, events }) => {
+  const { x, y } = target;
+  if (x === undefined || y === undefined) return "Pick a lunge target";
+  if (!inBounds(state, x, y)) return "Out of bounds";
+  const dx = x - piece.x;
+  const dy = y - piece.y;
+  const straight = dx === 0 || dy === 0 || Math.abs(dx) === Math.abs(dy);
+  if (!straight || chebyshev(piece.x, piece.y, x, y) !== LUNGE_DISTANCE) return `Must lunge exactly ${LUNGE_DISTANCE} tiles in a straight line`;
+  const t = tileAt(state, x, y);
+  if (t.kind === TileKind.Hole || t.kind === TileKind.Scorched) return "Can't land there";
+  if (isBossTile(state, x, y)) return "Can't land on Buu";
+  if (orbAt(state, x, y)) return "That tile has an orb";
+  const occ = pieceAt(state, x, y);
+  if (occ && areAllies(state, occ.owner, piece.owner)) return "Can't lunge into an ally";
+  if (occ && blockedByImmunity(occ, events)) return null; // drone intercepts the catapult strike; caster stays put
+
+  const fromX = piece.x;
+  const fromY = piece.y;
+  piece.x = x;
+  piece.y = y;
+  events.push({ type: "moved", pieceId: piece.id, fromX, fromY, toX: x, toY: y });
+
+  // Catapult impact: landing on an enemy destroys them both, no exceptions.
+  if (occ) {
+    killPiece(state, occ, "destroy", events);
+    killPiece(state, piece, "destroy", events);
   }
   return null;
 };
@@ -767,6 +803,7 @@ const STATIC_DEFS: PowerDef[] = [
   def({ id: PowerId.ShadowStep, name: "Shadow Step", category: "Mobility", trigger: "consumable", rarity: "uncommon", aoe: "single", target: "piece", implemented: true, description: "Swap positions with any enemy piece within 3 tiles." }),
   def({ id: PowerId.Switcheroo, name: "Switcheroo", category: "Mobility", trigger: "consumable", rarity: "rare", aoe: "global", target: "piece", implemented: true, description: "Swap position with any allied piece." }),
   def({ id: PowerId.Vortex, name: "Vortex", category: "Mobility", trigger: "consumable", rarity: "rare", aoe: "radial", target: "none", implemented: true, description: "Pulls all pieces within 2 tiles one tile closer to this piece." }),
+  def({ id: PowerId.Lunge, name: "Lunge", category: "Mobility", trigger: "consumable", rarity: "uncommon", aoe: "single", target: "tile", implemented: true, description: `Catapults this piece exactly ${LUNGE_DISTANCE} tiles in a straight line, jumping clean over walls and pieces. Landing on an enemy destroys both.` }),
   def({ id: PowerId.RaiseLowerTile, name: "Raise / Lower Tile", category: "Terrain", trigger: "consumable", rarity: "common", aoe: "self", target: "none", signed: true, implemented: true, description: "Raise or lower the tile this piece stands on by 1 level." }),
   def({ id: PowerId.Moat, name: "Moat", category: "Terrain", trigger: "consumable", rarity: "common", aoe: "area", target: "none", implemented: true, description: "Lowers the 8 surrounding tiles by -1; raises the center tile by +1." }),
   def({ id: PowerId.Spire, name: "Spire", category: "Terrain", trigger: "consumable", rarity: "uncommon", aoe: "single", target: "tile", implemented: true, description: "Raises a chosen adjacent tile to maximum height." }),
@@ -774,6 +811,7 @@ const STATIC_DEFS: PowerDef[] = [
   def({ id: PowerId.CollapseZone, name: "Collapse Zone", category: "Terrain", trigger: "consumable", rarity: "rare", aoe: "area", target: "tile", implemented: true, description: "Forces a 3×3 grid (centered on the chosen tile) to the lowest elevation." }),
   def({ id: PowerId.SniperSight, name: "Sniper Sight", category: "Combat", trigger: "consumable", rarity: "uncommon", aoe: "single", target: "piece", implemented: true, description: "Capture an enemy exactly 2 tiles away — straight line or diagonal." }),
   def({ id: PowerId.ClusterBomb, name: "Cluster Bomb", category: "Combat", trigger: "consumable", rarity: "rare", aoe: "global", target: "none", implemented: true, description: "Drops 3 random bombs; destroys hit pieces and punches tiles down 1 level." }),
+  def({ id: PowerId.Goblins, name: "Goblins", category: "Combat", trigger: "consumable", rarity: "rare", aoe: "area", target: "none", implemented: true, description: `Unleashes ${GOBLIN_COUNT} goblins that wander randomly, changing direction every tile, until one hits a wall (dies), falls off the board (dies), or crashes into a piece (destroying it too).` }),
   def({ id: PowerId.JumpProof, name: "Jump Proof", category: "Defense", trigger: "permanent", rarity: "common", aoe: "self", target: "none", implemented: true, description: "Cannot be captured by standard capture (still vulnerable to powers/swaps)." }),
   def({ id: PowerId.GrowQuadradius, name: "Grow Grabbradius", category: "Utility", trigger: "permanent", rarity: "uncommon", aoe: "self", target: "none", implemented: true, description: "Permanently extends the range of this piece's row/column/radial powers." }),
   def({ id: PowerId.Multiply, name: "Multiply", category: "Utility", trigger: "consumable", rarity: "rare", aoe: "single", target: "tile", implemented: true, description: "Spawns a new, powerless allied piece on an adjacent tile." }),
@@ -803,6 +841,8 @@ const STATIC_RESOLVERS: [PowerId, PowerResolver][] = [
   [PowerId.ShadowStep, shadowStep],
   [PowerId.Switcheroo, switcheroo],
   [PowerId.Vortex, vortex],
+  [PowerId.Lunge, lunge],
+  [PowerId.Goblins, goblins],
   [PowerId.DoubleTurn, doubleTurn],
   [PowerId.OrbicRehash, orbicRehash],
   [PowerId.Beneficiary, beneficiary],

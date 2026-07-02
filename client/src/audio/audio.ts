@@ -927,6 +927,31 @@ const SYNTH: Record<string, Synth> = {
     a.noise({ dur: 0.28, type: "bandpass", f: 2600, f2: 500, q: 3, gain: 0.16 });
   },
 
+  // ---- Goblins orb --------------------------------------------------------
+  // Cast stinger — a mischievous little upward chirp as they scatter loose.
+  goblins_cast: (a) => {
+    a.tone({ f: 260, f2: 480, type: "sawtooth", dur: 0.22, gain: 0.16 });
+    a.noise({ dur: 0.18, type: "highpass", f: 1800, gain: 0.08 });
+  },
+  // One goblin pops into being — a quick squeaky blip.
+  goblin_spawn: (a) => {
+    a.tone({ f: 500, f2: 720, type: "square", dur: 0.09, gain: 0.12 });
+    a.noise({ dur: 0.06, type: "highpass", f: 3200, gain: 0.05 });
+  },
+  // A goblin dies (wall/edge/crashed a piece) — a small thud-splat.
+  goblin_death: (a) => {
+    a.thump({ f: 220, f2: 60, dur: 0.22, gain: 0.28 });
+    a.noise({ dur: 0.16, type: "lowpass", f: 900, f2: 200, gain: 0.16 });
+  },
+
+  // ---- Lunge (catapult) ---------------------------------------------------
+  catapult_creak: (a) => { a.noise({ dur: 0.3, type: "bandpass", f: 700, f2: 420, q: 3, gain: 0.14 }); },
+  catapult_launch: (a) => {
+    a.thump({ f: 180, f2: 50, dur: 0.3, gain: 0.32 });
+    a.noise({ dur: 0.35, type: "highpass", f: 2000, gain: 0.12 });
+  },
+  catapult_impact: (a) => { a.boom({ size: 0.7, color: 0.8 }); },
+
   // ---- Killcam (elimination cutscene) ------------------------------------
   // killcam_hit: the slow-motion impact stinger that opens the cutscene — a sub-bass
   // boom, a low brass-ish swell ("braaam") and a metallic shimmer.
@@ -1198,6 +1223,7 @@ const POWER_CAST: Record<string, string> = {
   kamikaze: "kamikaze_charge",
   acidic_blast: "powerCast",
   cluster_bomb: "powerCast",
+  goblins: "goblins_cast",
   sniper_sight: "sniper_deploy",
   lava: "powerCast",
   // mobility

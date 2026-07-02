@@ -162,5 +162,14 @@ export const POWER_SPAWN_WEIGHTS: Record<string, number> = {
   jump_proof: 1.1,
 };
 
+// --- Goblins orb -------------------------------------------------------------
+/** Goblins let loose per activation; each takes one random step every round. */
+export const GOBLIN_COUNT = 3;
+
+// --- Lunge orb -----------------------------------------------------------------
+/** Exact straight-line distance a Lunge catapults the caster (jumps over anything
+ *  in between — walls, pieces, elevation — landing only cares about the destination). */
+export const LUNGE_DISTANCE = 3;
+
 /** Max log entries retained in game state. */
 export const LOG_LIMIT = 120;
