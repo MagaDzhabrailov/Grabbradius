@@ -1,3 +1,4 @@
+# - NOT FINISHED | WORK IN PROGRESS -
 # Quadradius
 
 A turn-based, free-for-all strategy board game for the browser — a glass‑and‑neon
