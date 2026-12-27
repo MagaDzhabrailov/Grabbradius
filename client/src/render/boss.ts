@@ -86,6 +86,7 @@ export class BossToken {
     this.topMat = new THREE.MeshStandardMaterial({ color: topColor, roughness: 0.55, metalness: 0.04, emissive: glowColor, emissiveIntensity: 0.12 });
     this.bottomMat = new THREE.MeshStandardMaterial({ color: bottomColor, roughness: 0.7, metalness: 0.1 });
     this.mesh = new THREE.Mesh(geo, [this.sideMat, this.topMat, this.bottomMat]);
+    this.mesh.castShadow = true; // the boss is the biggest thing on the board — ground it
     this.group.add(this.mesh);
     scene.add(this.group);
 

@@ -4,36 +4,27 @@ import * as THREE from "three";
 // dependency on View state — kept out of view.ts to keep that file focused on scene
 // orchestration. See view.ts field initializers for where each is consumed.
 
-// Procedural tile normal map: a chamfered border (so flat tile tops gain a beveled
-// edge that catches the rim/key light) plus low-amplitude surface grain (so the
-// material isn't uniformly smooth). Built as a height field → tangent-space normals.
-export function makeTileNormalTexture(): THREE.Texture {
-  const s = 256;
+// --- small shared helpers ----------------------------------------------------
+
+/** Deterministic per-pixel hash noise (same recipe the old normal bake used). */
+function rand(x: number, y: number): number {
+  const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+  return n - Math.floor(n);
+}
+
+function smoothstep(t: number): number {
+  const k = Math.max(0, Math.min(1, t));
+  return k * k * (3 - 2 * k);
+}
+
+/** Convert a height field into a tangent-space normal map texture. */
+function heightToNormalTexture(H: Float32Array, s: number, strength: number): THREE.Texture {
   const c = document.createElement("canvas");
   c.width = c.height = s;
   const ctx = c.getContext("2d")!;
   const out = ctx.createImageData(s, s);
-
-  const border = s * 0.11; // bevel width
-  const rand = (x: number, y: number) => {
-    const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
-    return n - Math.floor(n);
-  };
-  // Height field: 0 at the very edge, ramps (smoothstep) up to 1 inside the bevel,
-  // plus a faint blocky noise across the interior.
-  const H = new Float32Array(s * s);
-  for (let y = 0; y < s; y++) {
-    for (let x = 0; x < s; x++) {
-      const d = Math.min(x, y, s - 1 - x, s - 1 - y);
-      let b = Math.min(1, d / border);
-      b = b * b * (3 - 2 * b); // smoothstep
-      const noise = (rand((x >> 2), (y >> 2)) - 0.5) * 0.05;
-      H[y * s + x] = b + noise;
-    }
-  }
   const at = (x: number, y: number) =>
     H[Math.max(0, Math.min(s - 1, y)) * s + Math.max(0, Math.min(s - 1, x))];
-  const strength = 2.2;
   for (let y = 0; y < s; y++) {
     for (let x = 0; x < s; x++) {
       const dx = (at(x + 1, y) - at(x - 1, y)) * strength;
@@ -50,7 +41,155 @@ export function makeTileNormalTexture(): THREE.Texture {
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.NoColorSpace; // normal data is linear, not colour
   tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.anisotropy = 8;
   return tex;
+}
+
+/** Write a grayscale Float32 field (0..1) into a linear-space texture (roughness maps). */
+function grayscaleTexture(V: Float32Array, s: number): THREE.Texture {
+  const c = document.createElement("canvas");
+  c.width = c.height = s;
+  const ctx = c.getContext("2d")!;
+  const out = ctx.createImageData(s, s);
+  for (let i = 0; i < s * s; i++) {
+    const v = Math.max(0, Math.min(1, V[i])) * 255;
+    out.data[i * 4] = v; out.data[i * 4 + 1] = v; out.data[i * 4 + 2] = v;
+    out.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(out, 0, 0);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.NoColorSpace; // data map, not colour
+  tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.anisotropy = 8;
+  return tex;
+}
+
+/** Full PBR map set: albedo (near-white, tinted by material.color), normal, roughness. */
+export interface PBRTextureSet {
+  map: THREE.Texture;
+  normalMap: THREE.Texture;
+  roughnessMap: THREE.Texture;
+}
+
+// --- tile TOP faces ------------------------------------------------------------
+// One coherent set baked from a single shared feature pass, so the same groove that
+// dents the normal map also darkens the albedo and roughens the surface:
+//   • chamfered bevel border  — the beveled edge that catches the rim/key light
+//     (kept from the original normal bake, now with a POLISHED, slightly brighter
+//     chamfer face so tile edges pick up a physical light-catch highlight);
+//   • hairline inset groove   — a machined square inscribed inside the face;
+//   • blocky + fine grain     — the ceramic micro-surface;
+//   • brushed streaks         — subtle directional roughness variation so the matte
+//     interior sheens anisotropically instead of reading as uniform plastic.
+// Albedo is near-white: each tile's material.color carries the actual tint, so all
+// tiles share these three textures.
+export function makeTileTopTextures(): PBRTextureSet {
+  const s = 256;
+  const border = s * 0.11;      // bevel width (matches the original bake)
+  const inset = s * 0.165;      // inscribed groove distance from the edge
+  const grooveW = s * 0.006;    // groove half-width
+
+  const H = new Float32Array(s * s);      // height (drives the normal)
+  const A = new Float32Array(s * s);      // albedo luminance
+  const R = new Float32Array(s * s);      // roughness
+  for (let y = 0; y < s; y++) {
+    for (let x = 0; x < s; x++) {
+      const d = Math.min(x, y, s - 1 - x, s - 1 - y);
+      const b = smoothstep(d / border);                     // 0 edge → 1 interior
+      const chamfer = 4 * b * (1 - b);                      // 1 on the sloped chamfer face
+      const dRing = Math.abs(d - inset);
+      const groove = Math.exp(-(dRing * dRing) / (2 * grooveW * grooveW));
+      const blocky = rand(x >> 2, y >> 2) - 0.5;            // ±0.5 coarse grain
+      const fine = rand(x, y) - 0.5;                        // ±0.5 per-pixel speckle
+      // Brushed streaks: long horizontal bands, softly jittered so they don't tile.
+      const streak = Math.sin(y * 0.55 + (rand(0, y >> 3) - 0.5) * 4 + Math.sin(x * 0.021) * 2.4) * 0.5;
+      const mottle = rand(x >> 5, y >> 5) - 0.5;            // large-scale tonal drift
+
+      const i = y * s + x;
+      H[i] = b - groove * 0.4 + blocky * 0.05 + fine * 0.012;
+      // Lighter worn chamfer + faintly darker groove + grain, over a near-white base.
+      A[i] = 0.92 * (1 + chamfer * 0.07 - groove * 0.12 + blocky * 0.06 + fine * 0.045 + mottle * 0.05);
+      // Polished chamfer (shiny edge highlight), rough groove, streaky matte interior.
+      R[i] = 0.88 - chamfer * 0.34 + groove * 0.1 + streak * 0.1 + fine * 0.05;
+    }
+  }
+
+  // Albedo canvas (sRGB).
+  const c = document.createElement("canvas");
+  c.width = c.height = s;
+  const ctx = c.getContext("2d")!;
+  const img = ctx.createImageData(s, s);
+  for (let i = 0; i < s * s; i++) {
+    const v = Math.max(0, Math.min(1, A[i])) * 255;
+    img.data[i * 4] = v; img.data[i * 4 + 1] = v; img.data[i * 4 + 2] = v;
+    img.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  const map = new THREE.CanvasTexture(c);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = map.wrapT = THREE.ClampToEdgeWrapping;
+  map.anisotropy = 8;
+
+  return { map, normalMap: heightToNormalTexture(H, s, 2.4), roughnessMap: grayscaleTexture(R, s) };
+}
+
+// --- tile SIDE faces -----------------------------------------------------------
+// Vertical strata + fine grain. Kept deliberately even-toned (no vertical gradient,
+// no edge darkening — baked side-AO seams were tried and rejected); the interest
+// comes from brushed roughness striations that catch the rim lights. Features vary
+// along X only, so a Y-scaled wall column stretches them invisibly.
+export function makeTileSideTextures(): PBRTextureSet {
+  const s = 128;
+  const H = new Float32Array(s * s);
+  const A = new Float32Array(s * s);
+  const R = new Float32Array(s * s);
+  for (let y = 0; y < s; y++) {
+    for (let x = 0; x < s; x++) {
+      const strata = rand(x >> 3, 0) - 0.5;                 // wide vertical panels
+      const stria = Math.sin(x * 1.9 + strata * 5) * 0.5;   // fine vertical brushing
+      const fine = rand(x, y) - 0.5;
+      const i = y * s + x;
+      H[i] = strata * 0.35 + stria * 0.06;
+      A[i] = 0.92 * (1 + strata * 0.07 + fine * 0.035);
+      R[i] = 0.9 + strata * 0.08 + stria * 0.07 + fine * 0.04;
+    }
+  }
+  const c = document.createElement("canvas");
+  c.width = c.height = s;
+  const ctx = c.getContext("2d")!;
+  const img = ctx.createImageData(s, s);
+  for (let i = 0; i < s * s; i++) {
+    const v = Math.max(0, Math.min(1, A[i])) * 255;
+    img.data[i * 4] = v; img.data[i * 4 + 1] = v; img.data[i * 4 + 2] = v;
+    img.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  const map = new THREE.CanvasTexture(c);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = map.wrapT = THREE.ClampToEdgeWrapping;
+  map.anisotropy = 8;
+
+  return { map, normalMap: heightToNormalTexture(H, s, 1.3), roughnessMap: grayscaleTexture(R, s) };
+}
+
+// --- coin piece: radial machining rings ----------------------------------------
+// A roughness map of concentric machining rings around the cap centre, so the coin's
+// clearcoat metal reads as lathe-turned (radial brushed) instead of uniformly smooth.
+// Cylinder cap UVs are polar around (0.5, 0.5), which this bake matches.
+export function makeCoinBrushTexture(): THREE.Texture {
+  const s = 128;
+  const R = new Float32Array(s * s);
+  for (let y = 0; y < s; y++) {
+    for (let x = 0; x < s; x++) {
+      const dx = x / s - 0.5, dy = y / s - 0.5;
+      const r = Math.hypot(dx, dy) * 2;                     // 0 centre → 1 rim
+      const ring = rand(Math.floor(r * 46), 0) - 0.5;       // per-ring machining variance
+      const fine = rand(x, y) - 0.5;
+      // Slightly smoother centre boss, ringed body; values multiply material.roughness.
+      R[y * s + x] = 0.78 + ring * 0.34 + fine * 0.08 - Math.max(0, 0.25 - r) * 0.5;
+    }
+  }
+  return grayscaleTexture(R, s);
 }
 
 // Soft round white glow sprite texture (used by orbs + carries-power halo).

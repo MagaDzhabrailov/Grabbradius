@@ -11,7 +11,7 @@ import { createShieldMaterial, applyDroidekaPreset } from "./shieldMaterial";
 import { createLavaSurfaceMaterial, createHeatHazeMaterial, createAbyssMaterial, createWallShimmerMaterial, createTrenchPoolMaterial, createParticleMaterial } from "./tileFx";
 import { createOrbVisual, createOrbBodyMesh, setOrbRefraction, ORB_BODY_RADIUS, type OrbVisual } from "./orb";
 import { BossToken } from "./boss";
-import { makeTileNormalTexture, makeGlowTexture, makeTwoxTexture, makeStarTexture } from "./renderTextures";
+import { makeTileTopTextures, makeTileSideTextures, makeCoinBrushTexture, makeGlowTexture, makeTwoxTexture, makeStarTexture } from "./renderTextures";
 
 export const TILE = 1.0; // tiles fill the whole cell so they sit flush/connected — clean grid
 export const SLAB = 0.7;
@@ -141,11 +141,27 @@ export class View {
   private composer: EffectComposer;
   bloom: UnrealBloomPass;
   private gradePass: ShaderPass; // final display-space colour grade (teal-orange split-tone)
-  private gtaoEnabled = false; // heaviest pass — off until the quality-tier setting lands
-  private gtao: GTAOPass | null = null;
+  // GTAO contact ambient-occlusion — the "things feel solid and grounded" pass. Enabled by
+  // default, persisted (qr.ao), with an FPS governor in frame() that auto-disables it for
+  // the session if the machine can't hold the line (see updateQualityGovernor).
+  private gtao: GTAOPass;
+  private aoEnabled = (() => {
+    try { return localStorage.getItem("qr.ao") !== "0"; } catch { return true; }
+  })();
+  private aoAutoOff = false; // governor tripped this session (don't re-enable silently)
+  private aoBadT = 0;        // seconds spent under the governor's fps floor
+  private fpsEma = 60;       // smoothed frame rate estimate
   // Rim lights stored so frame() can drift them almost-imperceptibly (highlights crawl).
   private rimCyan: THREE.DirectionalLight;
   private rimViolet: THREE.DirectionalLight;
+  // Dynamic gameplay lights — a CONSTANT pool (light count never changes, so three.js
+  // never recompiles every material mid-match): three warm flickering lights parked over
+  // lava clusters + one pink presence light under the boss. Now that the board is real
+  // PBR (not unlit matcap), these genuinely light the tiles and pieces around them.
+  // Intensities ease to 0 when unused; anchors are re-picked in syncTiles.
+  private lavaLights: THREE.PointLight[] = [];
+  private lavaLightAnchors: { x: number; z: number; y: number }[] = [];
+  private bossLight: THREE.PointLight;
   // Real-glass orbs (MeshPhysical transmission) — premium but heavier; persisted toggle.
   private orbRefractionEnabled = (() => {
     try { return localStorage.getItem("qr.orbRefraction") !== "0"; } catch { return true; }
@@ -201,8 +217,6 @@ export class View {
   effects: { update(dt: number): boolean; dispose(): void }[] = [];
   doubleTurnPieceId: string | null = null; // which piece last activated Double Turn
   private perfectCellTex: THREE.Texture | null = null;
-  private coinMatcap: THREE.MeshMatcapMaterial | null = null;
-  private tileMatcap: THREE.MeshMatcapMaterial | null = null;
 
   // Active piece art direction (admin-switchable, persisted). See STYLES / PieceStyle.
   pieceStyle: PieceStyle = (() => {
@@ -218,7 +232,13 @@ export class View {
     g.translate(0, 0.5, 0); // anchor bottom at y=0 so scale.y drives column height
     return g;
   })();
-  private tileNormalTex = makeTileNormalTexture();
+  // Procedural PBR texture sets shared by every tile (per-tile material.color tints the
+  // near-white albedo). One coherent bake: bevel + groove + grain drive albedo, normal
+  // AND roughness together, so the chamfered edges physically catch the light.
+  private tileTopTex = makeTileTopTextures();
+  private tileSideTex = makeTileSideTextures();
+  // Radial machining-ring roughness for the coin piece (lathe-turned metal look).
+  private coinBrushTex = makeCoinBrushTexture();
   // Just the top-face square outline — placed at local y=1 (top of unit box) so it
   // tracks the column top correctly when the parent mesh is Y-scaled.
   private topEdgeGeo = (() => {
@@ -346,6 +366,16 @@ export class View {
     this.rimViolet.position.set(12, 4, -12);
     this.scene.add(this.rimViolet);
 
+    // Dynamic light pool (see field docs). Created up-front at intensity 0 so the scene's
+    // light count is constant from frame one — no mid-match shader recompiles.
+    for (let i = 0; i < 3; i++) {
+      const l = new THREE.PointLight(0xff5a1e, 0, 4.6, 2);
+      this.scene.add(l);
+      this.lavaLights.push(l);
+    }
+    this.bossLight = new THREE.PointLight(0xff3bd0, 0, 7, 2);
+    this.scene.add(this.bossLight);
+
     this.scene.add(this.boardGroup);
 
     this.makeParticles();
@@ -391,15 +421,43 @@ export class View {
     // GTAO — soft contact ambient-occlusion where tiles meet and under piece bases.
     // The single biggest "things feel solid and grounded" upgrade. Operates on the
     // HDR beauty before bloom so glow still spreads over the darkened contacts.
-    // Gated behind a flag — it is the heaviest pass; left off by default until the
-    // quality-tier setting lands (see VISUALS sprint 2).
-    if (this.gtaoEnabled) {
-      this.gtao = new GTAOPass(this.scene, this.camera, window.innerWidth, window.innerHeight);
-      this.gtao.output = GTAOPass.OUTPUT.Default;
-      this.gtao.updateGtaoMaterial({ radius: 0.9, distanceExponent: 1.0, thickness: 1.0, scale: 1.0, samples: 16, screenSpaceRadius: false });
-      this.gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, radiusExponent: 1, rings: 2, samples: 8 });
-      this.composer.addPass(this.gtao);
+    // On by default (persisted, admin Ctrl+Alt+G); the FPS governor in frame()
+    // auto-disables it for the session on machines that can't hold ~45fps.
+    this.gtao = new GTAOPass(this.scene, this.camera, window.innerWidth, window.innerHeight);
+    this.gtao.output = GTAOPass.OUTPUT.Default;
+    this.gtao.blendIntensity = 0.7; // grounding, not grime — keep the occlusion gentle
+    this.gtao.updateGtaoMaterial({ radius: 0.9, distanceExponent: 1.0, thickness: 1.0, scale: 1.0, samples: 16, screenSpaceRadius: false });
+    this.gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, radiusExponent: 1, rings: 2, samples: 8 });
+    this.gtao.enabled = this.aoEnabled;
+    // GTAO rebuilds a normal/depth G-buffer by re-rendering the scene, and the stock
+    // pass only excludes Points/Lines from that pre-pass. This board is LAYERED with
+    // transparent overlay meshes (wall-shimmer quads, heat haze, under-glow pools,
+    // shields, fresnel shells, sprites) which would land in the G-buffer as solid
+    // occluders — floating dark rectangles in the AO. Replace the visibility hook so
+    // anything overlay-style (no depth write / additive / see-through) sits the AO
+    // pre-pass out, while solid geometry (tiles, pieces, boss, props) keeps real
+    // contact occlusion. restoreVisibility() un-hides via the same cache, unchanged.
+    {
+      const overlayish = (m: THREE.Material): boolean =>
+        m.transparent && (m.depthWrite === false || m.opacity < 0.99 || m.blending !== THREE.NormalBlending);
+      const gtaoHooks = this.gtao as unknown as {
+        overrideVisibility: () => void;
+        _visibilityCache: Map<THREE.Object3D, boolean>;
+      };
+      gtaoHooks.overrideVisibility = () => {
+        const cache = gtaoHooks._visibilityCache;
+        this.scene.traverse((object) => {
+          cache.set(object, object.visible);
+          const o = object as THREE.Mesh & { isPoints?: boolean; isLine?: boolean; isSprite?: boolean };
+          if (o.isPoints || o.isLine || o.isSprite) object.visible = false;
+          else if (o.isMesh) {
+            const mats = Array.isArray(o.material) ? o.material : [o.material];
+            if (mats.every(overlayish)) object.visible = false;
+          }
+        });
+      };
     }
+    this.composer.addPass(this.gtao);
 
     // Cinematic bloom. RenderPass writes linear HDR into the composer target (tone
     // mapping is deferred to OutputPass), so the threshold operates in linear space.
@@ -495,18 +553,6 @@ export class View {
 
     // Adjust fog colour to match your skybox's horizon tone
     this.scene.fog = new THREE.Fog(new THREE.Color("#250b30"), 22, 64);
-
-    // Coin piece matcap — drop matcap-coin.png into client/public/ to use.
-    // Any 512×512 sphere-render PNG works; a neutral silver matcap is a good start.
-    new THREE.TextureLoader().load("/matcap-coin.png", (tex) => {
-      this.coinMatcap = new THREE.MeshMatcapMaterial({ matcap: tex });
-    });
-
-    // Tile matcap — drop matcap-tile.png into client/public/ to use.
-    // A clay/stone sphere-render PNG (512×512) gives the board a sculpted look.
-    new THREE.TextureLoader().load("/matcap-tile.png", (tex) => {
-      this.tileMatcap = new THREE.MeshMatcapMaterial({ matcap: tex });
-    });
   }
 
   private makeRing(color: number, radius: number, tube: number): THREE.Mesh {
@@ -621,19 +667,21 @@ export class View {
 
     for (let y = 0; y < state.height; y++) {
       for (let x = 0; x < state.width; x++) {
-        // Top face (index 2): matcap if loaded, otherwise matte clay standard material.
-        const topMat = this.tileMatcap
-          ? this.tileMatcap.clone()
-          : new THREE.MeshStandardMaterial({ color: 0x9fb6cf, metalness: 0.05, roughness: 0.9, envMapIntensity: 0.55 });
-        // Side / bottom faces: same choice — matcap clone or darker standard clay.
-        const sideMat = this.tileMatcap
-          ? this.tileMatcap.clone()
-          : new THREE.MeshStandardMaterial({ color: 0x5f7188, metalness: 0.05, roughness: 0.92, envMapIntensity: 0.45 });
-        // Bevel + micro-surface fake: a procedural normal map gives the flat top a
-        // chamfered edge that catches the rim/key light and a faint material grain, so
-        // the board stops reading as flat CG.
-        topMat.normalMap = this.tileNormalTex;
-        topMat.normalScale.set(0.6, 0.6);
+        // Top face (index 2): full PBR ceramic — near-white shared albedo tinted by
+        // material.color, chamfer-bevel normal map, and a roughness map whose polished
+        // chamfer ring makes every tile edge catch the key/rim lights (edge highlight).
+        const topMat = new THREE.MeshStandardMaterial({
+          color: 0x9fb6cf, metalness: 0.06, roughness: 0.9, envMapIntensity: 0.6,
+          map: this.tileTopTex.map, normalMap: this.tileTopTex.normalMap, roughnessMap: this.tileTopTex.roughnessMap,
+        });
+        topMat.normalScale.set(0.85, 0.85);
+        // Side / bottom faces: darker clay with vertical strata + brushed striations
+        // that catch the coloured rim lights raking across the wall columns.
+        const sideMat = new THREE.MeshStandardMaterial({
+          color: 0x5f7188, metalness: 0.06, roughness: 0.92, envMapIntensity: 0.5,
+          map: this.tileSideTex.map, normalMap: this.tileSideTex.normalMap, roughnessMap: this.tileSideTex.roughnessMap,
+        });
+        sideMat.normalScale.set(0.7, 0.7);
         // BoxGeometry group order: +x(0), -x(1), +y/top(2), -y/bottom(3), +z(4), -z(5)
         // — so the top face alone gets topMat, the rest get the darker sideMat.
         const mesh = new THREE.Mesh(this.tileGeo, [sideMat, sideMat, topMat, sideMat, sideMat, sideMat]);
@@ -900,7 +948,56 @@ export class View {
     for (const [key, e] of this.holePool) { e.active = seenHole.has(key); e.group.visible = this.boardVisible && e.active; }
     for (const [key, e] of this.wallPool) { e.active = seenWall.has(key); e.group.visible = this.boardVisible && e.active; }
     for (const [key, e] of this.trenchPool) { e.active = seenTrench.has(key); e.mesh.visible = this.boardVisible && e.active; }
+    this.pickLavaLightAnchors(); // re-park the dynamic lava lights on the new clusters
     this.firstTileSync = false; // subsequent syncs animate their transitions
+  }
+
+  /** Spread the (≤3) pooled lava lights across the current lava field: first anchor on
+   *  any lava tile, each next one on the tile farthest from all anchors so far — cheap
+   *  max-coverage so three lights read as "the lava glows" even on scattered fields. */
+  private pickLavaLightAnchors(): void {
+    const centers = this.lavaCenters;
+    this.lavaLightAnchors = [];
+    if (centers.length === 0) return;
+    const chosen: { x: number; z: number; y: number }[] = [centers[0]];
+    while (chosen.length < Math.min(3, centers.length)) {
+      let best = centers[0], bestD = -1;
+      for (const c of centers) {
+        let d = Infinity;
+        for (const a of chosen) d = Math.min(d, (c.x - a.x) ** 2 + (c.z - a.z) ** 2);
+        if (d > bestD) { bestD = d; best = c; }
+      }
+      if (bestD <= 0.01) break; // every remaining tile already sits on an anchor
+      chosen.push(best);
+    }
+    this.lavaLightAnchors = chosen;
+  }
+
+  /** Drive the pooled gameplay lights: warm flicker over lava anchors, pink presence
+   *  glow under the boss. Unused lights ease to 0 instead of leaving the scene, so the
+   *  light COUNT stays constant and materials never recompile mid-match. */
+  private updateDynamicLights(t: number, dt: number): void {
+    const ease = 1 - Math.exp(-6 * dt);
+    for (let i = 0; i < this.lavaLights.length; i++) {
+      const light = this.lavaLights[i];
+      const anchor = this.boardVisible ? this.lavaLightAnchors[i] : undefined;
+      if (anchor) {
+        light.position.set(anchor.x, anchor.y + 0.55, anchor.z);
+        // Molten flicker: two incommensurate sines so it never loops visibly.
+        const flick = 0.75 + 0.17 * Math.sin(t * 7.3 + i * 5.1) + 0.08 * Math.sin(t * 13.7 + i * 2.3);
+        light.intensity += (2.4 * flick - light.intensity) * ease;
+      } else {
+        light.intensity += (0 - light.intensity) * ease;
+      }
+    }
+    if (this.boss && this.boardVisible) {
+      const p = this.boss.group.position;
+      this.bossLight.position.set(p.x, p.y + 1.35, p.z);
+      const pulse = 0.85 + 0.15 * Math.sin(t * 1.6);
+      this.bossLight.intensity += (2.6 * pulse - this.bossLight.intensity) * ease;
+    } else {
+      this.bossLight.intensity += (0 - this.bossLight.intensity) * ease;
+    }
   }
 
   // --- animated tile-surface FX (lava / hole / wall) — see tileFx.ts ----------
@@ -1459,10 +1556,20 @@ export class View {
     let ringIn: THREE.Mesh, ringOut: THREE.Mesh;
 
     if (cfg.id === "crystal") {
-      // Hover Crystal — a levitating faceted gem that IS the team colour.
-      const shellMat = new THREE.MeshStandardMaterial({
-        color: color.clone().multiplyScalar(0.85), emissive: color, emissiveIntensity: 0.25,
-        metalness: 0.1, roughness: 0.12, transparent: true, opacity: 0.5, envMapIntensity: 1.5,
+      // Hover Crystal — a levitating faceted gem that IS the team colour. Physical
+      // clearcoat gives the facets a hard glassy skin; a touch of iridescence plays
+      // soap-film colour across them as the gem spins under the rim lights.
+      const shellMat = new THREE.MeshPhysicalMaterial({
+        color: color.clone().multiplyScalar(0.85), emissive: color, emissiveIntensity: 0.32,
+        metalness: 0.05, roughness: 0.1, transparent: true, opacity: 0.5, envMapIntensity: 1.25,
+        clearcoat: 0.8, clearcoatRoughness: 0.12,
+        // Kept subtle: stronger thin-film + env wash the team colour out to milk white
+        // under the (very bright) skybox — the gem must stay unmistakably team-coloured.
+        iridescence: 0.35, iridescenceIOR: 1.5, iridescenceThicknessRange: [120, 480],
+        // Don't write depth: the glowing core octahedron sits INSIDE this shell, and a
+        // depth-writing translucent shell can win the transparent sort and occlude it
+        // entirely (dark heart). With no depth write the core reads through the glass.
+        depthWrite: false,
       });
       body = new THREE.Mesh(this.crystalShellGeo, shellMat);
       body.position.y = cfg.floatY;
@@ -1475,9 +1582,11 @@ export class View {
     } else if (cfg.id === "totem") {
       // Obsidian Totem — a carved monolith with a glowing team-colour vein + cap.
       // Dark, low-env so it reads as obsidian (not sandstone) under the bright skybox;
-      // a touch of team tint keeps the body itself identifiable.
-      const stoneMat = new THREE.MeshStandardMaterial({
-        color: anodize(0x09080f, 0.14), metalness: 0.2, roughness: 0.62, envMapIntensity: 0.3, transparent: true, opacity: 1,
+      // a thin rough clearcoat gives the stone volcanic-glass sheen without brightening
+      // the body; a touch of team tint keeps it identifiable.
+      const stoneMat = new THREE.MeshPhysicalMaterial({
+        color: anodize(0x09080f, 0.14), metalness: 0.15, roughness: 0.55, envMapIntensity: 0.35,
+        clearcoat: 0.4, clearcoatRoughness: 0.35, transparent: true, opacity: 1,
       });
       body = new THREE.Mesh(this.totemBodyGeo, stoneMat);
       const vein = new THREE.Mesh(this.totemVeinGeo, glowMat); // child → inherits body visibility
@@ -1487,12 +1596,15 @@ export class View {
       ringOut = new THREE.Mesh(this.ringOutGeo, idMat); ringOut.visible = false;
       rim = new THREE.Mesh(this.totemBodyGeo, this.makeFresnelMaterial(color, cfg.rim, 1.1));
     } else {
-      // Reactor Coin v2 — tiered metal puck, clearcoat + anodized toward the team hue.
-      const bodyMat = this.coinMatcap
-        ? this.coinMatcap.clone()
-        : new THREE.MeshStandardMaterial({ color: anodize(0x232a36, 0.10), metalness: 0.9, roughness: 0.34, envMapIntensity: 1.1, transparent: true, opacity: 1 });
-      if (bodyMat instanceof THREE.MeshMatcapMaterial) bodyMat.color = anodize(0xcfd6e0, 0.16);
-      bodyMat.transparent = true; bodyMat.opacity = 1;
+      // Reactor Coin v2 — tiered metal puck, anodized toward the team hue. Real
+      // clearcoat over lathe-turned metal: the machining-ring roughness map breaks the
+      // env reflections into radial brushed streaks, and the lacquer layer catches the
+      // key light as a tight second highlight.
+      const bodyMat = new THREE.MeshPhysicalMaterial({
+        color: anodize(0x2b3442, 0.10), metalness: 0.88, roughness: 0.5,
+        roughnessMap: this.coinBrushTex, envMapIntensity: 1.15,
+        clearcoat: 0.65, clearcoatRoughness: 0.22, transparent: true, opacity: 1,
+      });
       body = new THREE.Mesh(this.coinBodyGeo, bodyMat);
       const tier = new THREE.Mesh(this.coinTierGeo, bodyMat); // shares bodyMat → anodizes together
       tier.position.y = 0.085; body.add(tier);
@@ -1669,6 +1781,19 @@ export class View {
     this.pieceStyle = style;
     try { localStorage.setItem("qr.pieceStyle", style); } catch { /* ignore */ }
     this.rebuildPieces();
+  }
+
+  /** Current contact-AO (GTAO) state — false if turned off OR tripped by the governor. */
+  ambientOcclusionId(): boolean { return this.gtao.enabled; }
+
+  /** Toggle the GTAO contact-shadow pass. Persists; also resets the FPS governor so an
+   *  explicit "on" gets a fresh chance on this machine. */
+  setAmbientOcclusion(on: boolean): void {
+    this.aoEnabled = on;
+    try { localStorage.setItem("qr.ao", on ? "1" : "0"); } catch { /* ignore */ }
+    this.gtao.enabled = on;
+    this.aoAutoOff = false;
+    this.aoBadT = 0;
   }
 
   /** Current glass-orb quality state. */
@@ -2158,7 +2283,31 @@ export class View {
     // Almost-imperceptible rim-light drift so highlights crawl and the scene never freezes.
     this.rimCyan.position.x = -12 + Math.sin(t * 0.07) * 2.5;
     this.rimViolet.position.x = 12 + Math.cos(t * 0.05) * 2.5;
+    this.updateDynamicLights(t, dt);
+    this.updateQualityGovernor(realDt, dt, t);
     this.composer.render();
+  }
+
+  /** FPS governor for the GTAO pass: if the smoothed frame rate sits under ~45fps for
+   *  3 continuous seconds (outside cutscenes, which legitimately spike frame cost),
+   *  drop the pass for the rest of the session. The first seconds after load are
+   *  ignored — shader compilation makes them meaningless. */
+  private updateQualityGovernor(realDt: number, dt: number, t: number): void {
+    this.fpsEma += (1 / Math.max(realDt, 1e-4) - this.fpsEma) * Math.min(1, dt * 2);
+    if (!this.gtao.enabled || t < 6 || this.killcamActive || this.nukeActive || this.bossDeathActive) {
+      this.aoBadT = 0;
+      return;
+    }
+    if (this.fpsEma < 45) {
+      this.aoBadT += dt;
+      if (this.aoBadT > 3) {
+        this.gtao.enabled = false;
+        this.aoAutoOff = true;
+        console.info("[view] ambient occlusion auto-disabled — frame rate below 45fps");
+      }
+    } else {
+      this.aoBadT = 0;
+    }
   }
 
   // --- capture burst ---------------------------------------------------------
@@ -2692,6 +2841,7 @@ export class View {
     }
     group.add(head);
     group.renderOrder = 3;
+    group.traverse((c) => { if ((c as THREE.Mesh).isMesh) c.castShadow = true; });
     return { group, head, color: color.clone() };
   }
 
@@ -2781,7 +2931,7 @@ export class View {
   private makeDrone(): THREE.Group {
     const g = new THREE.Group();
     const body = new THREE.Mesh(new THREE.SphereGeometry(0.12, 16, 12), new THREE.MeshStandardMaterial({ color: 0x20242c, metalness: 0.7, roughness: 0.4 }));
-    body.scale.y = 0.62; g.add(body);
+    body.scale.y = 0.62; body.castShadow = true; g.add(body);
     const eye = new THREE.Mesh(new THREE.SphereGeometry(0.05, 12, 12), new THREE.MeshBasicMaterial({ color: 0x6fe3ff }));
     eye.position.set(0, 0, 0.1); g.add(eye);
     for (let i = 0; i < 4; i++) {
@@ -3768,6 +3918,6 @@ export class View {
     this.renderer.setSize(w, h);
     this.composer.setSize(w, h);
     this.bloom.setSize(w, h);
-    this.gtao?.setSize(w, h);
+    this.gtao.setSize(w, h);
   }
 }

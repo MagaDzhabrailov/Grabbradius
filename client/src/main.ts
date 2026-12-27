@@ -244,6 +244,13 @@ class App {
         this.view.setOrbRefraction(on);
         this.hud.toast(`Glass orbs: ${on ? "on" : "off"}`);
       }
+      // Ctrl+Alt+G — toggle GTAO contact shadows (ambient occlusion).
+      if (e.ctrlKey && e.altKey && (e.key === "g" || e.key === "G")) {
+        e.preventDefault();
+        const on = !this.view.ambientOcclusionId();
+        this.view.setAmbientOcclusion(on);
+        this.hud.toast(`Contact shadows: ${on ? "on" : "off"}`);
+      }
       // Backtick — collapse/expand the sandbox panel (ignored while typing in a field).
       if ((e.key === "`" || e.key === "~") && !(e.target as HTMLElement)?.closest?.("input,textarea,select")) {
         if (this.state?.sandbox) { e.preventDefault(); this.sandbox.toggleCollapse(); }
